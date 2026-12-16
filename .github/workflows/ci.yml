@@ -1,0 +1,91 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  repo:
+    name: versions, links and release inputs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: python3 test/ci/check_versions.py
+      - run: python3 test/ci/check_links.py
+      - run: test/ci/check_release_inputs.sh
+
+  helper:
+    name: helper (gofmt, vet, race tests, build)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The scripts run Go in the pinned golang:1.27-bookworm container with Podman
+      # and work offline, so fill the module cache and the test-only connect-go copy first.
+      - name: Fetch modules
+        run: |
+          helper/fetch-deps.sh
+          OFFLINE=0 helper/scripts/gocmd.sh sh -c 'go mod download && go mod download -modfile=go.harness.mod'
+      - run: helper/scripts/test.sh
+      - run: helper/scripts/build.sh
+
+  supervisor:
+    name: extension on PostgreSQL ${{ matrix.pg }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        pg: [15, 16, 17, 18, 19]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build, supervisor tests and PGXS installcheck
+        run: INSTALLCHECK=1 test/supervisor/run_matrix.sh -o "$RUNNER_TEMP/pgc" ${{ matrix.pg }}
+      - name: Keep the logs
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: supervisor-pg${{ matrix.pg }}
+          path: ${{ runner.temp }}/pgc
+
+  e2e:
+    name: end to end on PostgreSQL 18 (local test provider)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Fetch modules
+        run: |
+          helper/fetch-deps.sh
+          OFFLINE=0 helper/scripts/gocmd.sh sh -c 'go mod download && go mod download -modfile=go.harness.mod'
+      # build.sh builds the production helper (and checks it carries no test code)
+      # and, separately, the test-only harness the e2e test runs against.
+      - run: helper/scripts/build.sh
+      - name: PostgreSQL 18 image
+        run: podman build -q --build-arg PGMAJOR=18 -t localhost/pgc-sup-pg18:oauth -f test/supervisor/Containerfile test/supervisor
+      - name: TLS, pg_hba, policy, helper recovery and transport against the local provider
+        run: test/e2e/run.sh
+      - name: Keep the logs
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: e2e
+          path: test/e2e/work
