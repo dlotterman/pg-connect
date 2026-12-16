@@ -1,0 +1,114 @@
+-- Extension installs, reports its version and is inert unless the supervisor runs.
+CREATE EXTENSION pg_connect;
+SELECT extversion FROM pg_extension WHERE extname = 'pg_connect';
+ extversion 
+------------
+ 0.1.1
+(1 row)
+
+SELECT pg_connect_version() = extversion AS module_matches FROM pg_extension WHERE extname = 'pg_connect';
+ module_matches 
+----------------
+ t
+(1 row)
+
+SELECT pg_connect_ready();
+ pg_connect_ready 
+------------------
+ f
+(1 row)
+
+-- Stats shape: one row, fixed columns and types.
+SELECT count(*) FROM pg_connect_stats();
+ count 
+-------
+     1
+(1 row)
+
+SELECT n, a AS column_and_type
+  FROM unnest(string_to_array(pg_get_function_arguments('pg_connect_stats'::regproc), ', ')) WITH ORDINALITY t(a, n)
+  ORDER BY n;
+ n  |              column_and_type               
+----+--------------------------------------------
+  1 | OUT generation bigint
+  2 | OUT observed_at timestamp with time zone
+  3 | OUT stale boolean
+  4 | OUT sequence numeric
+  5 | OUT state text
+  6 | OUT transport text
+  7 | OUT reconnects numeric
+  8 | OUT tunnel_packets_in numeric
+  9 | OUT tunnel_packets_out numeric
+ 10 | OUT tunnel_bytes_in numeric
+ 11 | OUT tunnel_bytes_out numeric
+ 12 | OUT tunnel_packets_dropped numeric
+ 13 | OUT listener_bound boolean
+ 14 | OUT address inet
+ 15 | OUT sessions_open bigint
+ 16 | OUT sessions_accepted numeric
+ 17 | OUT refused_no_policy numeric
+ 18 | OUT refused_global_limit numeric
+ 19 | OUT refused_peer_limit numeric
+ 20 | OUT refused_pending_limit numeric
+ 21 | OUT backend_dial_failures numeric
+ 22 | OUT bytes_peer_to_backend numeric
+ 23 | OUT bytes_backend_to_peer numeric
+ 24 | OUT sessions_closed_policy_reload numeric
+ 25 | OUT sessions_closed_address_change numeric
+ 26 | OUT policy_generation numeric
+ 27 | OUT policy_rules numeric
+ 28 | OUT setup_latency_ms numeric
+(28 rows)
+
+-- Without a current-generation sample everything but "stale" is NULL.
+SELECT stale, generation IS NULL AS generation_null, observed_at IS NULL AS observed_null, state IS NULL AS state_null,
+       transport IS NULL AS transport_null, address IS NULL AS address_null, sessions_open IS NULL AS open_null,
+       setup_latency_ms IS NULL AS latency_null
+  FROM pg_connect_stats();
+ stale | generation_null | observed_null | state_null | transport_null | address_null | open_null | latency_null 
+-------+-----------------+---------------+------------+----------------+--------------+-----------+--------------
+ t     | t               | t             | t          | t              | t            | t         | t
+(1 row)
+
+-- Both functions are revoked from PUBLIC.
+SELECT proname, EXISTS (SELECT 1 FROM aclexplode(proacl) a WHERE a.grantee = 0) AS public_grant
+  FROM pg_proc WHERE proname IN ('pg_connect_ready', 'pg_connect_stats') ORDER BY 1;
+     proname      | public_grant 
+------------------+--------------
+ pg_connect_ready | f
+ pg_connect_stats | f
+(2 rows)
+
+CREATE ROLE pgc_regress_nobody;
+SET ROLE pgc_regress_nobody;
+SELECT pg_connect_ready();
+ERROR:  permission denied for function pg_connect_ready
+SELECT * FROM pg_connect_stats();
+ERROR:  permission denied for function pg_connect_stats
+RESET ROLE;
+SELECT has_function_privilege('pgc_regress_nobody', 'pg_connect_ready()', 'EXECUTE') AS nobody_ready,
+       has_function_privilege('pgc_regress_nobody', 'pg_connect_stats()', 'EXECUTE') AS nobody_stats;
+ nobody_ready | nobody_stats 
+--------------+--------------
+ f            | f
+(1 row)
+
+DROP ROLE pgc_regress_nobody;
+DROP EXTENSION pg_connect;
+SELECT count(*) FROM pg_proc WHERE proname IN ('pg_connect_ready', 'pg_connect_stats');
+ count 
+-------
+     0
+(1 row)
+
+-- An existing installation can update without recreating the functions.
+CREATE EXTENSION pg_connect VERSION '0.1.0';
+ALTER EXTENSION pg_connect UPDATE;
+DO $$
+BEGIN
+    IF (SELECT extversion FROM pg_extension WHERE extname = 'pg_connect') <> pg_connect_version() THEN
+        RAISE EXCEPTION 'extension and module versions differ after update';
+    END IF;
+END
+$$;
+DROP EXTENSION pg_connect;

@@ -1,0 +1,514 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"pg-connect/helper/internal/enroll"
+)
+
+// fakeAPI is an in-memory Connect API with a tiny controller: each get moves
+// objects towards Ready as directed by the test.
+type fakeAPI struct {
+	mu      sync.Mutex
+	objs    map[string]map[string]any // res/name -> object
+	applies []string
+	deletes []string
+	// bindingReadyAfter is how many gets of a fresh binding return no status.
+	bindingReadyAfter int
+	bindingGets       int
+	neverReconcile    bool
+	// staleGets is how many gets keep showing the status of an older
+	// generation after a spec change, before the controller catches up.
+	staleGets int
+	// gatewayStatus overrides authority and prefix per gateway.
+	gatewayStatus map[string][2]string
+}
+
+func genOf(o map[string]any) int64 {
+	m, _ := o["metadata"].(map[string]any)
+	g, _ := m["generation"].(float64)
+	if g == 0 {
+		gi, _ := m["generation"].(int64)
+		return gi
+	}
+	return int64(g)
+}
+
+// ready is the status the controller writes for the binding's current spec.
+func (f *fakeAPI) ready(o map[string]any) map[string]any {
+	var st map[string]any
+	json.Unmarshal([]byte(readyStatus), &st)
+	if g := genOf(o); g > 0 {
+		st["observedGeneration"] = g
+	}
+	gwName, _ := o["spec"].(map[string]any)["gatewayRef"].(string)
+	if v, ok := f.gatewayStatus[gwName]; ok {
+		st["transport"].(map[string]any)["authority"] = v[0]
+		st["networkPlan"].(map[string]any)["expectedPrefix"] = v[1]
+	}
+	return st
+}
+
+func newFake() *fakeAPI { return &fakeAPI{objs: map[string]map[string]any{}} }
+
+func key(res, name string) string { return res + "/" + name }
+
+func (f *fakeAPI) put(res, name string, o map[string]any) { f.objs[key(res, name)] = o }
+
+func (f *fakeAPI) get(_ context.Context, res, name string) ([]byte, bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	o, ok := f.objs[key(res, name)]
+	if !ok {
+		return nil, false, nil
+	}
+	switch res {
+	case enroll.ConnectorRes:
+		o["status"] = map[string]any{"conditions": []any{map[string]any{"type": "Ready", "status": "True"}}}
+	case enroll.BindingRes:
+		st, _ := o["status"].(map[string]any)
+		if st == nil && !f.neverReconcile {
+			f.bindingGets++
+			if f.bindingGets > f.bindingReadyAfter {
+				o["status"] = f.ready(o)
+			}
+		} else if st != nil && !f.neverReconcile {
+			og, _ := st["observedGeneration"].(float64)
+			if ogi, ok := st["observedGeneration"].(int64); ok {
+				og = float64(ogi)
+			}
+			if g := genOf(o); g > 0 && int64(og) < g {
+				if f.staleGets > 0 {
+					f.staleGets--
+				} else {
+					o["status"] = f.ready(o)
+				}
+			}
+		}
+	}
+	b, _ := json.Marshal(o)
+	return b, true, nil
+}
+
+const readyStatus = `{"observedGeneration": 1, "location": "us-central-1",
+ "conditions": [{"type": "Ready", "status": "True", "reason": "Authorized"}],
+ "networkPlan": {"expectedPrefix": "fd12:3456:789a::5:0:0/96", "destinationPrefixes": ["fd12:3456:789a::/48", "fd53::53/128"], "mtu": 1280},
+ "transport": {"type": "masque.connect.datum.net/v1", "authority": "gw-1.masque.datumconnect.net", "vpcSelector": "ns-1/default-us-central-1"}}`
+
+func (f *fakeAPI) list(_ context.Context, res string) ([]byte, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var items []any
+	for k, o := range f.objs {
+		if strings.HasPrefix(k, res+"/") {
+			items = append(items, o)
+		}
+	}
+	return json.Marshal(map[string]any{"items": items})
+}
+
+func (f *fakeAPI) apply(_ context.Context, m []byte) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var o map[string]any
+	if err := json.Unmarshal(m, &o); err != nil {
+		return err
+	}
+	res := map[string]string{"Connector": enroll.ConnectorRes, "ConnectNetworkBinding": enroll.BindingRes,
+		"ConnectGateway": enroll.GatewayRes, "DNSRecordSet": enroll.RecordSetRes}[o["kind"].(string)]
+	name := o["metadata"].(map[string]any)["name"].(string)
+	f.applies = append(f.applies, key(res, name))
+	gen := int64(1)
+	if cur, ok := f.objs[key(res, name)]; ok { // apply keeps status; a spec change bumps the generation
+		o["status"] = cur["status"]
+		gen = genOf(cur)
+		if a, b := mustJSONString(cur["spec"]), mustJSONString(o["spec"]); a != b || gen == 0 {
+			gen++
+		}
+	}
+	o["metadata"].(map[string]any)["generation"] = gen
+	f.objs[key(res, name)] = o
+	return nil
+}
+
+func mustJSONString(v any) string { b, _ := json.Marshal(v); return string(b) }
+
+func (f *fakeAPI) delete(_ context.Context, res, name string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.deletes = append(f.deletes, key(res, name))
+	delete(f.objs, key(res, name))
+	return nil
+}
+
+func gw(name, network string) map[string]any {
+	return map[string]any{"metadata": map[string]any{"name": name},
+		"spec": map[string]any{"contractVersion": enroll.GatewayContract, "networkRef": network}}
+}
+
+func newReg(f *fakeAPI) (*registrar, *bytes.Buffer) {
+	var log bytes.Buffer
+	return &registrar{dc: f, namespace: "default", log: &log,
+		poll: time.Millisecond, stall: 20 * time.Millisecond}, &log
+}
+
+func ctx(t *testing.T) context.Context {
+	c, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	t.Cleanup(cancel)
+	return c
+}
+
+func TestRegisterFresh(t *testing.T) {
+	f := newFake()
+	f.put(enroll.GatewayRes, "gw", gw("gw", "default"))
+	f.bindingReadyAfter = 3
+	r, log := newReg(f)
+	kf := filepath.Join(t.TempDir(), "key")
+	s, err := r.run(ctx(t), "db1", kf, "", "default", false)
+	if err != nil {
+		t.Fatalf("%v\n%s", err, log)
+	}
+	if s.Address.String() != "fd12:3456:789a::5:0:1" || s.Authority != "gw-1.masque.datumconnect.net" {
+		t.Fatalf("%+v", s)
+	}
+	if fi, err := os.Stat(kf); err != nil || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("key file: %v %v", fi, err)
+	}
+	want := []string{key(enroll.ConnectorRes, "db1"), key(enroll.BindingRes, "db1")}
+	if fmt.Sprint(f.applies) != fmt.Sprint(want) {
+		t.Fatalf("applies %v", f.applies)
+	}
+	// The binding names the chosen gateway; the key never appears in the log.
+	b := f.objs[key(enroll.BindingRes, "db1")]["spec"].(map[string]any)
+	if b["gatewayRef"] != "gw" || b["connectorRef"] != "db1" {
+		t.Fatalf("binding spec %v", b)
+	}
+	seed, _ := os.ReadFile(kf)
+	if strings.Contains(log.String(), strings.TrimSpace(string(seed))) {
+		t.Fatal("the key seed was logged")
+	}
+
+	// A second run is idempotent: same key, nothing recreated, same settings.
+	f.applies = nil
+	r2, _ := newReg(f)
+	s2, err := r2.run(ctx(t), "db1", kf, "gw", "default", false)
+	if err != nil || s2.Address != s.Address || s2.Authority != s.Authority {
+		t.Fatalf("rerun: %+v %v", s2, err)
+	}
+	if len(f.deletes) != 0 {
+		t.Fatalf("rerun deleted %v", f.deletes)
+	}
+}
+
+func TestRegisterRefusesForeignConnector(t *testing.T) {
+	f := newFake()
+	f.put(enroll.GatewayRes, "gw", gw("gw", "default"))
+	f.put(enroll.ConnectorRes, "db1", map[string]any{"spec": map[string]any{"publicKey": strings.Repeat("ab", 32)}})
+	r, _ := newReg(f)
+	_, err := r.run(ctx(t), "db1", filepath.Join(t.TempDir(), "key"), "", "default", false)
+	if err == nil || !strings.Contains(err.Error(), "different public key") {
+		t.Fatalf("err %v", err)
+	}
+	if len(f.applies) != 0 {
+		t.Fatalf("applied %v", f.applies)
+	}
+}
+
+func TestRegisterRecreatesStaleBinding(t *testing.T) {
+	f := newFake()
+	f.put(enroll.GatewayRes, "gw", gw("gw", "default"))
+	f.put(enroll.BindingRes, "db1", map[string]any{
+		"spec":   map[string]any{"connectorRef": "db1", "gatewayRef": "gw", "networkRef": "default"},
+		"status": map[string]any{"observedGeneration": 1, "conditions": []any{map[string]any{"type": "Ready", "status": "False", "reason": "ConnectorNotFound"}}},
+	})
+	r, log := newReg(f)
+	s, err := r.run(ctx(t), "db1", filepath.Join(t.TempDir(), "key"), "gw", "default", false)
+	if err != nil {
+		t.Fatalf("%v\n%s", err, log)
+	}
+	if fmt.Sprint(f.deletes) != fmt.Sprint([]string{key(enroll.BindingRes, "db1")}) || !s.Address.IsValid() {
+		t.Fatalf("deletes %v settings %+v", f.deletes, s)
+	}
+}
+
+func TestRegisterGatewayChoice(t *testing.T) {
+	f := newFake()
+	r, _ := newReg(f)
+	kf := filepath.Join(t.TempDir(), "key")
+	if _, err := r.run(ctx(t), "db1", kf, "", "default", false); err == nil || !strings.Contains(err.Error(), "no managed-network-v1 gateway") {
+		t.Fatalf("no gateway: %v", err)
+	}
+	f.put(enroll.GatewayRes, "a", gw("a", "default"))
+	f.put(enroll.GatewayRes, "b", gw("b", "default"))
+	f.put(enroll.GatewayRes, "c", gw("c", "other"))
+	if _, err := r.run(ctx(t), "db1", kf, "", "default", false); err == nil || !strings.Contains(err.Error(), "several gateways") {
+		t.Fatalf("two gateways: %v", err)
+	}
+	if _, err := r.run(ctx(t), "db1", kf, "c", "default", false); err == nil || !strings.Contains(err.Error(), "serves network") {
+		t.Fatalf("wrong network: %v", err)
+	}
+	if _, err := r.run(ctx(t), "db1", kf, "new", "default", false); err == nil || !strings.Contains(err.Error(), "--create-gateway") {
+		t.Fatalf("missing gateway: %v", err)
+	}
+	if _, err := r.run(ctx(t), "db1", kf, "new", "default", true); err != nil {
+		t.Fatalf("create gateway: %v", err)
+	}
+	if _, ok := f.objs[key(enroll.GatewayRes, "new")]; !ok {
+		t.Fatal("gateway not created")
+	}
+}
+
+func TestRegisterReportsUnreconciledBinding(t *testing.T) {
+	f := newFake()
+	f.put(enroll.GatewayRes, "gw", gw("gw", "default"))
+	f.neverReconcile = true
+	r, log := newReg(f)
+	c, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	_, err := r.run(c, "db1", filepath.Join(t.TempDir(), "key"), "", "default", false)
+	if err == nil || !strings.Contains(err.Error(), "timed out waiting for binding db1") {
+		t.Fatalf("err %v", err)
+	}
+	if !strings.Contains(log.String(), "has no status after") || strings.Count(log.String(), "has no status after") != 1 {
+		t.Fatalf("log:\n%s", log)
+	}
+}
+
+func TestRegisterFlags(t *testing.T) {
+	var out, errb bytes.Buffer
+	if register([]string{"--project", "p", "--name", "n"}, &out, &errb) != exitConfig {
+		t.Fatal("missing --key-file accepted")
+	}
+	if register([]string{"--project", "p", "--name", "n", "--key-file", "rel/key"}, &out, &errb) != exitConfig {
+		t.Fatal("relative --key-file accepted")
+	}
+	if register([]string{"--project", "p", "--name", "n", "--key-file", "/a'b"}, &out, &errb) != exitConfig {
+		t.Fatal("quoted --key-file accepted")
+	}
+}
+
+func zone(name, network, domain string) map[string]any {
+	return map[string]any{"metadata": map[string]any{"name": name, "labels": map[string]any{enroll.NetworkLabel: network}},
+		"spec": map[string]any{"domainName": domain, "visibility": "Private"}}
+}
+
+func TestPublishName(t *testing.T) {
+	f := newFake()
+	f.put(enroll.ZoneRes, "managed-1", zone("managed-1", "default", "datum.internal"))
+	f.put(enroll.ZoneRes, "other", zone("other", "net2", "datum.internal"))
+	r, log := newReg(f)
+	s := enroll.Settings{Address: netip.MustParseAddr("fd12:3456:789a::5:0:1")}
+	fqdn, err := r.publishName(ctx(t), "db1", "db1.pg", "default", s)
+	if err != nil || fqdn != "db1.pg.datum.internal" {
+		t.Fatalf("%q %v\n%s", fqdn, err, log)
+	}
+	o := f.objs[key(enroll.RecordSetRes, "pg-connect-db1")]
+	spec := o["spec"].(map[string]any)
+	rec := spec["records"].([]any)[0].(map[string]any)
+	if spec["dnsZoneRef"].(map[string]any)["name"] != "managed-1" || spec["recordType"] != "AAAA" ||
+		rec["name"] != "db1.pg" || rec["aaaa"].(map[string]any)["content"] != "fd12:3456:789a::5:0:1" {
+		t.Fatalf("record set %v", o)
+	}
+	// Re-running with a new address updates our own record set.
+	s.Address = netip.MustParseAddr("fd12:3456:789a::9:0:1")
+	if _, err := r.publishName(ctx(t), "db1", "db1.pg", "default", s); err != nil {
+		t.Fatal(err)
+	}
+	rec = f.objs[key(enroll.RecordSetRes, "pg-connect-db1")]["spec"].(map[string]any)["records"].([]any)[0].(map[string]any)
+	if rec["aaaa"].(map[string]any)["content"] != "fd12:3456:789a::9:0:1" {
+		t.Fatalf("not updated: %v", rec)
+	}
+}
+
+func TestPublishNameRefusals(t *testing.T) {
+	s := enroll.Settings{Address: netip.MustParseAddr("fd12:3456:789a::5:0:1")}
+	f := newFake()
+	r, _ := newReg(f)
+	if _, err := r.publishName(ctx(t), "db1", "db1", "default", s); err == nil || !strings.Contains(err.Error(), "no private DNS zone") {
+		t.Fatalf("no zone: %v", err)
+	}
+	f.put(enroll.ZoneRes, "managed-1", zone("managed-1", "default", "datum.internal"))
+	for _, bad := range []string{"db1.datum.internal", "DB1", "db_1", "db1.", "-db1", ""} {
+		if _, err := r.publishName(ctx(t), "db1", bad, "default", s); err == nil {
+			t.Errorf("accepted name %q", bad)
+		}
+	}
+	// A record set of that name that is not ours.
+	f.put(enroll.RecordSetRes, "pg-connect-db1", map[string]any{"metadata": map[string]any{"name": "pg-connect-db1"},
+		"spec": map[string]any{"dnsZoneRef": map[string]any{"name": "managed-1"}}})
+	if _, err := r.publishName(ctx(t), "db1", "db1", "default", s); err == nil || !strings.Contains(err.Error(), "not made by pg-connect") {
+		t.Fatalf("foreign record set: %v", err)
+	}
+	// Someone else already publishes the name.
+	f2 := newFake()
+	f2.put(enroll.ZoneRes, "managed-1", zone("managed-1", "default", "datum.internal"))
+	f2.put(enroll.RecordSetRes, "theirs", map[string]any{"metadata": map[string]any{"name": "theirs"},
+		"spec": map[string]any{"dnsZoneRef": map[string]any{"name": "managed-1"}, "records": []any{map[string]any{"name": "db1"}}}})
+	r2, _ := newReg(f2)
+	if _, err := r2.publishName(ctx(t), "db1", "db1", "default", s); err == nil || !strings.Contains(err.Error(), "already published") {
+		t.Fatalf("taken name: %v", err)
+	}
+}
+
+// A gateway move: the binding is still Ready from its old generation, with the
+// old gateway's authority and address. register must wait for the new status.
+func TestRegisterWaitsForStatusOfTheCurrentSpec(t *testing.T) {
+	f := newFake()
+	f.put(enroll.GatewayRes, "old", gw("old", "default"))
+	f.put(enroll.GatewayRes, "new", gw("new", "default"))
+	f.gatewayStatus = map[string][2]string{
+		"old": {"gw-old.masque.datumconnect.net", "fd12:3456:789a::5:0:0/96"},
+		"new": {"gw-new.masque.datumconnect.net", "fd12:3456:789a::b:0:0/96"},
+	}
+	r, log := newReg(f)
+	kf := filepath.Join(t.TempDir(), "key")
+	s, err := r.run(ctx(t), "db1", kf, "old", "default", false)
+	if err != nil || s.Authority != "gw-old.masque.datumconnect.net" {
+		t.Fatalf("first: %+v %v\n%s", s, err, log)
+	}
+	f.staleGets = 3
+	s, err = r.run(ctx(t), "db1", kf, "new", "default", false)
+	if err != nil {
+		t.Fatalf("%v\n%s", err, log)
+	}
+	if s.Authority != "gw-new.masque.datumconnect.net" || s.Address.String() != "fd12:3456:789a::b:0:1" {
+		t.Fatalf("took the old gateway's status: %+v", s)
+	}
+	if !strings.Contains(log.String(), "status not yet updated for the current spec") {
+		t.Fatalf("log:\n%s", log)
+	}
+
+	// A controller that never catches up: a timeout, not the old settings.
+	f.staleGets = 1 << 30
+	c, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	if _, err := r.run(c, "db1", kf, "old", "default", false); err == nil || !strings.Contains(err.Error(), "timed out") {
+		t.Fatalf("stale status accepted: %v", err)
+	}
+}
+
+func TestBindingCurrent(t *testing.T) {
+	var b enroll.Binding
+	if !b.Current() {
+		t.Fatal("no generation: want current")
+	}
+	b.Metadata.Generation = 2
+	if b.Current() {
+		t.Fatal("generation 2, nothing observed: want not current")
+	}
+	b.Status.ObservedGeneration = 1
+	if b.Current() {
+		t.Fatal("observed 1 of 2: want not current")
+	}
+	b.Status.Conditions = []enroll.Condition{{Type: "Ready", Status: "True", ObservedGeneration: 2}}
+	if !b.Current() {
+		t.Fatal("Ready condition observed 2: want current")
+	}
+}
+
+func TestConfOutNeverTouchesTheKey(t *testing.T) {
+	d := t.TempDir()
+	kf := filepath.Join(d, "key")
+	if err := os.WriteFile(kf, []byte("seed\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(d, "link.conf")
+	os.Symlink(kf, link)
+	hard := filepath.Join(d, "hard.conf")
+	os.Link(kf, hard)
+	for _, bad := range []string{kf, filepath.Join(d, ".", "key"), filepath.Join(d, "x", "..", "key"), link, hard, d} {
+		if err := checkConfOut(bad, kf); err == nil {
+			t.Errorf("accepted --conf-out %s", bad)
+		}
+		if err := writeConf(bad, kf, "pg_connect.authority = 'x'\n"); err == nil {
+			t.Errorf("wrote --conf-out %s", bad)
+		}
+	}
+	if b, _ := os.ReadFile(kf); string(b) != "seed\n" {
+		t.Fatal("key changed")
+	}
+	// A relative path that names the key, from its directory.
+	wd, _ := os.Getwd()
+	os.Chdir(d)
+	err := checkConfOut("key", kf)
+	os.Chdir(wd)
+	if err == nil {
+		t.Error("accepted relative --conf-out naming the key")
+	}
+	// A normal write, then a rewrite: replaced whole, mode 0644, no temp files left.
+	conf := filepath.Join(d, "pg-connect.conf")
+	for _, body := range []string{"one\n", "two\n"} {
+		if err := writeConf(conf, kf, body); err != nil {
+			t.Fatal(err)
+		}
+		if b, _ := os.ReadFile(conf); string(b) != body {
+			t.Fatalf("conf %q", b)
+		}
+	}
+	if fi, _ := os.Stat(conf); fi.Mode().Perm() != 0o644 {
+		t.Fatalf("mode %v", fi.Mode())
+	}
+	ents, _ := os.ReadDir(d)
+	for _, e := range ents {
+		if strings.Contains(e.Name(), ".tmp") {
+			t.Fatalf("temp file left: %s", e.Name())
+		}
+	}
+	// register refuses before creating anything (the datumctl named here does not exist).
+	var out, errb bytes.Buffer
+	nk := filepath.Join(d, "new.key")
+	if rc := register([]string{"--project", "p", "--name", "n", "--key-file", nk, "--conf-out", nk, "--datumctl", "/nonexistent"}, &out, &errb); rc != exitConfig {
+		t.Fatalf("rc %d: %s", rc, errb.String())
+	}
+	if _, err := os.Stat(nk); err == nil {
+		t.Fatal("key created although --conf-out was refused")
+	}
+}
+
+func TestPublishNameConflictForms(t *testing.T) {
+	s := enroll.Settings{Address: netip.MustParseAddr("fd12:3456:789a::5:0:1")}
+	for _, existing := range []string{"db1", "DB1", "db1.", "db1.datum.internal", "DB1.Datum.Internal.", "db1.datum.internal."} {
+		f := newFake()
+		f.put(enroll.ZoneRes, "managed-1", zone("managed-1", "default", "datum.internal"))
+		f.put(enroll.RecordSetRes, "theirs", map[string]any{"metadata": map[string]any{"name": "theirs"},
+			"spec": map[string]any{"dnsZoneRef": map[string]any{"name": "managed-1"}, "records": []any{map[string]any{"name": existing}}}})
+		r, _ := newReg(f)
+		if _, err := r.publishName(ctx(t), "db1", "db1", "default", s); err == nil || !strings.Contains(err.Error(), "already published") {
+			t.Errorf("existing %q: %v", existing, err)
+		}
+		if _, ok := f.objs[key(enroll.RecordSetRes, "pg-connect-db1")]; ok {
+			t.Errorf("existing %q: record set applied anyway", existing)
+		}
+	}
+	// A record list that does not decode is an error, not "no conflict".
+	f := newFake()
+	f.put(enroll.ZoneRes, "managed-1", zone("managed-1", "default", "datum.internal"))
+	bad := &badListAPI{fakeAPI: f}
+	r, _ := newReg(f)
+	r.dc = bad
+	if _, err := r.publishName(ctx(t), "db1", "db1", "default", s); err == nil || !strings.Contains(err.Error(), "list DNS record sets") {
+		t.Fatalf("undecodable list: %v", err)
+	}
+	if _, ok := f.objs[key(enroll.RecordSetRes, "pg-connect-db1")]; ok {
+		t.Fatal("applied after an undecodable list")
+	}
+}
+
+type badListAPI struct{ *fakeAPI }
+
+func (b *badListAPI) list(c context.Context, res string) ([]byte, error) {
+	if res == enroll.RecordSetRes {
+		return []byte(`{"items": "not a list"}`), nil
+	}
+	return b.fakeAPI.list(c, res)
+}

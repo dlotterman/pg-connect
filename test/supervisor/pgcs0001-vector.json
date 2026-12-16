@@ -1,0 +1,40 @@
+{
+  "comment": "fallback vector generated from the contract by test/supervisor/gen_vector.py; word 1 is patched to now by the test",
+  "header": "PGCS0001",
+  "words": [
+    1,
+    1000,
+    2,
+    2,
+    3,
+    101,
+    102,
+    103,
+    104,
+    105,
+    1,
+    18230591307594116045,
+    66,
+    7,
+    114,
+    115,
+    116,
+    117,
+    118,
+    119,
+    18446744073709551615,
+    121,
+    122,
+    123,
+    124,
+    125,
+    126,
+    0
+  ],
+  "expect": {
+    "state": "fallback",
+    "transport": "h2",
+    "address": "fd00:1234:5678:abcd::42",
+    "bytes_peer_to_backend": "18446744073709551615"
+  }
+}

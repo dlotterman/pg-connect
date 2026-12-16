@@ -1,0 +1,118 @@
+#!/bin/bash
+# End to end: the real pg_connect extension supervises the real pg-connect-helper inside
+# PostgreSQL 18, against the test-only masquetest harness. Local only; no Datum provider.
+#   prerequisites: helper/scripts/build.sh (helper/bin), image localhost/pgc-sup-pg18
+#   (test/supervisor/run_matrix.sh builds it). Output: test/e2e/work/e2e.out (gitignored).
+set -euo pipefail
+ROOT=$(cd "$(dirname "$0")/../.." && pwd)
+W="$ROOT/test/e2e/work"; mkdir -p "$W"; rm -f "$W"/info "$W"/grant.json "$W"/provider-ca.pem
+exec > >(tee "$W/e2e.out") 2>&1
+PG=pgc-e2e-pg HARNESS=pgc-e2e-harness IMG=localhost/pgc-sup-pg18:oauth GOIMG=docker.io/library/golang:1.27-bookworm
+export PGPASSWORD=e2e
+fails=0
+check() { if eval "$2"; then echo "PASS  $1"; else echo "FAIL  $1"; fails=$((fails+1)); fi; }
+down() { podman rm -f -t 5 $PG >/dev/null 2>&1 || true; podman rm -f -t 0 $HARNESS >/dev/null 2>&1 || true; }
+trap down EXIT
+sql() { podman exec $PG psql -X -qAt -U postgres -c "$1"; }
+plog() { podman logs $PG > "$W/pg.log" 2>&1 || true; cat "$W/pg.log"; }
+wait_ready() { for i in $(seq 150); do [ "$(sql 'select pg_connect_ready()' 2>/dev/null)" = t ] && return 0; sleep 0.2; done; return 1; }
+gen() { sql "select generation from pg_connect_stats()"; }
+tpsql() { podman exec -e PGPASSWORD=e2e -e PGCONNECT_TIMEOUT=10 $PG psql -X -qAt -v ON_ERROR_STOP=1 \
+  "host=db.test hostaddr=127.0.0.1 port=$1 user=postgres dbname=postgres sslmode=verify-full sslrootcert=/var/lib/postgresql/certs/ca.crt channel_binding=require" -c "$2"; }
+
+down
+echo "== start the masquetest harness; PostgreSQL joins its network namespace (survives PG restarts)"
+podman run -d --name $HARNESS --network=none -v "$ROOT/helper/bin:/bin-h:ro" -v "$W:/work" $GOIMG \
+  /bin-h/pgc-harness --ca-out /work/provider-ca.pem --grant-out /work/grant.json --info-out /work/info \
+  --bridge 6432=fd20:0:ff:a::1,6433=fd20:0:ff:b::1,6434=fd20:0:ff:c::1 >/dev/null
+for i in $(seq 100); do [ -s "$W/info" ] && break; sleep 0.1; done
+AUTH=$(sed -n 's/^authority=//p' "$W/info"); VPC=$(sed -n 's/^vpc=//p' "$W/info")
+printf 'fd20:0:ff:a::/64 127.0.1.17\nfd20:0:ff:b::/64 127.0.1.18\n' > "$W/policy"
+
+echo "== start PostgreSQL 18, build and install pg_connect and the helper"
+podman run -d --name $PG --network container:$HARNESS -e POSTGRES_PASSWORD=e2e -v "$ROOT:/repo:ro" $IMG >/dev/null
+for i in $(seq 60); do podman exec $PG pg_isready -q -U postgres 2>/dev/null && break; sleep 0.5; done; sleep 1
+podman exec -u root $PG bash -ec '
+  rm -rf /build && mkdir /build && cp -r /repo/Makefile /repo/pg_connect.control /repo/src /repo/sql /build/
+  cd /build && make -s -j1 with_llvm=no >/dev/null && make -s with_llvm=no install >/dev/null
+  install -d -o root -m 0755 /usr/local/lib/pg-connect
+  install -o root -m 0755 /repo/helper/bin/pg-connect-helper /usr/local/lib/pg-connect/pg-connect-helper
+  d=/var/lib/postgresql/certs; mkdir -p $d; cd $d
+  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 2 -subj "/CN=e2e CA" -keyout ca.key -out ca.crt 2>/dev/null
+  openssl req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -subj "/CN=db.test" -keyout server.key -out server.csr 2>/dev/null
+  printf "subjectAltName=DNS:db.test\nextendedKeyUsage=serverAuth\n" > ext.cnf
+  openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial -days 2 -extfile ext.cnf -out server.crt 2>/dev/null
+  chown postgres:postgres *; chmod 600 server.key ca.key
+  install -d -o postgres -m 0700 /var/lib/postgresql/pgc'
+for f in grant.json provider-ca.pem policy; do podman cp "$W/$f" $PG:/var/lib/postgresql/pgc/$f; done
+podman exec -u root $PG sh -c 'cd /var/lib/postgresql/pgc && chown postgres:postgres * && chmod 600 grant.json && chmod 644 provider-ca.pem policy'
+
+echo "== configure: preload, GUCs, TLS, pg_hba (127.0.1.17 allowed, 127.0.1.18 rejected)"
+podman exec -u postgres $PG bash -ec 'cat > $PGDATA/pg_hba.conf <<HBA
+local   all all                trust
+hostssl all all 127.0.1.17/32  scram-sha-256
+host    all all 0.0.0.0/0      reject
+HBA'
+sql "alter system set shared_preload_libraries = 'pg_connect'"
+for kv in "enabled=on" "helper_path='/usr/local/lib/pg-connect/pg-connect-helper'" "authority='$AUTH'" "vpc='$VPC'" \
+  "ca_file='/var/lib/postgresql/pgc/provider-ca.pem'" "grant_file='/var/lib/postgresql/pgc/grant.json'" \
+  "policy_file='/var/lib/postgresql/pgc/policy'" "drain_timeout_ms=3000"; do sql "alter system set pg_connect.$kv"; done
+sql "alter system set ssl=on"; sql "alter system set ssl_cert_file='/var/lib/postgresql/certs/server.crt'"
+sql "alter system set ssl_key_file='/var/lib/postgresql/certs/server.key'"; sql "alter system set password_encryption='scram-sha-256'"
+sql "alter user postgres password 'e2e'"
+podman restart -t 20 $PG >/dev/null
+for i in $(seq 60); do podman exec $PG pg_isready -q -U postgres 2>/dev/null && break; sleep 0.5; done
+sql "create extension pg_connect"
+
+echo; echo "== 1. supervisor launches the helper; readiness and stats reach SQL"
+check "pg_connect_ready() becomes true" wait_ready
+sleep 1.5
+sql "select state, transport, address, listener_bound, policy_rules, stale from pg_connect_stats()"
+check "stats: up over h3 with an address, 2 rules, fresh" '[ "$(sql "select state||transport||(address is not null)||policy_rules||stale from pg_connect_stats()")" = "uph3true2false" ]'
+plog | grep -E "lifecycle event=(child_forked|helper_entered|listener_ready)" | tail -3
+
+echo; echo "== 2. psql through the tunnel (verify-full + SCRAM channel binding)"
+check "peer A reaches the database from 127.0.1.17" '[ "$(tpsql 6432 "select inet_client_addr()")" = "127.0.1.17" ]'
+check "peer B is rejected by pg_hba" '! tpsql 6433 "select 1" 2>/dev/null'
+check "peer C (no policy) is refused" '! tpsql 6434 "select 1" 2>/dev/null'
+sleep 1.5
+sql "select sessions_accepted, refused_no_policy, bytes_peer_to_backend > 0 from pg_connect_stats()"
+check "stats count the refused unknown peer" '[ "$(sql "select refused_no_policy >= 1 from pg_connect_stats()")" = t ]'
+
+echo; echo "== 3. pg_reload_conf() forwards SIGHUP: policy reload maps peer B onto 127.0.1.17"
+g0=$(gen); pg0=$(sql "select policy_generation from pg_connect_stats()")
+printf 'fd20:0:ff:a::/64 127.0.1.17\nfd20:0:ff:b::/64 127.0.1.17\n' > "$W/policy"
+podman cp "$W/policy" $PG:/var/lib/postgresql/pgc/policy; podman exec -u root $PG chown postgres:postgres /var/lib/postgresql/pgc/policy
+sql "select pg_reload_conf()" >/dev/null; sleep 2
+check "policy generation advanced, helper not restarted" '[ "$(sql "select policy_generation from pg_connect_stats()")" -gt "$pg0" ] && [ "$(gen)" = "$g0" ]'
+check "peer B now allowed" '[ "$(tpsql 6433 "select inet_client_addr()")" = "127.0.1.17" ]'
+
+echo; echo "== 4. helper killed with SIGKILL: supervisor restarts it, new generation"
+hpid=$(podman exec $PG pgrep -f pg-connect-helper); podman exec -u root $PG kill -9 "$hpid"
+sleep 0.5; check "readiness returns after restart" wait_ready
+check "generation increased" '[ "$(gen)" -gt "$g0" ]'
+plog | grep -E "helper_exit .*signal=9" | tail -1
+check "psql works after restart" '[ "$(tpsql 6432 "select 1")" = 1 ]'
+
+echo; echo "== 5. SIGINT to the supervisor restarts the helper"
+g1=$(gen); wpid=$(podman exec $PG pgrep -f "pg_connect supervisor"); podman exec -u root $PG kill -INT "$wpid"
+sleep 0.5; check "ready again after SIGINT" wait_ready
+check "generation increased after SIGINT" '[ "$(gen)" -gt "$g1" ]'
+
+echo; echo "== 6. provider ends the session: helper reconnects, no restart"
+g2=$(gen); r0=$(sql "select reconnects from pg_connect_stats()")
+podman exec $HARNESS /bin-h/pgc-harness ctl end-session >/dev/null; sleep 4
+check "same generation, reconnects +1, state up" '[ "$(gen)" = "$g2" ] && [ "$(sql "select reconnects from pg_connect_stats()")" -gt "$r0" ] && [ "$(sql "select state from pg_connect_stats()")" = up ]'
+
+echo; echo "== 7. server shutdown drains and reaps the helper"
+podman exec -u postgres $PG pg_ctl stop -m fast -D /var/lib/postgresql/data >/dev/null 2>&1 || true
+sleep 3
+plog | grep -E "helper_stopping|helper_exit|helper reaped" | tail -3
+plog >/dev/null
+check "helper exited 0 (clean stop) and was reaped" 'grep -q "helper_exit .*exit_code=0" "$W/pg.log" && grep -q "helper reaped on shutdown" "$W/pg.log"'
+
+echo; echo "== secrets: no grant token in the PostgreSQL log"
+tok=$(python3 -I -c "import json,sys;print(json.load(open(sys.argv[1]))['credential'])" "$W/grant.json")
+plog >/dev/null
+check "grant token absent from server log" '! grep -qF "$tok" "$W/pg.log"'
+echo; [ $fails = 0 ] && echo "ALL E2E CHECKS PASSED" || { echo "$fails CHECK(S) FAILED"; exit 1; }

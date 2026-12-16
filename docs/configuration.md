@@ -1,0 +1,197 @@
+# pg_connect configuration
+
+Set these values in `postgresql.conf` and restart PostgreSQL. Append
+`pg_connect` to any existing list in `shared_preload_libraries`. Only a
+superuser can change these settings.
+
+```conf
+shared_preload_libraries = 'pg_connect'
+pg_connect.enabled = on
+pg_connect.helper_path = '/usr/lib/postgresql/18/bin/pg-connect-helper'
+pg_connect.authority = 'gateway.example:443'
+pg_connect.vpc = 'my-namespace/my-vpc'
+pg_connect.key_file = '/var/lib/postgresql/pg-connect.key'   # or grant_file
+pg_connect.policy_file = '/etc/postgresql/pg-connect.policy'
+```
+
+## Getting `authority`, `vpc` and the key: `pg-connect-helper register`
+
+Run this as the PostgreSQL OS user with `datumctl` logged in to the project.
+Choose separate paths for the private key and the configuration file. The
+user needs write access to both directories.
+
+```sh
+pg-connect-helper register --project my-project --name db1 \
+    --key-file /var/lib/postgresql/pg-connect.key \
+    --conf-out /etc/postgresql/pg-connect.conf
+```
+
+Registration proceeds in six steps.
+
+1. Load the device key or create an Ed25519 seed in a mode `0600` file.
+2. Select the network's only `managed-network-v1` gateway. Use
+   `--gateway NAME` to choose one and `--create-gateway` to create it if
+   missing. The network and namespace both default to `default`. Override
+   them with `--network` and `--namespace`.
+3. Create or reuse the Connector. An existing Connector must have the same
+   public key. The private key stays on disk.
+4. Apply the network binding and wait for a Ready status that matches the
+   current configuration. Moving to a different gateway can change the
+   address. A binding stuck at `ConnectorNotFound` is deleted and recreated.
+5. If you supply `--dns-name db1`, publish an AAAA record for
+   `db1.datum.internal` in the network's private zone. The record set is
+   `pg-connect-<name>` with a 30-second TTL. Registration refuses a name
+   another record set already publishes.
+6. Write `key_file`, `authority` and `vpc` to `--conf-out` by atomic rename,
+   or print them to stdout if you omit the flag. Include the file from
+   `postgresql.conf`. The `Ready` line on stderr gives the device address.
+
+The default timeout for registration is 5 minutes. If a new gateway needs
+more time, try `--timeout 15m`. After 90 seconds without binding status the
+helper logs a warning and keeps waiting. Use `--datumctl PATH` to select a
+specific CLI binary.
+
+Only registration needs Datum API access. Repeat it if the gateway or
+binding placement changes. Include `--dns-name` again to update the record.
+
+## Server settings
+
+Prefix each name below with `pg_connect.`. Invalid setting values can prevent
+PostgreSQL from starting. When `enabled` is on, the library also checks that
+all required settings are present and exactly one credential is configured.
+The [file checks](#checks-at-every-helper-start) run later.
+
+| Setting | Default | Valid values | Passed as |
+| --- | --- | --- | --- |
+| `enabled` | `off` | bool | (not passed) |
+| `helper_path` | `''` | absolute path; required when enabled | executable |
+| `authority` | `''` | non-empty, no whitespace; required when enabled | `--authority` |
+| `endpoint` | `''` | no whitespace; empty means the authority | `--endpoint` (omitted if empty) |
+| `server_name` | `''` | TLS name verified on the provider's certificate; empty means the authority's host | `--server-name` (omitted if empty) |
+| `vpc` | `''` | `namespace/name`; required when enabled | `--vpc` |
+| `ca_file` | `''` | absolute path; empty means system roots | `--ca-file` (omitted if empty) |
+| `key_file` | `''` | absolute path | `--key-file` (omitted if empty) |
+| `grant_file` | `''` | absolute path | `--grant-file` (omitted if empty) |
+| `policy_file` | `''` | absolute path; required when enabled | `--policy` |
+| `backend_address` | `127.0.0.1:5432` | IPv4 `127.x.y.z:port`, port 1-65535 | `--backend` |
+| `listen_port` | `5432` | 1-65535 | `--listen-port` |
+| `http` | `auto` | `auto`, `h3`, `h2` | `--http` |
+| `max_connections` | `64` | 1-1024 | `--max-connections` |
+| `max_pending` | `16` | 1-1024 | `--max-pending` |
+| `max_connections_per_peer` | `8` | 1-1024 per matching policy rule | `--max-connections-per-peer` |
+| `setup_timeout_ms` | `10000` | 1-120000 ms | `--setup-timeout-ms` |
+| `drain_timeout_ms` | `10000` | 1-120000 ms | `--drain-timeout-ms` |
+| `keepalive_ms` | `5000` | 1000-120000 ms | `--keepalive-ms` |
+| `oauth_issuer` | `''` | `https://...`, no query/fragment/userinfo | `--oauth-issuer` (omitted if empty) |
+| `oauth_audience` | `''` | no whitespace; **required with an issuer** | `--oauth-audience` |
+| `oauth_identity_claim` | `''` (= `email`) | `email` or `sub` | `--oauth-identity-claim` (omitted if empty) |
+| `oauth_ca_file` | `''` | absolute path; empty means system roots | `--oauth-ca-file` (omitted if empty) |
+| `oauth_socket` | `''` (= `$PGDATA/pg_connect_oauth.sock`) | absolute path, at most 107 bytes | `--oauth-socket` (the resolved path, whenever an issuer is set) |
+| `oauth_timeout_ms` | `2000` | 50-60000 ms | (read by the validator only) |
+
+Exactly one of `key_file` and `grant_file` must be set when enabled. Time settings
+accept PostgreSQL units (`3s`). On shutdown the supervisor sends SIGTERM and waits
+`drain_timeout_ms` + 2 s before SIGKILL.
+
+## When the helper exits
+
+While PostgreSQL is running, the worker retries after 1, 2, 4, 8, 16 and
+then 30 seconds. After 60 seconds of helper uptime the delay resets to 1 second.
+
+Exit 4 means another client took the session with the same credential.
+The supervisor then **parks** and logs
+`lifecycle event=parked reason=session_replaced` at WARNING.
+`pg_connect_ready()` stays false. Stop the other client, then run
+`SELECT pg_reload_conf()` (logs `event=unparked`), send SIGINT to the
+`pg_connect supervisor` process, or restart the server. Restarting
+automatically would take the session back and the two would flap forever.
+
+### When a peer disappears
+
+When a client is revoked, or its host or tunnel dies, the server's own tunnel stays
+up, so the helper gets no signal except silence. It detects a vanished peer with
+TCP keepalive on each tunnel connection: probes start after `keepalive_ms` of
+idleness, every `keepalive_ms`, and 3 unanswered probes end the connection. The same
+bound, 4 × `keepalive_ms`, applies as a TCP user timeout to data the peer stops
+acknowledging, so a busy session (a backend streaming rows) ends as quickly as an
+idle one. Without it, the user timeout would be the full retransmission backoff.
+With the default of 5 s, the backend of a vanished peer ends at most about 20 s
+after the peer's last packet. Connect itself took between 4 and 57 s to cut off a
+revoked client (measured 2026-12-16), so that usually dominates.
+
+Also set `client_connection_check_interval = 1000` on the server, so that a backend
+that is busy in a query notices the closed connection, and have clients use
+`keepalives_idle=3 keepalives_interval=2 keepalives_count=3 tcp_user_timeout=10000`.
+
+## Checks at every helper start
+
+Before forking, the worker checks the executable and the files below.
+If a check fails, it logs `event=start_refused`, skips the launch and retries
+with the [usual backoff](#when-the-helper-exits).
+
+- `helper_path` must point to an executable regular file owned by root or
+  the server user. It must have no group or world write permission, setuid
+  or setgid bit, or Linux file capabilities.
+- The policy, key, grant and CA files (including `oauth_ca_file`) must be
+  regular files owned by the server user and smaller than 64 KiB. The last
+  path component cannot be a symlink. Keys and grants require mode `0600`.
+
+After launch, the helper opens and validates the files. It also rejects
+group- or world-writable policy and CA files. A startup validation error
+here gives `helper_exit` with code 2. PostgreSQL stays running in both cases.
+
+## SQL
+
+`pg_connect_ready()` is true once the current helper generation sent `S` then `R`.
+`pg_connect_stats()` returns one row of the latest validated statistics; every column
+except `stale` is NULL without a current-generation sample. `stale` is true when no
+packet arrived for more than 3 s (the last values stay visible). Both functions are
+revoked from PUBLIC. Dropping the extension does not stop the worker.
+
+## Datum identity login (PostgreSQL 18+)
+
+`make` builds a second module, `pg_connect_oauth.so`, when `pg_config --version` is 18 or newer
+(it needs `libkrb5-dev` / `krb5-devel` because `libpq/oauth.h` includes `gssapi.h`; `make PG_OAUTH=no`
+skips it, and 15-17 never build it). It is an OAuth *validator*: it hands the bearer token to the
+helper, which verifies it (JWKS, signature, issuer, audience, expiry) and returns the identity. The
+validator holds no crypto and does no HTTP.
+
+```conf
+# postgresql.conf
+shared_preload_libraries = 'pg_connect'
+oauth_validator_libraries = 'pg_connect_oauth'
+pg_connect.oauth_issuer = 'https://auth.datum.net'
+pg_connect.oauth_audience = 'my-database-audience'      # dedicated to THIS database, see below
+#pg_connect.oauth_identity_claim = 'email'              # or 'sub'
+#pg_connect.oauth_socket = '/run/postgresql/pg_connect_oauth.sock'   # if $PGDATA is too long
+#pg_connect.oauth_timeout_ms = 2000
+```
+
+```conf
+# pg_hba.conf (TLS only)
+hostssl all all 0.0.0.0/0  oauth issuer="https://auth.datum.net" scope="openid email" validator=pg_connect_oauth map=datum
+# pg_ident.conf: identity (the email or sub claim) -> database role
+datum  alice@example.com  alice
+```
+
+- **The audience must be dedicated to this database.** Datum's `datumctl` tokens carry `datumctl`'s own client
+  id in `aud`. Do **not** put that value in `oauth_audience` in production: any `datumctl` token (which also
+  controls its owner's Datum account) could then log in. Treat such a setup as a lab only.
+- The audience is required with an issuer; `oauth_audience`, `oauth_identity_claim` and `oauth_ca_file`
+  without an issuer stop the server. They take effect only with `pg_connect.enabled = on` (the supervisor
+  starts the helper's verifier; it works whether or not the tunnel is up). `oauth_socket` and
+  `oauth_timeout_ms` are also read by the validator when `pg_connect` is not preloaded (plain placeholders).
+- **Socket path.** The default is `$PGDATA/pg_connect_oauth.sock` (the data directory is mode 0700, owned by the
+  server user). A Unix socket path is limited to 107 bytes: if `$PGDATA` is too long, the server refuses to
+  start with a message naming `pg_connect.oauth_socket`; set a short absolute path. The helper creates the
+  socket with mode 0600 and answers only its own uid; the validator sends a token only to a listener of the
+  server's own uid.
+- **Fail closed, never hang.** If the helper is missing, refusing, slow or sends a malformed reply, the login
+  is refused within `oauth_timeout_ms` and the log shows `pg_connect_oauth: ... (failing closed)`. Rejections
+  log `token rejected by the helper for role "r": reason=<reason>`; tokens are never logged.
+- The helper fetches the issuer's discovery document and JWKS over the **host** network, honouring `HTTPS_PROXY`
+  and `NO_PROXY` of the helper's environment (nothing is configured by pg_connect). `oauth_ca_file` replaces
+  the system roots for that TLS (test or private issuers).
+- Only RS256 and ES256 JWTs are accepted. `email` identities with `email_verified: false` are refused.
+- Not available: OAuth counters in `pg_connect_stats()` (the `PGCS0001` packet is unchanged); the helper logs
+  counters every 5 minutes. See the contract, section 7.

@@ -1,0 +1,32 @@
+# Rendered by demo_apply in test/live/demo.sh (@NAME@, @DB_ADDR@, @PLACEMENTS@). No secrets here:
+# the role password comes from Secret @NAME@-cred via envFrom; the CA cert (public) from ConfigMap @NAME@-ca.
+apiVersion: compute.datumapis.com/v1alpha
+kind: Workload
+metadata: {name: @NAME@, namespace: default}
+spec:
+  placements:
+@PLACEMENTS@
+  template:
+    spec:
+      networkInterfaces:
+      - {name: eth0, ipFamilies: [IPv6], network: {name: default}}
+      runtime:
+        class: general-purpose
+        resources: {instanceType: datumcloud-d1-micro-1}
+        sandbox:
+          containers:
+          - name: app
+            image: docker.io/library/postgres:18-alpine
+            command: ["sh", "/script/loop.sh"]
+            env:
+            - {name: DB_ADDR, value: "@DB_ADDR@"}
+            envFrom:
+            - secretRef: {name: @NAME@-cred}
+            volumeAttachments:
+            - {name: ca, mountPath: /ca}
+            - {name: script, mountPath: /script}
+      volumes:
+      - name: ca
+        configMap: {name: @NAME@-ca}
+      - name: script
+        configMap: {name: @NAME@-script}

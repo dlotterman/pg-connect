@@ -1,0 +1,13 @@
+# Derived test image: official postgres image + server dev headers + toolchain.
+# Build: podman build --build-arg PGMAJOR=18 -t localhost/pgc-sup-pg18:oauth -f test/supervisor/Containerfile test/supervisor
+# PG 18+ also gets libkrb5-dev (server/libpq/oauth.h pulls in gssapi.h through libpq-be.h);
+# libpq-dev (client headers for the OAuth bearer-token test client) is already a dependency
+# of postgresql-server-dev-N. ca-certificates: the helper verifies the Connect gateway
+# (Let's Encrypt) against system roots, and the base image ships none.
+ARG PGMAJOR=18
+FROM docker.io/library/postgres:${PGMAJOR}
+ARG PGMAJOR
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends postgresql-server-dev-${PGMAJOR} build-essential python3 ca-certificates \
+ && if [ "${PGMAJOR}" -ge 18 ]; then apt-get install -y --no-install-recommends libkrb5-dev libpq-dev; fi \
+ && rm -rf /var/lib/apt/lists/*

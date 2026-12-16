@@ -1,0 +1,1075 @@
+#!/usr/bin/env python3
+"""Supervisor tests for pg_connect against fake_helper. Runs as root *inside* the
+test container (see run_matrix.sh); every cluster runs as the postgres user.
+
+Usage: run_tests.py --major N --out DIR [--only NAME ...] [--jobs K]
+Expects: pg_connect installed into the server, /build/fake_helper compiled,
+         PG binaries in /usr/lib/postgresql/N/bin.
+"""
+import argparse
+import concurrent.futures as cf
+import datetime
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import traceback
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+FAKE = os.environ.get('FAKE_HELPER', '/build/fake_helper')
+MAJOR = 0
+BIN = ''
+OUT = Path('/out')
+EVENT = re.compile(r'^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d{3}) \S+ \[(\d+)\] (\w+):\s+pg_connect lifecycle event=(\w+) ?(.*)$')
+
+
+class Skip(Exception):
+    pass
+
+
+def sh(*args, user=None, check=True, timeout=60, env=None):
+    cmd = list(args)
+    if user:
+        cmd = ['runuser', '-u', user, '--'] + cmd
+    p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env)
+    if check and p.returncode != 0:
+        raise AssertionError(f'{cmd} rc={p.returncode}\n{p.stdout}\n{p.stderr}')
+    return p
+
+
+def wait_until(fn, timeout=10, what='condition', interval=0.05):
+    end = time.monotonic() + timeout
+    while True:
+        value = fn()
+        if value:
+            return value
+        if time.monotonic() >= end:
+            raise AssertionError(f'timeout ({timeout}s) waiting for {what}')
+        time.sleep(interval)
+
+
+def proc_state(pid):
+    try:
+        return Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()[0]
+    except (FileNotFoundError, ProcessLookupError):
+        return None
+
+
+def alive(pid):
+    return proc_state(pid) not in (None, 'Z', 'X')
+
+
+def children(pid):
+    out = []
+    for p in Path('/proc').glob('[0-9]*'):
+        try:
+            if Path(f'/proc/{p.name}/stat').read_text().rsplit(')', 1)[1].split()[1] == str(pid):
+                out.append(int(p.name))
+        except (OSError, IndexError):
+            pass
+    return out
+
+
+def cmdline(pid):
+    try:
+        return Path(f'/proc/{pid}/cmdline').read_bytes().decode(errors='replace')
+    except OSError:
+        return ''
+
+
+def zombies():
+    out = []
+    for p in Path('/proc').glob('[0-9]*'):
+        try:
+            data = (p / 'stat').read_text()
+        except OSError:
+            continue
+        comm = data[data.index('(') + 1:data.rindex(')')]
+        fields = data.rsplit(')', 1)[1].split()
+        if fields[0] == 'Z':
+            out.append((int(p.name), comm, int(fields[1])))
+    return out
+
+
+class Cluster:
+    template = None
+    _tlock = threading.Lock()
+
+    def __init__(self, ctx, name, script='S;R;loop', enabled=True, conf='', key=True, create_ext=True):
+        self.ctx, self.name = ctx, name
+        self.dir = Path(tempfile.mkdtemp(prefix=f'pgc-{name}-', dir='/tmp'))
+        shutil.chown(self.dir, 'postgres', 'postgres')
+        self.data = self.dir / 'data'
+        self.log = self.dir / 'log'
+        self.helper = self.dir / 'fake_helper'
+        self.control = self.dir / 'policy'
+        self.keyf = self.dir / 'key'
+        self.argv_out = self.dir / 'argv.out'
+        self.hup_out = self.dir / 'hup.out'
+        self.create_ext = create_ext
+        self.worker_re = None
+        shutil.copy(FAKE, self.helper)
+        self.helper.chmod(0o755)
+        self.keyf.write_text('seed')
+        self.keyf.chmod(0o600)
+        self.write_control(script)
+        for p in (self.helper, self.keyf, self.control):
+            shutil.chown(p, 'postgres', 'postgres')
+        with Cluster._tlock:
+            if Cluster.template is None:
+                t = Path(tempfile.mkdtemp(prefix='pgc-template-', dir='/tmp'))
+                shutil.chown(t, 'postgres', 'postgres')
+                sh(f'{BIN}/initdb', '-D', str(t / 'data'), '-A', 'trust', '--no-locale', '-E', 'UTF8', user='postgres')
+                Cluster.template = t / 'data'
+        sh('cp', '-a', str(Cluster.template), str(self.data))
+        lines = ["listen_addresses = ''", f"unix_socket_directories = '{self.dir}'",
+                 "shared_preload_libraries = 'pg_connect'", "log_line_prefix = '%m [%p] '",
+                 'shared_buffers = 8MB', 'max_connections = 20', 'max_wal_senders = 0', 'wal_level = minimal',
+                 'fsync = off', 'max_worker_processes = 8', f"pg_connect.enabled = {'on' if enabled else 'off'}"]
+        if enabled:
+            lines += [f"pg_connect.helper_path = '{self.helper}'", "pg_connect.authority = 'gw.example:443'",
+                      "pg_connect.vpc = 'ns/vpc'", f"pg_connect.policy_file = '{self.control}'"]
+            if key:
+                lines.append(f"pg_connect.key_file = '{self.keyf}'")
+        with open(self.data / 'postgresql.conf', 'a') as f:
+            f.write('\n'.join(lines) + '\n' + conf + '\n')
+        ctx.clusters.append(self)
+
+    # --- control file -------------------------------------------------
+    def write_control(self, script, extra=None):
+        body = {'script': script, 'argv_out': str(self.argv_out), 'hup_out': str(self.hup_out),
+                'golden': str(self.ctx.golden)}
+        body.update(extra or {})
+        self.control.write_text(''.join(f'{k}={v}\n' for k, v in body.items()))
+        shutil.chown(self.control, 'postgres', 'postgres')
+
+    def set_script(self, script, **extra):
+        self.write_control(script, extra)
+
+    # --- lifecycle ----------------------------------------------------
+    def pg_ctl(self, *args, timeout=60):
+        return sh(f'{BIN}/pg_ctl', '-D', str(self.data), *args, user='postgres', check=False, timeout=timeout)
+
+    def try_start(self):
+        return self.pg_ctl('-l', str(self.log), '-w', '-t', '20', 'start')
+
+    def start(self):
+        p = self.try_start()
+        assert p.returncode == 0, p.stdout + p.stderr + self.logtext()
+        if self.create_ext:
+            self.sql('CREATE EXTENSION pg_connect')
+        return self
+
+    def stop(self, mode='fast', timeout=60):
+        return self.pg_ctl('-m', mode, '-w', '-t', str(timeout), 'stop', timeout=timeout + 15)
+
+    def sql(self, q, user='postgres', check=True):
+        p = sh(f'{BIN}/psql', '-XAtq', '-h', str(self.dir), '-U', user, '-d', 'postgres', '-v', 'ON_ERROR_STOP=1',
+               '-c', q, user='postgres', check=check, timeout=30)
+        return p.stdout.strip() if check else p
+
+    def row(self, q='SELECT * FROM pg_connect_stats()'):
+        return json.loads(self.sql(f'SELECT row_to_json(s) FROM ({q}) s'))
+
+    def ready(self):
+        return self.sql('SELECT pg_connect_ready()') == 't'
+
+    def postmaster(self):
+        return int((self.data / 'postmaster.pid').read_text().split()[0])
+
+    def destroy(self):
+        self.pg_ctl('-m', 'immediate', 'stop')
+        for p in Path('/proc').glob('[0-9]*'):
+            try:
+                if str(self.dir).encode() in (p / 'cmdline').read_bytes():
+                    os.kill(int(p.name), signal.SIGKILL)
+            except (OSError, ValueError):
+                pass
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    # --- log ----------------------------------------------------------
+    def logtext(self):
+        try:
+            return self.log.read_text(errors='replace')
+        except FileNotFoundError:
+            return ''
+
+    def events(self, name=None):
+        out = []
+        for line in self.logtext().splitlines():
+            m = EVENT.match(line)
+            if m and (name is None or m.group(4) == name):
+                kv = dict(re.findall(r'(\w+)=([^\s;:]+)', m.group(5)))
+                ts = datetime.datetime.strptime(m.group(1), '%Y-%m-%d %H:%M:%S.%f').replace(tzinfo=datetime.timezone.utc).timestamp()
+                out.append({'ts': ts, 'level': m.group(3), 'event': m.group(4), 'kv': kv, 'line': line})
+        return out
+
+    def worker(self):
+        m = re.findall(r'pg_connect started pid=(\d+)', self.logtext())
+        return int(m[-1]) if m else None
+
+    def helper_pids(self):
+        return [int(e['kv']['pid']) for e in self.events('child_forked')]
+
+    def signal_worker(self, sig):
+        os.kill(self.worker(), sig)
+
+    def restart_helper(self, script=None, timeout=15, **extra):
+        """SIGINT the worker, optionally after rewriting the script; wait for the next fork or refusal."""
+        if script is not None:
+            self.set_script(script, **extra)
+        n = len(self.events('child_forked')) + len(self.events('start_refused'))
+        self.signal_worker(signal.SIGINT)
+        wait_until(lambda: len(self.events('child_forked')) + len(self.events('start_refused')) > n,
+                   timeout, 'restart (fork or refusal)')
+
+    def assert_no_zombies(self):
+        w = self.worker()
+        # A helper that exits right after a backoff restart is a zombie until the worker
+        # handles SIGCHLD; allow that moment. A real leak stays and still fails.
+        deadline = time.time() + 2
+        while True:
+            z = [x for x in zombies() if x[2] == w]  # other tests' workers share the container
+            if not z or time.time() > deadline:
+                break
+            time.sleep(0.05)
+        assert not z, f'zombies: {z}'
+
+    def wait_ready(self, timeout=10):
+        wait_until(self.ready, timeout, 'pg_connect_ready() = true')
+
+
+class Ctx:
+    def __init__(self, name, golden):
+        self.name, self.golden = name, golden
+        self.clusters = []
+
+    def cluster(self, name=None, **kw):
+        c = Cluster(self, name or self.name, **kw)
+        return c
+
+    def dir_of(self, name):
+        """A 0600 postgres-owned data file (grant/CA stand-ins), created on first use."""
+        d = Path(tempfile.mkdtemp(prefix=f'pgc-files-{self.name}-', dir='/tmp')) if not hasattr(self, '_files') else self._files
+        self._files = d
+        shutil.chown(d, 'postgres', 'postgres')
+        f = d / name
+        if not f.exists():
+            f.write_text('x')
+            f.chmod(0o600)
+            shutil.chown(f, 'postgres', 'postgres')
+        return f
+
+    def close(self, keep_logs):
+        if hasattr(self, '_files'):
+            shutil.rmtree(self._files, ignore_errors=True)
+        for c in self.clusters:
+            if keep_logs and c.log.exists():
+                dst = OUT / 'logs'
+                dst.mkdir(parents=True, exist_ok=True)
+                shutil.copy(c.log, dst / f'{self.name}-{c.name}.log')
+            c.destroy()
+
+
+def started(c):
+    return c.start()
+
+
+# =============================== tests ===============================
+
+def t_readiness(ctx):
+    """R gates readiness; S alone does not; one fork/entered/ready event each."""
+    c = ctx.cluster(script='S;sleep:1500;R;loop').start()
+    wait_until(lambda: c.events('helper_entered'), 5, 'helper_entered')
+    assert not c.ready(), 'ready after S only'
+    assert c.row()['generation'] is None and c.row()['stale'] is True
+    c.wait_ready()
+    for ev in ('child_forked', 'helper_entered', 'listener_ready'):
+        assert len(c.events(ev)) == 1, (ev, c.events(ev))
+    wait_until(lambda: c.row()['generation'] is not None, 3, 'first stats packet')
+    r = c.row()
+    assert (r['state'], r['transport'], r['stale']) == ('up', 'h3', False), r
+    g = int(c.events('child_forked')[0]['kv']['generation'])
+    assert r['generation'] == g, (r['generation'], g)
+    c.assert_no_zombies()
+
+
+def expected_row(words):
+    w = words
+    h, l = w[11], w[12]
+    import ipaddress
+    addr = str(ipaddress.IPv6Address((h << 64) | l)) if w[10] else None
+    return {'sequence': w[0], 'state': ['connecting', 'up', 'fallback', 'down', 'revoked'][w[2]],
+            'transport': ['none', 'h3', 'h2'][w[3]], 'reconnects': w[4], 'tunnel_packets_in': w[5],
+            'tunnel_packets_out': w[6], 'tunnel_bytes_in': w[7], 'tunnel_bytes_out': w[8],
+            'tunnel_packets_dropped': w[9], 'listener_bound': bool(w[10]), 'address': addr,
+            'sessions_open': w[13], 'sessions_accepted': w[14], 'refused_no_policy': w[15],
+            'refused_global_limit': w[16], 'refused_peer_limit': w[17], 'refused_pending_limit': w[18],
+            'backend_dial_failures': w[19], 'bytes_peer_to_backend': w[20], 'bytes_backend_to_peer': w[21],
+            'sessions_closed_policy_reload': w[22], 'sessions_closed_address_change': w[23],
+            'policy_generation': w[24], 'policy_rules': w[25], 'setup_latency_ms': w[26]}
+
+
+def check_row(r, words):
+    exp = expected_row(words)
+    for k, v in exp.items():
+        got = r[k]
+        if k == 'address' and got is not None:
+            got = got.split('/')[0]
+        assert got == v, f'{k}: sql={got!r} expected={v!r}'
+
+
+def t_stats_decode(ctx):
+    """Every column decoded from the default fake packet (words are distinct small numbers)."""
+    c = ctx.cluster(script='S;R;P;hold').start()
+    c.wait_ready()
+    wait_until(lambda: c.row()['generation'] is not None, 3, 'packet')
+    r = c.row()
+    words = [r['sequence'], 0, 1, 1, 2] + [10, 11, 12, 13, 14] + [1, 0x20010db800000001, 2, 3] + list(range(14, 27)) + [0]
+    check_row(r, words)
+    assert r['address'] == '2001:db8:0:1::2', r['address']
+    assert r['observed_at'] is not None and r['stale'] is False
+
+
+def golden_words(path):
+    raw = bytes.fromhex(Path(path).read_text().split()[0])
+    assert len(raw) == 232 and raw[:8] == b'PGCS0001', 'golden vector malformed'
+    words = [int.from_bytes(raw[8 + 8 * i:16 + 8 * i], 'little') for i in range(28)]
+    meta = Path(path).with_suffix('.json')
+    if meta.exists():                       # cross-check the vector's own description against the hex
+        doc = json.loads(meta.read_text())
+        listed = [int(w['value'] if isinstance(w, dict) else w) for w in doc['words']]
+        assert listed == words, f'{meta.name}: words differ from the hex'
+        if 'address_words_11_12' in doc:
+            import ipaddress
+            assert ipaddress.IPv6Address((words[11] << 64) | words[12]) == ipaddress.IPv6Address(doc['address_words_11_12'])
+    return words
+
+
+def golden_case(ctx, path):
+    words = golden_words(path)
+    c = ctx.cluster(name=Path(path).parent.name + '-golden', script='S;R;golden;hold')
+    c.ctx.golden = path
+    c.start()
+    c.wait_ready()
+    wait_until(lambda: c.row()['generation'] is not None, 3, 'golden packet accepted')
+    r = c.row()
+    assert not c.events('status_unavailable'), c.events('status_unavailable')
+    check_row(r, words)
+    return words
+
+
+def t_golden_vectors(ctx):
+    """Decode the golden vectors through the real supervisor (word 1 patched to now by the fake helper)."""
+    found = []
+    for p in (HERE / 'pgcs0001-vector.hex', Path('/repo/test/contract/pgcs0001-vector.hex')):
+        if p.exists():
+            ctx.golden = p
+            golden_case(ctx, str(p))
+            found.append(str(p))
+    assert found, 'no golden vector found'
+    ctx.note = 'vectors: ' + ', '.join(found)
+
+
+MALFORMED = [
+    ('bad_length', 'S;P:len=231'), ('bad_length', 'S;P:len=233'), ('bad_length', 'S;empty'),
+    ('bad_length', 'S;raw:58'), ('bad_length', 'S;raw:5052'),
+    ('bad_header', 'S;P:hdr=PGCS0002'), ('bad_header', 'S;P:hdr=pgcs0001'), ('bad_header', 'S;P:hdr=PGIS0001'),
+    ('sequence_not_increasing', 'S;P;P:w0=1'), ('sequence_not_increasing', 'S;P:w0=5;P:w0=4'),
+    ('sequence_not_increasing', 'S;P:w0=0'),
+    ('time_went_backwards', 'S;P;P:t=-100'), ('time_in_future', 'S;P:t=+10000'), ('time_too_old', 'S;P:t=-3500'),
+    ('state_out_of_range', 'S;P:w2=5'), ('transport_out_of_range', 'S;P:w3=3'),
+    ('state_transport_mismatch', 'S;P:w2=1,w3=0'), ('state_transport_mismatch', 'S;P:w2=2,w3=0'),
+    ('state_transport_mismatch', 'S;P:w2=0,w3=1'), ('state_transport_mismatch', 'S;P:w2=3,w3=2'),
+    ('state_transport_mismatch', 'S;P:w2=4,w3=1'),
+    ('bound_out_of_range', 'S;P:w10=2'),
+    ('unbound_with_address', 'S;P:w10=0'), ('unbound_with_address', 'S;P:w10=0,w11=0,w12=9'),
+    ('bound_without_address', 'S;P:w10=1,w11=0,w12=0'),
+    ('sessions_open_above_limit', 'S;P:w13=65'),
+    ('reserved_word_nonzero', 'S;P:w27=1'),
+    ('r_without_s', 'R'), ('packet_before_s', 'P;S'), ('duplicate_s', 'S;S'), ('duplicate_r', 'S;R;R'),
+]
+
+
+def t_malformed(ctx):
+    """Each validation rule rejects, logs status_unavailable with its reason, clears readiness and closes the channel."""
+    c = ctx.cluster(script='hold', conf='pg_connect.max_connections = 64').start()
+    failures = []
+    for reason, script in MALFORMED:
+        try:
+            # 'hold' keeps the helper alive after the bad packet: only the channel is closed.
+            c.restart_helper(script + ';hold')
+            gen = c.events('child_forked')[-1]['kv']['generation']
+            wait_until(lambda: any(e['kv'].get('generation') == gen and e['kv'].get('reason') == reason
+                                   for e in c.events('status_unavailable')), 5, f'reason={reason}')
+            hits = [e for e in c.events('status_unavailable') if e['kv'].get('generation') == gen]
+            assert len(hits) == 1 and hits[0]['kv']['reason'] == reason, [h['line'] for h in hits]
+            assert not c.ready()
+            r = c.row()
+            assert r['generation'] is None and r['stale'] is True, r
+            assert alive(int(c.events('child_forked')[-1]['kv']['pid'])), 'channel closure must not kill the helper'
+        except AssertionError as e:
+            failures.append(f'{reason} / {script}: {e}')
+    assert not failures, '\n'.join(failures)
+    ctx.note = f'{len(MALFORMED)} malformed cases'
+
+
+def t_malformed_sticky(ctx):
+    """After a rejection the channel stays closed: later valid packets and R do not resurrect state."""
+    c = ctx.cluster(script='S;R;P:w27=1;loop').start()
+    wait_until(lambda: c.events('status_unavailable'), 5, 'rejection')
+    time.sleep(2.5)
+    assert not c.ready() and c.row()['generation'] is None
+    assert len(c.events('status_unavailable')) == 1
+
+
+def t_valid_edges(ctx):
+    """Boundary values that must be accepted: no status_unavailable; last packet is visible."""
+    script = ('S;R;P:t=-2000;P:w13=64;P:w2=3,w3=0;P:w2=2,w3=2;P:w2=1,w3=2;P:w2=0,w3=0,w10=0,w11=0,w12=0;'
+              'P:w2=4,w3=0,w10=0,w11=0,w12=0,w0=18446744073709551615;hold')
+    c = ctx.cluster(script=script).start()
+    c.wait_ready()
+    wait_until(lambda: (c.row()['sequence'] or 0) == 18446744073709551615, 5, 'last edge packet')
+    r = c.row()
+    assert (r['state'], r['transport'], r['listener_bound'], r['address']) == ('revoked', 'none', False, None), r
+    assert not c.events('status_unavailable'), [e['line'] for e in c.events('status_unavailable')]
+
+
+def t_dead_generations(ctx):
+    """Queued R/stats from a child that already exited never promote readiness or publish (8 cycles, as pg-iroh)."""
+    c = ctx.cluster(script='hold').start()
+    scripts = ['S;R;exit:1', 'S;R;P;exit:1']
+    for i in range(8):
+        c.restart_helper(scripts[i % 2])
+        gen = c.events('child_forked')[-1]['kv']['generation']
+        wait_until(lambda: any(e['kv'].get('generation') == gen for e in c.events('helper_exit')), 5, 'exit')
+        for _ in range(8):
+            assert not c.ready() and c.row()['generation'] is None, f'cycle {i}: dead generation visible'
+            time.sleep(0.05)
+        assert not any(e['kv'].get('generation') == gen for e in c.events('listener_ready'))
+    c.assert_no_zombies()
+    # Then a healthy generation recovers.
+    c.restart_helper('S;R;loop')
+    c.wait_ready()
+
+
+def t_stale(ctx):
+    """One packet then silence: stats flip to stale after 3 s but keep their last values."""
+    c = ctx.cluster(script='S;R;P;hold').start()
+    c.wait_ready()
+    wait_until(lambda: c.row()['generation'] is not None, 3, 'packet')
+    assert c.row()['stale'] is False
+    time.sleep(3.4)
+    r = c.row()
+    assert r['stale'] is True and r['state'] == 'up' and r['generation'] is not None, r
+    assert not c.events('status_unavailable')
+
+
+def t_launch_hygiene(ctx):
+    """argv exactly per contract, empty GUCs omitted, fds/stdin/signals/parent-death, huge nofile limit."""
+    c = ctx.cluster(script='S;R;loop')
+    env_cmd = ['sh', '-c', f'ulimit -n $(ulimit -Hn); exec {BIN}/pg_ctl -D {c.data} -l {c.log} -w -t 20 start']
+    t0 = time.monotonic()
+    sh(*env_cmd, user='postgres')
+    c.sql('CREATE EXTENSION pg_connect')
+    c.wait_ready()
+    nofile = int(sh('sh', '-c', 'ulimit -Hn').stdout)
+    forked = c.events('child_forked')[0]['ts']
+    started = datetime.datetime.strptime(next(l for l in c.logtext().splitlines() if 'pg_connect started' in l)[:23],
+                                         '%Y-%m-%d %H:%M:%S.%f').replace(tzinfo=datetime.timezone.utc).timestamp()
+    assert forked - started < 2.0, f'fork took {forked - started:.2f}s with nofile={nofile}'
+    facts = parse_facts(c.argv_out)
+    assert len(facts) == 1
+    f = facts[0]
+    exp = ['--authority', 'gw.example:443', '--vpc', 'ns/vpc', '--key-file', str(c.keyf), '--policy', str(c.control),
+           '--backend', '127.0.0.1:5432', '--listen-port', '5432', '--http', 'auto', '--max-connections', '64',
+           '--max-pending', '16', '--max-connections-per-peer', '8', '--setup-timeout-ms', '10000',
+           '--drain-timeout-ms', '10000', '--keepalive-ms', '5000', '--status-fd', '3']
+    assert f['args'] == [str(c.helper), 'pgc-supervised-v1'] + exp, f['args']
+    assert f['fds'] == [0, 1, 2, 3], f['fds']
+    assert f['stdin'] == '/dev/null', f['stdin']
+    assert f['cloexec'] == '1', 'helper sets FD_CLOEXEC on fd 3'
+    assert f['pdeathsig'] == '9', f['pdeathsig']
+    assert int(f['SigBlk'], 16) == 1 << (signal.SIGHUP - 1), f"blocked={f['SigBlk']}: only SIGHUP may stay blocked"
+    assert int(f['SigIgn'], 16) == 0 and int(f['SigCgt'], 16) == 0, f
+    assert f['ppid'] == str(c.worker()), (f['ppid'], c.worker())
+    ctx.note = f'nofile hard limit {nofile}; fork {forked - started:.2f}s after worker start'
+    # Variant: grant instead of key, endpoint, CA, non-default values.
+    d = ctx.cluster(name='variant', script='S;R;loop', key=False, conf='\n'.join([
+        f"pg_connect.grant_file = '{ctx.dir_of('grant')}'", "pg_connect.endpoint = 'edge.example:8443'",
+        f"pg_connect.ca_file = '{ctx.dir_of('ca')}'", "pg_connect.http = 'h2'", 'pg_connect.listen_port = 5433',
+        "pg_connect.backend_address = '127.0.0.9:6543'", 'pg_connect.max_connections = 7', 'pg_connect.max_pending = 3',
+        'pg_connect.max_connections_per_peer = 2', 'pg_connect.setup_timeout_ms = 2500',
+        'pg_connect.drain_timeout_ms = 3s', 'pg_connect.keepalive_ms = 2000']))
+    d.start()
+    d.wait_ready()
+    exp = ['--authority', 'gw.example:443', '--endpoint', 'edge.example:8443', '--vpc', 'ns/vpc', '--ca-file', str(ctx.dir_of('ca')),
+           '--grant-file', str(ctx.dir_of('grant')), '--policy', str(d.control), '--backend', '127.0.0.9:6543',
+           '--listen-port', '5433', '--http', 'h2', '--max-connections', '7', '--max-pending', '3',
+           '--max-connections-per-peer', '2', '--setup-timeout-ms', '2500', '--drain-timeout-ms', '3000',
+           '--keepalive-ms', '2000', '--status-fd', '3']
+    got = parse_facts(d.argv_out)[0]['args']
+    assert got == [str(d.helper), 'pgc-supervised-v1'] + exp, got
+    # Variant: OAuth settings become --oauth-* flags just before --status-fd; the socket defaults to $PGDATA.
+    o = ctx.cluster(name='oauthargs', script='S;R;loop', conf='\n'.join([
+        "pg_connect.oauth_issuer = 'https://auth.example'", "pg_connect.oauth_audience = 'db-1'",
+        "pg_connect.oauth_identity_claim = 'sub'", f"pg_connect.oauth_ca_file = '{ctx.dir_of('oca')}'"]))
+    o.start()
+    o.wait_ready()
+    exp = ['--authority', 'gw.example:443', '--vpc', 'ns/vpc', '--key-file', str(o.keyf), '--policy', str(o.control),
+           '--backend', '127.0.0.1:5432', '--listen-port', '5432', '--http', 'auto', '--max-connections', '64',
+           '--max-pending', '16', '--max-connections-per-peer', '8', '--setup-timeout-ms', '10000',
+           '--drain-timeout-ms', '10000', '--keepalive-ms', '5000',
+           '--oauth-issuer', 'https://auth.example', '--oauth-audience', 'db-1', '--oauth-identity-claim', 'sub',
+           '--oauth-ca-file', str(ctx.dir_of('oca')), '--oauth-socket', f'{o.data}/pg_connect_oauth.sock', '--status-fd', '3']
+    got = parse_facts(o.argv_out)[0]['args']
+    assert got == [str(o.helper), 'pgc-supervised-v1'] + exp, got
+    # Minimal OAuth (issuer + audience, explicit socket): claim and CA omitted.
+    m = ctx.cluster(name='oauthmin', script='S;R;loop', conf='\n'.join([
+        "pg_connect.oauth_issuer = 'https://auth.example'", "pg_connect.oauth_audience = 'db-1'",
+        "pg_connect.oauth_socket = '/run/pgc.sock'"]))
+    m.start()
+    m.wait_ready()
+    got = parse_facts(m.argv_out)[0]['args']
+    assert got[-8:] == ['--oauth-issuer', 'https://auth.example', '--oauth-audience', 'db-1', '--oauth-socket',
+                        '/run/pgc.sock', '--status-fd', '3'], got
+    # Default socket too long for sun_path: the server refuses to start and names the setting.
+    L = ctx.cluster(name='l' * 80, script='S;R;loop', conf="pg_connect.oauth_issuer = 'https://auth.example'\npg_connect.oauth_audience = 'db-1'")
+    pr = L.try_start()
+    txt = L.logtext() + pr.stdout + pr.stderr
+    assert pr.returncode != 0 and 'pg_connect.oauth_socket' in txt and '107 bytes' in txt, txt[-400:]
+
+
+def parse_facts(path):
+    out, cur = [], None
+    for line in Path(path).read_text().splitlines():
+        if line.startswith('START'):
+            cur = {'args': [], 'fds': []}
+            cur['ppid'] = re.search(r'ppid=(\d+)', line)[1]
+        elif line.startswith('ARG '):
+            cur['args'].append(line[4:])
+        elif line.startswith('FD3_CLOEXEC'):
+            cur['cloexec'] = line.split()[1]
+        elif line.startswith('FD '):
+            cur['fds'].append(int(line.split()[1]))
+        elif line.startswith('STDIN '):
+            cur['stdin'] = line.split(None, 1)[1]
+        elif line.startswith('PDEATHSIG'):
+            cur['pdeathsig'] = line.split()[1]
+        elif line.startswith(('SigBlk', 'SigIgn', 'SigCgt')):
+            k, v = line.split(':')
+            cur[k] = v.strip()
+        elif line == 'END':
+            cur['fds'].sort()
+            out.append(cur)
+    return out
+
+
+def t_sighup(ctx):
+    """SIGHUP (kill and pg_reload_conf) is forwarded to the live helper; no restart."""
+    c = ctx.cluster(script='S;R;loop').start()
+    c.wait_ready()
+    pid = c.helper_pids()[0]
+
+    def hups():
+        return c.hup_out.read_text().count('hup') if c.hup_out.exists() else 0
+    c.signal_worker(signal.SIGHUP)
+    wait_until(lambda: hups() == 1, 5, 'first forwarded SIGHUP')
+    c.sql('SELECT pg_reload_conf()')
+    wait_until(lambda: hups() == 2, 5, 'reload via pg_reload_conf')
+    assert len(c.events('reload_forwarded')) == 2
+    assert c.helper_pids() == [pid] and alive(pid) and c.ready()
+
+
+def t_sigint_restart(ctx):
+    """SIGINT: old helper reaped, new generation, readiness cleared before the new helper is ready."""
+    c = ctx.cluster(script='S;R;loop').start()
+    c.wait_ready()
+    wait_until(lambda: c.row()['generation'] is not None, 3, 'first packet')
+    seen = [c.row()['generation']]
+    for i in range(3):
+        old = c.helper_pids()[-1]
+        c.set_script('S;sleep:2000;R;loop')
+        c.signal_worker(signal.SIGINT)
+        wait_until(lambda: not c.ready(), 1, 'readiness cleared')
+        wait_until(lambda: len(c.helper_pids()) == i + 2, 5, 'new fork')
+        assert proc_state(old) is None, f'old helper {old} still present ({proc_state(old)})'
+        assert not c.ready() and c.row()['generation'] is None, 'old generation visible while new helper not ready'
+        c.wait_ready(8)
+        wait_until(lambda: c.row()['generation'] is not None, 3, 'new packet')
+        g = c.row()['generation']
+        assert g > seen[-1], (g, seen)
+        assert g == int(c.events('child_forked')[-1]['kv']['generation'])
+        seen.append(g)
+    assert len(c.events('child_forked')) == 4 and 'administrator requested helper restart' in c.logtext()
+    c.assert_no_zombies()
+
+
+def t_exit_codes(ctx):
+    """Each exit code but 4 restarts (retry logged); code 2 logs at WARNING, others at LOG; signal deaths decoded."""
+    c = ctx.cluster(script='hold').start()
+    for code in (0, 1, 2, 3, 5, 6, 7):
+        c.restart_helper(f'S;exit:{code}')
+        gen = c.events('child_forked')[-1]['kv']['generation']
+        ev = wait_until(lambda: [e for e in c.events('helper_exit') if e['kv'].get('generation') == gen], 5, f'exit {code}')[0]
+        assert ev['kv']['exit_code'] == str(code), ev['line']
+        assert ev['level'] == ('WARNING' if code == 2 else 'LOG'), ev['line']
+        assert 'ready_cleared=true' in ev['line']
+        wait_until(lambda: 'retry in 1 seconds' in c.logtext().split(ev['line'])[-1], 3, 'retry log')
+        assert not c.ready()
+    assert 'reason=bad_configuration' in c.logtext() and 'reason=credential_revoked' in c.logtext()
+    c.restart_helper('exit:7')
+    wait_until(lambda: c.events('helper_startup_unconfirmed'), 5, 'startup_unconfirmed (no S)')
+    c.restart_helper('S;die:9')
+    ev = wait_until(lambda: [e for e in c.events('helper_exit') if e['kv'].get('signal') == '9'], 5, 'signal exit')[0]
+    assert ev['kv']['core_dumped'] == 'false'
+    c.restart_helper('S;R;die:11')
+    wait_until(lambda: [e for e in c.events('helper_exit') if e['kv'].get('signal') == '11'], 5, 'sigsegv exit')
+    c.assert_no_zombies()
+
+
+def t_replaced_parks(ctx):
+    """Exit 4 (session replaced) parks: WARNING, no restart; pg_reload_conf() and SIGINT each resume."""
+    c = ctx.cluster(script='S;R;exit:4').start()
+    ev = wait_until(lambda: c.events('parked'), 8, 'parked')[0]
+    assert ev['level'] == 'WARNING' and ev['kv']['reason'] == 'session_replaced', ev['line']
+    forks = len(c.events('child_forked'))
+    time.sleep(4)  # an unparked supervisor would have retried after 1 s, then 2 s
+    assert len(c.events('child_forked')) == forks and not any(alive(p) for p in c.helper_pids()) and not c.ready()
+    assert 'retry in' not in c.logtext().split(ev['line'])[-1]
+    c.set_script('S;R;exit:4')
+    c.sql('SELECT pg_reload_conf()')
+    wait_until(lambda: len(c.events('parked')) == 2, 8, 'unpark by reload, then parked again')
+    assert len(c.events('unparked')) == 1 and len(c.events('child_forked')) == forks + 1
+    c.set_script('S;R;hold')
+    c.restart_helper()
+    c.wait_ready(8)
+    assert len(c.events('parked')) == 2
+    c.assert_no_zombies()
+
+
+def backoff_trace(c, retries, forks):
+    wait_until(lambda: len(re.findall(r'pg_connect retry in', c.logtext())) >= retries and len(c.events('child_forked')) >= forks,
+               120, 'backoff trace', interval=0.25)
+
+
+def timing_gaps(c):
+    """Seconds from each helper_exit log line to the next child_forked."""
+    exits, forks = c.events('helper_exit'), c.events('child_forked')
+    return [forks[i + 1]['ts'] - exits[i]['ts'] for i in range(min(len(exits), len(forks) - 1))]
+
+
+def retries(c):
+    return [int(x) for x in re.findall(r'pg_connect retry in (\d+) seconds', c.logtext())]
+
+
+def t_backoff_cap(ctx):
+    """1, 2, 4, 8, 16, 30, 30 s: logged delays and measured gaps; helper reaped each time."""
+    c = ctx.cluster(script='S;exit:1').start()
+    stop = threading.Event()
+    zs = {}
+
+    def watch():
+        while not stop.is_set():
+            w = c.worker()
+            now = time.monotonic()
+            for z in zombies():
+                if z[2] == w:
+                    zs.setdefault(z[0], [now, now])[1] = now
+            time.sleep(0.05)
+    th = threading.Thread(target=watch, daemon=True)
+    th.start()
+    try:
+        backoff_trace(c, 7, 7)
+    finally:
+        stop.set()
+        th.join()
+    assert retries(c)[:7] == [1, 2, 4, 8, 16, 30, 30], retries(c)
+    gaps = timing_gaps(c)[:6]
+    for want, got in zip([1, 2, 4, 8, 16, 30], gaps):
+        assert want - 0.05 <= got <= want + 0.8, (want, got, gaps)
+    # A dead child may stay a zombie for at most about one poll interval (200 ms).
+    assert all(b - a < 1.0 for a, b in zs.values()), zs
+    ctx.note = f'gaps {[round(g, 2) for g in gaps]}'
+    c.assert_no_zombies()
+
+
+def t_backoff_reset(ctx):
+    """A helper alive >= 60 s resets the delay to 1 s; doubling resumes from there; exit 2 -> WARNING."""
+    c = ctx.cluster(script='S;R;loop', conf='')
+    c.write_control('S;R;loop', {'script.1': 'S;exit:1', 'script.2': 'S;exit:1', 'script.3': 'S;R;sleep:61000;exit:3',
+                                 'script.4': 'S;exit:1', 'script.5': 'S;exit:2'})
+    c.start()
+    wait_until(lambda: len(retries(c)) >= 5 and len(c.events('child_forked')) >= 6, 150, 'five exits', interval=0.5)
+    assert retries(c)[:5] == [1, 2, 1, 2, 4], retries(c)
+    gaps = timing_gaps(c)[:5]
+    for want, got in zip([1, 2, 1, 2, 4], gaps):
+        assert want - 0.05 <= got <= want + 0.8, (want, got, gaps)
+    ex = c.events('helper_exit')
+    assert ex[4]['level'] == 'WARNING' and ex[4]['kv']['exit_code'] == '2'
+    ctx.note = f'gaps {[round(g, 2) for g in gaps]}'
+
+
+def t_term_kill(ctx):
+    """SIGTERM shutdown: helper ignoring TERM is KILLed after drain_timeout_ms + 2 s; cooperative helper exits at once."""
+    c = ctx.cluster(script='S;R;ignoreterm;loop', conf='pg_connect.drain_timeout_ms = 1000').start()
+    c.wait_ready()
+    pid = c.helper_pids()[0]
+    t0 = time.monotonic()
+    c.stop('fast')
+    took = time.monotonic() - t0
+    st = c.events('helper_stopping')[0]
+    ex = c.events('helper_exit')[-1]
+    assert c.events('helper_term_timeout'), 'no KILL escalation logged'
+    assert ex['kv'].get('signal') == '9', ex['line']
+    waited = ex['ts'] - st['ts']
+    assert 2.9 <= waited <= 4.0, f'KILL after {waited:.2f}s, expected ~3.0 (drain 1 s + 2 s)'
+    assert st['kv']['timeout_ms'] == '3000'
+    assert proc_state(pid) is None and f'helper reaped on shutdown pid={pid}' in c.logtext()
+    assert not (c.data / 'postmaster.pid').exists()
+    ctx.note = f'KILL after {waited:.2f}s; pg_ctl stop took {took:.2f}s'
+    # Cooperative helper.
+    d = ctx.cluster(name='coop', script='S;R;loop').start()
+    d.wait_ready()
+    pid = d.helper_pids()[0]
+    t0 = time.monotonic()
+    d.stop('fast')
+    assert time.monotonic() - t0 < 5
+    ex = d.events('helper_exit')[-1]
+    assert ex['kv'].get('exit_code') == '0' and not d.events('helper_term_timeout'), ex['line']
+    assert proc_state(pid) is None and f'helper reaped on shutdown pid={pid}' in d.logtext()
+    assert (d.hup_out.parent / 'hup.out.term').exists(), 'helper never saw SIGTERM'
+
+
+def t_flood(ctx):
+    """A flooding helper cannot starve the supervisor: SIGHUP is forwarded, shutdown completes, log stays bounded."""
+    c = ctx.cluster(script='S;R;flood:20000;loop').start()
+    c.signal_worker(signal.SIGHUP)
+    wait_until(lambda: c.hup_out.exists() and 'hup' in c.hup_out.read_text(), 5, 'SIGHUP forwarded during flood')
+    time.sleep(1.5)
+    n_lines = len(c.logtext().splitlines())
+    assert n_lines < 40, f'log grew to {n_lines} lines'
+    pid = c.helper_pids()[0]
+    t0 = time.monotonic()
+    c.stop('fast')
+    assert time.monotonic() - t0 < 8
+    assert proc_state(pid) is None
+    ctx.note = f'log lines {n_lines}; events: ' + ','.join(sorted({e["kv"].get("reason", e["event"]) for e in c.events() if e['event'] == 'status_unavailable'}))
+
+
+def t_drop_extension(ctx):
+    """DROP EXTENSION leaves the worker and helper running (as in pg-iroh); recreate works."""
+    c = ctx.cluster(script='S;R;loop').start()
+    c.wait_ready()
+    w, h = c.worker(), c.helper_pids()
+    c.sql('DROP EXTENSION pg_connect')
+    time.sleep(1.2)
+    assert alive(w) and alive(h[0]) and c.helper_pids() == h and len(c.events('child_forked')) == 1
+    assert c.sql("SELECT count(*) FROM pg_proc WHERE proname LIKE 'pg_connect_%'") == '0'
+    c.sql('CREATE EXTENSION pg_connect')
+    assert c.ready() and c.worker() == w
+
+
+def t_disabled(ctx):
+    """enabled=off: no worker, no helper, SQL inert; bad combinations are not validated."""
+    c = ctx.cluster(enabled=False, conf="pg_connect.key_file = '/a'\npg_connect.grant_file = '/b'").start()
+    time.sleep(1.0)
+    assert not c.ready()
+    r = c.row()
+    assert r['stale'] is True and r['generation'] is None and r['state'] is None, r
+    assert 'pg_connect started' not in c.logtext() and not c.events()
+    pm = c.postmaster()
+    titles = [cmdline(k) for k in children(pm)]
+    assert not any('pg_connect' in t for t in titles), titles
+    assert c.sql('SHOW pg_connect.enabled') == 'off'
+
+
+CONFIG_ERRORS = [
+    ("pg_connect.key_file = '/k'\npg_connect.grant_file = '/g'", 'exactly one of pg_connect.key_file'),
+    ('__nokey__', 'exactly one of pg_connect.key_file'),
+    ("pg_connect.authority = ''", 'pg_connect.authority must be set'),
+    ("pg_connect.vpc = ''", 'pg_connect.vpc must be set'),
+    ("pg_connect.helper_path = ''", 'helper_path must be an absolute path'),
+    ("pg_connect.helper_path = 'fake_helper'", 'Use an absolute path'),
+    ("pg_connect.key_file = 'key'", 'Use an absolute path'),
+    ("pg_connect.grant_file = 'g'", 'Use an absolute path'),
+    ("pg_connect.ca_file = 'ca'", 'Use an absolute path'),
+    ("pg_connect.policy_file = ''", 'policy_file must be an absolute path'),
+    ("pg_connect.policy_file = 'policy'", 'Use an absolute path'),
+    ("pg_connect.backend_address = '10.0.0.1:5432'", 'IPv4 loopback'),
+    ("pg_connect.backend_address = '127.0.0.1'", 'IPv4 loopback'),
+    ("pg_connect.backend_address = '127.0.0.1:0'", 'IPv4 loopback'),
+    ("pg_connect.backend_address = '127.0.0.1:70000'", 'IPv4 loopback'),
+    ("pg_connect.backend_address = 'localhost:5432'", 'IPv4 loopback'),
+    ("pg_connect.backend_address = '127.0.0.01:5432'", 'IPv4 loopback'),
+    ("pg_connect.backend_address = '[::1]:5432'", 'IPv4 loopback'),
+    ("pg_connect.backend_address = ''", 'IPv4 loopback'),
+    ('pg_connect.max_connections = 0', 'Valid values are'), ('pg_connect.max_connections = 1025', 'Valid values are'),
+    ('pg_connect.max_pending = 0', 'Valid values are'), ('pg_connect.max_connections_per_peer = 1025', 'Valid values are'),
+    ('pg_connect.setup_timeout_ms = 0', 'Valid values are'), ('pg_connect.drain_timeout_ms = 120001', 'Valid values are'),
+    ('pg_connect.keepalive_ms = 0', 'Valid values are'),
+    ('pg_connect.keepalive_ms = 999', 'Valid values are'),
+    ('pg_connect.listen_port = 0', 'Valid values are'), ('pg_connect.listen_port = 65536', 'Valid values are'),
+    ("pg_connect.http = 'h4'", 'invalid value for parameter "pg_connect.http"'),
+    ("pg_connect.enabled = maybe", 'invalid value for parameter "pg_connect.enabled"'),
+    ("pg_connect.listen_port = abc", 'invalid value for parameter "pg_connect.listen_port"'),
+    ("pg_connect.drain_timeout_ms = 5parsecs", 'invalid value for parameter "pg_connect.drain_timeout_ms"'),
+    ("pg_connect.vpc = 'foo'", 'namespace/name'), ("pg_connect.vpc = 'a/b/c'", 'namespace/name'),
+    ("pg_connect.vpc = '/x'", 'namespace/name'), ("pg_connect.vpc = 'x/'", 'namespace/name'),
+    ("pg_connect.oauth_issuer = 'https://auth.example'", 'oauth_audience must be set when pg_connect.oauth_issuer is set'),
+    ("pg_connect.oauth_issuer = 'http://auth.example'\npg_connect.oauth_audience = 'a'", 'Use an https URL'),
+    ("pg_connect.oauth_issuer = 'auth.example'", 'Use an https URL'),
+    ("pg_connect.oauth_issuer = 'https://auth.example/?x=1'", 'Use an https URL'),
+    ("pg_connect.oauth_issuer = 'https://u@auth.example'", 'Use an https URL'),
+    ("pg_connect.oauth_issuer = 'https://auth example'", 'whitespace'),
+    ("pg_connect.oauth_audience = 'db'", 'require pg_connect.oauth_issuer'),
+    ("pg_connect.oauth_identity_claim = 'sub'", 'require pg_connect.oauth_issuer'),
+    ("pg_connect.oauth_ca_file = '/x'", 'require pg_connect.oauth_issuer'),
+    ("pg_connect.oauth_issuer = 'https://a.example'\npg_connect.oauth_audience = 'a b'", 'whitespace'),
+    ("pg_connect.oauth_issuer = 'https://a.example'\npg_connect.oauth_audience = 'a'\npg_connect.oauth_identity_claim = 'name'", 'Use email or sub'),
+    ("pg_connect.oauth_issuer = 'https://a.example'\npg_connect.oauth_audience = 'a'\npg_connect.oauth_ca_file = 'ca.pem'", 'Use an absolute path'),
+    ("pg_connect.oauth_socket = 'rel.sock'", 'Use an absolute path'),
+    ("pg_connect.oauth_socket = '/" + 'a' * 120 + "'", '107 bytes'),
+    ('pg_connect.oauth_timeout_ms = 49', 'Valid values are'), ('pg_connect.oauth_timeout_ms = 60001', 'Valid values are'),
+    ('pg_connect.oauth_timeout_ms = soon', 'invalid value for parameter "pg_connect.oauth_timeout_ms"'),
+    ("pg_connect.authority = 'a b'", 'whitespace'), ("pg_connect.endpoint = 'a\\tb'", 'whitespace'),
+]
+
+
+def t_config_errors(ctx):
+    """Misconfiguration is refused at server start with a precise message."""
+    bad = []
+    for i, (conf, msg) in enumerate(CONFIG_ERRORS):
+        c = ctx.cluster(name=f'cfg{i}', key=(conf != '__nokey__'), conf='' if conf == '__nokey__' else conf)
+        # Later assignments override the defaults written by the constructor.
+        p = c.try_start()
+        text = c.logtext() + p.stdout + p.stderr
+        if p.returncode == 0 or msg not in text:
+            bad.append(f'{conf!r}: rc={p.returncode} wanted {msg!r}; got {text.strip()[-300:]!r}')
+        c.destroy()
+        ctx.clusters.remove(c)
+    assert not bad, '\n'.join(bad)
+    ctx.note = f'{len(CONFIG_ERRORS)} configurations rejected'
+
+
+def t_guc_access(ctx):
+    """GUCs are superuser-only and postmaster-only; the prefix is reserved."""
+    c = ctx.cluster(script='S;R;loop').start()
+    assert c.sql('SHOW pg_connect.listen_port') == '5432'
+    c.sql('CREATE ROLE pgc_plain LOGIN')
+    p = c.sql('SHOW pg_connect.helper_path', user='pgc_plain', check=False)
+    assert p.returncode != 0 and ('permission denied' in p.stderr or 'must be superuser' in p.stderr), p.stderr
+    p = c.sql("SET pg_connect.helper_path = '/x'", check=False)
+    assert p.returncode != 0 and 'cannot be changed without restarting' in p.stderr, p.stderr
+    p = c.sql('SET pg_connect.bogus = 1', check=False)
+    assert p.returncode != 0 and 'invalid configuration parameter name' in p.stderr, p.stderr
+    p = c.sql('SELECT pg_connect_ready()', user='pgc_plain', check=False)
+    assert p.returncode != 0 and 'permission denied' in p.stderr
+    p = c.sql('SELECT * FROM pg_connect_stats()', user='pgc_plain', check=False)
+    assert p.returncode != 0 and 'permission denied' in p.stderr
+
+
+def t_exec_checks(ctx):
+    """Helper executable and data-file checks refuse the start (no fork), log the reason, and keep retrying."""
+    c = ctx.cluster(script='S;R;loop').start()
+    c.wait_ready()
+    skipped = []
+
+    def refused(label, reason, extra=None):
+        before_forks = len(c.events('child_forked'))
+        n = len(c.events('start_refused'))
+        c.restart_helper(timeout=10)
+        ev = c.events('start_refused')
+        assert len(ev) > n and ev[-1]['kv']['reason'] == reason, f'{label}: {[e["line"] for e in ev[-1:]]}'
+        if extra:
+            assert extra in ev[-1]['line'], (label, ev[-1]['line'])
+        assert len(c.events('child_forked')) == before_forks, f'{label}: helper was forked'
+        assert not c.ready()
+
+    def accepted(label):
+        before = len(c.events('child_forked'))
+        c.restart_helper()
+        wait_until(lambda: len(c.events('child_forked')) >= before + 1, 5, label)
+        c.wait_ready()
+
+    h = c.helper
+    for mode, label in ((0o775, 'group-writable'), (0o757, 'world-writable'), (0o644, 'not executable')):
+        h.chmod(mode)
+        refused(label, 'bad_helper')
+    h.chmod(0o4755)
+    refused('setuid', 'helper_setid')
+    h.chmod(0o2755)
+    refused('setgid', 'helper_setid')
+    h.chmod(0o755)
+    os.rename(h, str(h) + '.moved')
+    refused('missing', 'bad_helper')
+    os.rename(str(h) + '.moved', h)
+    os.chown(h, 12345, 12345)
+    refused('foreign owner', 'bad_helper')
+    os.chown(h, 0, 0)
+    accepted('root-owned helper')
+    os.chown(h, int(sh('id', '-u', 'postgres').stdout), -1)
+    try:
+        # vfs_cap_data revision 2: magic_etc, permitted/inheritable word 0 = CAP_NET_BIND_SERVICE
+        os.setxattr(h, 'security.capability', bytes.fromhex('01000002' + '00040000' + '00000000' + '00000000' + '00000000'))
+        refused('file capability', 'helper_capabilities')
+        os.removexattr(h, 'security.capability')
+    except OSError as e:
+        skipped.append(f'file capability: {e}')
+    accepted('restored helper')
+    k = c.keyf
+    k.chmod(0o644)
+    refused('key mode 0644', 'bad_file', 'file=key_file')
+    k.chmod(0o400)
+    refused('key mode 0400', 'bad_file')
+    k.chmod(0o600)
+    big = c.dir / 'big'
+    big.write_bytes(b'x' * 65536)
+    big.chmod(0o600)
+    shutil.chown(big, 'postgres', 'postgres')
+    real = c.dir / 'real'
+    k.rename(real)
+    k.symlink_to(real)
+    refused('key symlink', 'bad_file')
+    k.unlink()
+    big.rename(k)
+    refused('key 64 KiB', 'bad_file')
+    k.unlink()
+    refused('key missing', 'bad_file')
+    real.rename(k)
+    os.chown(k, 12345, 12345)
+    refused('key foreign owner', 'bad_file')
+    os.chown(k, int(sh('id', '-u', 'postgres').stdout), -1)
+    accepted('restored key')
+    p = c.control
+    saved = p.read_text()
+    p.rename(c.dir / 'policy.moved')
+    refused('policy missing', 'bad_file', 'file=policy_file')
+    p.symlink_to(c.dir / 'policy.moved')
+    refused('policy symlink', 'bad_file')
+    p.unlink()
+    (c.dir / 'policy.moved').rename(p)
+    assert p.read_text() == saved
+    accepted('restored policy')
+    # Refusals back off: a refused start schedules a retry with a growing delay.
+    assert all(int(x) >= 1 for x in re.findall(r'retry in (\d+) seconds', c.logtext()))
+    ctx.note = 'skipped: ' + '; '.join(skipped) if skipped else 'all checks ran'
+
+
+def t_parent_death(ctx):
+    """Worker SIGKILL: helper dies, crash recovery restarts everything and readiness returns. Postmaster SIGKILL: helper dies."""
+    c = ctx.cluster(script='S;R;loop').start()
+    c.wait_ready()
+    h1, w1 = c.helper_pids()[0], c.worker()
+    os.kill(w1, signal.SIGKILL)
+    wait_until(lambda: not alive(h1), 3, 'helper dies with the worker (PDEATHSIG)')
+    wait_until(lambda: len(c.helper_pids()) >= 2 and c.worker() != w1, 20, 'restarted worker and helper')
+    wait_until(lambda: c.sql('SELECT pg_connect_ready()', check=False).stdout.strip() == 't', 20, 'ready after crash recovery')
+    h2, pm = c.helper_pids()[-1], c.postmaster()
+    assert h2 != h1
+    os.kill(pm, signal.SIGKILL)
+    wait_until(lambda: not alive(h2), 3, 'helper dies with postmaster death')
+    w2 = c.worker()
+    wait_until(lambda: not alive(w2), 5, 'worker exits on postmaster death')
+    wait_until(lambda: not [p for p in Path('/proc').glob('[0-9]*') if str(c.dir) in cmdline(p.name)
+                            and p.name != str(os.getpid())], 5, 'no survivors')
+
+
+def t_wait_event(ctx):
+    """Worker waits under a named event on PG17+ (generic Extension on 15/16); absent from pg_stat_activity."""
+    c = ctx.cluster(script='S;R;loop')
+    probe = c.dir / 'probe.so'
+    inc = sh(f'{BIN}/pg_config', '--includedir-server').stdout.strip()
+    sh('cc', '-shared', '-fPIC', '-Wall', f'-I{inc}', str(HERE / 'wait_event_probe.c'), '-o', str(probe))
+    c.start()
+    c.sql(f"CREATE FUNCTION test_worker_wait(integer) RETURNS text AS '{probe}', 'test_worker_wait' LANGUAGE C STRICT")
+    c.wait_ready()
+    w = c.worker()
+    want = 'PgConnectSupervisorMain' if MAJOR >= 17 else 'Extension'
+    assert c.sql(f'SELECT count(*) FROM pg_stat_activity WHERE pid={w}') == '0'
+    wait_until(lambda: c.sql(f'SELECT test_worker_wait({w})') == want, 5, f'wait event {want}')
+    if MAJOR >= 17:
+        assert c.sql("SELECT count(*) FROM pg_wait_events WHERE type='Extension' AND name='PgConnectSupervisorMain'") == '1'
+    ctx.note = f'PGPROC wait event = {want}'
+
+
+def t_generation_log(ctx):
+    """Lifecycle lines carry the generation; it equals the SQL generation and increases across restarts."""
+    c = ctx.cluster(script='S;R;loop').start()
+    c.wait_ready()
+    gens = []
+    for _ in range(3):
+        wait_until(lambda: c.row()['generation'] is not None, 3, 'packet')
+        gens.append(c.row()['generation'])
+        c.restart_helper()
+        c.wait_ready()
+    assert gens == sorted(set(gens)) and len(gens) == 3, gens
+    for e in c.events():
+        if e['event'] in ('child_forked', 'helper_entered', 'listener_ready', 'helper_exit', 'helper_stopping'):
+            assert 'generation' in e['kv'], e['line']
+
+
+TESTS = {k[2:]: v for k, v in sorted(globals().items()) if k.startswith('t_')}
+LONG = {'backoff_cap', 'backoff_reset'}
+
+
+def run_one(name, golden):
+    ctx = Ctx(name, golden)
+    ctx.note = ''
+    t0 = time.monotonic()
+    status, msg = 'pass', ''
+    try:
+        TESTS[name](ctx)
+    except Skip as e:
+        status, msg = 'skip', str(e)
+    except BaseException as e:
+        status, msg = 'FAIL', ''.join(traceback.format_exception_only(type(e), e)) + '\n' + ''.join(traceback.format_tb(e.__traceback__)[-3:])
+        for c in ctx.clusters:
+            msg += f'\n--- {c.name} log tail ---\n' + '\n'.join(c.logtext().splitlines()[-25:])
+    finally:
+        ctx.close(keep_logs=True)
+    return {'test': name, 'status': status, 'seconds': round(time.monotonic() - t0, 1), 'note': ctx.note, 'message': msg}
+
+
+def main():
+    global MAJOR, BIN, OUT
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--major', type=int, required=True)
+    ap.add_argument('--out', type=Path, default=Path('/out'))
+    ap.add_argument('--only', nargs='*')
+    ap.add_argument('--jobs', type=int, default=4)
+    a = ap.parse_args()
+    MAJOR, OUT = a.major, a.out
+    BIN = f'/usr/lib/postgresql/{MAJOR}/bin'
+    OUT.mkdir(parents=True, exist_ok=True)
+    names = a.only or list(TESTS)
+    unknown = [n for n in names if n not in TESTS]
+    assert not unknown, unknown
+    golden = HERE / 'pgcs0001-vector.hex'
+    names.sort(key=lambda n: n not in LONG)         # long tests first
+    results = []
+    with cf.ThreadPoolExecutor(a.jobs) as ex:
+        futs = [ex.submit(run_one, n, golden) for n in names]
+        for f in cf.as_completed(futs):
+            r = f.result()
+            results.append(r)
+            print(f"[PG{MAJOR}] {r['status']:4} {r['test']:20} {r['seconds']:6.1f}s {r['note']}", flush=True)
+            if r['status'] == 'FAIL':
+                print(r['message'], flush=True)
+    results.sort(key=lambda r: r['test'])
+    (OUT / 'results.json').write_text(json.dumps({'major': MAJOR, 'results': results}, indent=2) + '\n')
+    bad = [r for r in results if r['status'] == 'FAIL']
+    left = [z for z in zombies()]
+    print(f'[PG{MAJOR}] {len(results) - len(bad)}/{len(results)} passed; leftover zombies: {left}')
+    sys.exit(1 if bad else 0)
+
+
+if __name__ == '__main__':
+    main()

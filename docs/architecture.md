@@ -1,0 +1,141 @@
+# Architecture
+
+[Documentation](README.md) · [Project overview](../README.md)
+
+pg-connect makes a PostgreSQL server a device on a Datum gVPC. Peers on the
+network open ordinary TCP connections to the device's IPv6 address, port 5432.
+The PostgreSQL protocol, TLS and login are unchanged.
+
+```mermaid
+flowchart LR
+  peer["Workload or joined device"] <-->|"gVPC"| gw["Connect gateway"]
+  gw <-->|"MASQUE CONNECT-IP over HTTP/3 or HTTP/2"| helper["pg-connect-helper"]
+  subgraph server["Database server"]
+    pm["postmaster"] -.->|starts| worker["pg_connect supervisor"]
+    worker -.->|"starts, watches (fd 3)"| helper
+    helper <-->|"TCP from 127.0.1.x"| db[("PostgreSQL backend")]
+  end
+```
+
+## Processes
+
+- **The postmaster** registers a background worker, `pg_connect supervisor`,
+  when `pg_connect` is preloaded and `pg_connect.enabled` is on. All settings are
+  read once, at server start.
+- **The worker** checks the helper binary and the files, then forks and execs
+  the helper:
+
+  ```text
+  pg-connect-helper pgc-supervised-v1 --authority ... --vpc ... --policy ... --status-fd 3
+  ```
+
+  The helper's stdout and stderr go to the server log. If the worker dies, the
+  kernel kills the helper.
+- **The helper** reports on fd 3, a datagram socket. It sends `S` once its
+  flags and files are valid, `R` once it serves its address, and a `PGCS0001`
+  statistics packet every second. The worker sets `pg_connect_ready()` on
+  receipt of `R`. It keeps the latest valid sample for `pg_connect_stats()`.
+  A sample older than 3 seconds is `stale`.
+
+The worker restarts the helper after every exit, with a backoff of 1, 2, 4, 8,
+16, then 30 seconds, reset after 60 seconds alive. Each start is a new
+generation with fresh counters. The one exception is exit 4: another client
+took the session with the same key. The worker then parks instead of
+restarting, so the two do not take the session from each other forever.
+[Operations](operations.md#exit-codes-and-what-the-supervisor-does) lists the
+exit codes.
+
+Signals:
+
+- `pg_reload_conf()` makes the worker forward SIGHUP to the helper, which
+  reloads the policy file.
+- SIGINT to the worker restarts the helper.
+- At server shutdown the worker sends SIGTERM. The helper stops accepting,
+  lets sessions finish for up to `drain_timeout_ms`, then resets the rest. The
+  worker kills it 2 seconds after that.
+
+`CREATE EXTENSION` only adds the SQL functions to one database. The worker and
+the helper belong to the cluster. Dropping the extension does not stop them.
+
+The full interface is in the [helper contract](helper-contract.md).
+
+## Data path
+
+1. The helper connects to the Connect gateway named by `pg_connect.authority`
+   over HTTP/3 (UDP 443), or HTTP/2 (TCP 443) if HTTP/3 fails or
+   `pg_connect.http = h2`. It uses connect-go, Datum's MASQUE CONNECT-IP client.
+2. Connect assigns the device's `/96`. The helper serves the first address after
+   the prefix (prefix plus one) on `listen_port` (5432), in its own userspace
+   TCP/IP stack (gVisor). There is no TUN device and no kernel route.
+3. IP packets arrive as CONNECT-IP datagrams. When a SYN arrives, the helper
+   decides before it answers:
+   - a source that matches no policy rule gets a reset;
+   - limits are checked: `max_pending`, `max_connections`,
+     `max_connections_per_peer`. A refusal is a reset;
+   - the helper connects to PostgreSQL (`backend_address`, `127.0.0.1:5432`)
+     from the rule's loopback source, within `setup_timeout_ms`. If that fails,
+     the peer gets a reset.
+4. The helper checks the address and policy again in case either changed
+   during the dial. If both still allow this connection, it completes the
+   peer handshake and copies data in both directions.
+
+A peer refused at the initial policy or limit check never reaches PostgreSQL.
+PostgreSQL sees the rule’s loopback source in `inet_client_addr()`. Peers
+that share this address also match the same source address in `pg_hba.conf`.
+
+The helper detects a peer that vanishes by TCP keepalive and a TCP user timeout,
+both based on `keepalive_ms`. See
+[when a peer disappears](configuration.md#when-a-peer-disappears).
+
+If Connect changes the device's address, the helper closes the sessions on the
+old address and serves the new one. The address stayed the same across helper
+and server restarts in the live tests.
+
+## Credentials
+
+- **Device key.** `pg_connect.key_file` holds an Ed25519 seed (64 hex
+  characters, mode 0600, owned by the PostgreSQL OS user). `register` creates
+  it; Datum's `connectd` reads the same format.
+- **Tokens.** For each connection attempt the helper signs a fresh `dck1`
+  token with the key, bound to the gateway and the `vpc`, valid for 120
+  seconds. The key itself never leaves the file.
+- **No Datum API access at runtime.** Only `register` uses the Datum API,
+  through `datumctl` and the operator's login. The running helper holds no
+  Datum account credential.
+- **Gateway TLS.** The helper verifies the gateway's certificate against the
+  system roots, or `pg_connect.ca_file`.
+- `pg_connect.grant_file` is an alternative to `key_file`: a bearer grant,
+  read again on every attempt. The local test provider uses it.
+
+## Trust boundaries
+
+- **Connect** decides which devices join the network. Deleting a device's
+  binding or Connector cuts it off.
+- **The policy file** trusts the source address of each packet, as the network
+  delivers it. It decides who may reach PostgreSQL's port. It is not a
+  cryptographic identity at the database.
+- **PostgreSQL** still decides who logs in and what they may do. Use
+  `hostssl` rules and clients with `sslmode=verify-full`. TLS runs end to end
+  between the client and PostgreSQL; the helper and Connect see only encrypted
+  bytes.
+- **The helper runs as the PostgreSQL OS user.** The process boundary is not a
+  privilege sandbox.
+- **OAuth tokens** (optional, PostgreSQL 18+) go from the validator module to
+  the helper over a Unix socket. Both ends check that the other runs as the same
+  user. See [authentication](authentication.md).
+
+## Not supported
+
+- IPv4 device addresses. The helper exits if Connect assigns one.
+- High availability. Two servers with the same key take the session from each
+  other; one parks. A standby is not a Connect device.
+- Private DNS names for Connect devices. Clients use the address.
+- Session migration. A helper restart resets its tunnelled sessions, so a lost
+  reply to `COMMIT` can leave the outcome unknown to the client.
+- A different limit for each policy rule (`max_connections_per_peer` applies
+  to every rule alike), idle timeouts, and policy rules by anything other than
+  an IPv6 source prefix.
+- Platforms other than Linux, and managed PostgreSQL services that do not allow
+  `shared_preload_libraries` and a helper binary.
+
+[Research notes](research/README.md) record why the design looks this way.

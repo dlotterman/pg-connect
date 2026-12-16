@@ -1,0 +1,115 @@
+--- a/masque/masquetest/provider.go
++++ b/masque/masquetest/provider.go
+@@ -28,6 +28,7 @@
+ 	"crypto/tls"
+ 	"crypto/x509"
+ 	"crypto/x509/pkix"
++	"encoding/pem"
+ 	"errors"
+ 	"fmt"
+ 	"math/big"
+@@ -115,6 +116,11 @@
+ 	// Handler answers each packet a client sends, returning the packets
+ 	// to send back. Nil means EchoResponder.
+ 	Handler func(pkt []byte) [][]byte
++	// CheckToken (TEST-ONLY PATCH, pg-connect spike) replaces the exact-string
++	// bearer comparison when non-nil: it receives the bearer token, the
++	// Galactic-VPC header and the request's :authority and reports whether to
++	// admit. The VPC must still equal Options.VPC.
++	CheckToken func(token, vpc, authority string) bool
+ }
+ 
+ // Provider is an in-process MASQUE CONNECT-IP provider.
+@@ -122,6 +128,7 @@
+ 	opts      Options
+ 	authority string
+ 	roots     *x509.CertPool
++	caPEM     []byte
+ 	template  *uritemplate.Template
+ 
+ 	udp net.PacketConn
+@@ -172,6 +179,9 @@
+ 	reset func()
+ 	// send writes raw capsule bytes to the session.
+ 	send func([]byte) error
++	// TEST-ONLY PATCH: inject sends one IP packet to the client, serialized by imu.
++	inject func([]byte) error
++	imu    sync.Mutex
+ }
+ 
+ // New starts a provider on a localhost port and stops it when tb's test
+@@ -209,6 +219,7 @@
+ 		opts:      opts,
+ 		authority: tcp.Addr().String(),
+ 		roots:     roots,
++		caPEM:     pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Certificate[0]}),
+ 		tcp:       tcp,
+ 		udp:       udp,
+ 		token:     opts.Token,
+@@ -248,6 +259,10 @@
+ // Authority is the provider's host:port, which it expects as :authority.
+ func (p *Provider) Authority() string { return p.authority }
+ 
++// CAPEM (TEST-ONLY PATCH) is the provider's self-signed certificate, PEM
++// encoded, for a client that takes a CA file.
++func (p *Provider) CAPEM() []byte { return p.caPEM }
++
+ // RootCAs verifies the provider's certificate, issued for 127.0.0.1 and
+ // localhost.
+ func (p *Provider) RootCAs() *x509.CertPool { return p.roots }
+@@ -259,6 +274,22 @@
+ 	return p.token
+ }
+ 
++// Inject (TEST-ONLY PATCH, pg-connect spike) sends pkt to the open session's
++// client as if the provider's network had forwarded it, outside Handler. It
++// is safe for concurrent use and fails when no session is open. It is the
++// unsolicited-packet path masquetest otherwise lacks.
++func (p *Provider) Inject(pkt []byte) error {
++	p.mu.Lock()
++	s := p.current
++	p.mu.Unlock()
++	if s == nil || s.inject == nil {
++		return errors.New("masquetest: no open session")
++	}
++	s.imu.Lock()
++	defer s.imu.Unlock()
++	return s.inject(pkt)
++}
++
+ // SetToken rotates the accepted credential. Requests with the old one get
+ // 403, as a stale credential revision does. Open sessions stay open.
+ func (p *Provider) SetToken(token string) {
+@@ -442,7 +473,11 @@
+ 	if !ok || token == "" {
+ 		return http.StatusUnauthorized, nil
+ 	}
+-	if token != p.Token() || r.Header.Get("Galactic-VPC") != p.opts.VPC {
++	tokenOK := token == p.Token()
++	if p.opts.CheckToken != nil {
++		tokenOK = p.opts.CheckToken(token, r.Header.Get("Galactic-VPC"), r.Host)
++	}
++	if !tokenOK || r.Header.Get("Galactic-VPC") != p.opts.VPC {
+ 		return http.StatusForbidden, nil
+ 	}
+ 	if !slices.Contains(p.opts.ContractVersions, r.Header.Get("Galactic-Contract-Version")) {
+@@ -555,7 +590,8 @@
+ 		return err
+ 	}
+ 	s := p.register("h3", r, &session{
+-		send: write,
++		send:   write,
++		inject: func(b []byte) error { return str.SendDatagram(append([]byte{0}, b...)) },
+ 		end: func(value []byte) {
+ 			if value != nil {
+ 				_ = write(capsule(capsuleSessionEnd, value))
+@@ -699,7 +735,8 @@
+ 	defer cancel()
+ 	var aborted atomic.Bool
+ 	s := p.register("h2", r, &session{
+-		send: write,
++		send:   write,
++		inject: func(b []byte) error { return write(datagramCapsule(b)) },
+ 		end: func(value []byte) {
+ 			if value != nil {
+ 				_ = write(capsule(capsuleSessionEnd, value))
