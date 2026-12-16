@@ -65,8 +65,9 @@ The full interface is in the [helper contract](helper-contract.md).
    over HTTP/3 (UDP 443), or HTTP/2 (TCP 443) if HTTP/3 fails or
    `pg_connect.http = h2`. It uses connect-go, Datum's MASQUE CONNECT-IP client.
 2. Connect assigns the device's `/96`. The helper serves the first address after
-   the prefix (prefix plus one) on `listen_port` (5432), in its own userspace
-   TCP/IP stack (gVisor). There is no TUN device and no kernel route.
+   the prefix (prefix plus one) on `listen_port` (5432). It uses the gVisor
+   TCP/IP library inside the Go process. No container sandbox, host TUN
+   device or kernel route is required.
 3. IP packets arrive as CONNECT-IP datagrams. When a SYN arrives, the helper
    decides before it answers:
    - a source that matches no policy rule gets a reset;

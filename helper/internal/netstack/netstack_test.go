@@ -16,7 +16,7 @@ import (
 
 // Two gVisor stacks wired back to back: srv is the helper side (SYN handler,
 // no listener), cli dials it from a chosen source address.
-func pairStacks(t *testing.T, srvAddr, cliAddr netip.Addr) (srv, cli *Net) {
+func pairStacks(t testing.TB, srvAddr, cliAddr netip.Addr) (srv, cli *Net) {
 	t.Helper()
 	srv, cli, _ = pairStacksCut(t, srvAddr, cliAddr)
 	return srv, cli
@@ -24,7 +24,7 @@ func pairStacks(t *testing.T, srvAddr, cliAddr netip.Addr) (srv, cli *Net) {
 
 // pairStacksCut is pairStacks with a switch: once cut is set, every packet in
 // either direction is dropped, as when the peer's tunnel vanishes.
-func pairStacksCut(t *testing.T, srvAddr, cliAddr netip.Addr) (srv, cli *Net, cut *atomic.Bool) {
+func pairStacksCut(t testing.TB, srvAddr, cliAddr netip.Addr) (srv, cli *Net, cut *atomic.Bool) {
 	t.Helper()
 	cut = new(atomic.Bool)
 	sd, srv, err := CreateNetTUN(nil, 1280)
@@ -247,5 +247,44 @@ func TestAbortSendsRST(t *testing.T) {
 	_, err = c.Read(make([]byte, 1))
 	if err == nil || err == io.EOF || !strings.Contains(err.Error(), "reset") {
 		t.Fatalf("read after Abort: %v (want connection reset)", err)
+	}
+}
+
+// Drop the SYN-ACK. Closing the server must wake the real TCP forwarder,
+// even though the peer can never complete its handshake.
+func TestCloseInterruptsHandshake(t *testing.T) {
+	sa, ca := netip.MustParseAddr("fd00:0:1::1"), netip.MustParseAddr("fd20:0:ff:a::1")
+	srv, cli, cut := pairStacksCut(t, sa, ca)
+	accepted := make(chan error, 1)
+	srv.SetSYNHandler(1, func(s *SYN) {
+		cut.Store(true)
+		c, err := s.Accept(Keepalive{})
+		if c != nil {
+			c.Close()
+		}
+		accepted <- err
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	go func() {
+		c, err := cli.DialContextTCPFrom(ctx, netip.AddrPortFrom(ca, 0), netip.AddrPortFrom(sa, 5432))
+		if err == nil {
+			c.Close()
+		}
+	}()
+	for (*netTun)(srv).stack.Stats().TCP.SegmentsSent.Value() == 0 {
+		if ctx.Err() != nil {
+			t.Fatal("server never sent a SYN-ACK")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	srv.Close()
+	select {
+	case err := <-accepted:
+		if err == nil {
+			t.Fatal("accepted a connection without an ACK")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("device close did not interrupt the handshake")
 	}
 }

@@ -7,7 +7,7 @@ For later live tests see [Connect findings](connect-findings.md).
 
 ## Build and checks
 
-Formatting, vet and race tests passed, including the gVisor SYN handler,
+Formatting, vet and race tests passed, including the userspace TCP SYN handler,
 device token verifier and the OAuth tests with test hooks enabled.
 The integration suite passed 80 of 80 checks on the main build. A smaller
 suite passed 17 of 17 checks on the experimental build, covering startup,

@@ -95,15 +95,15 @@ func serve(args []string, supervised bool) int {
 		return fail("connect-go", err)
 	}
 
+	var stopOAuth func(time.Duration)
 	if cfg.OAuthIssuer != "" {
 		// The verifier does not depend on the tunnel; it starts before S so a
 		// bad socket path is a setup failure, not a silent absence.
-		stopOAuth, err := startOAuth(cfg, log)
+		stopOAuth, err = startOAuth(cfg, log)
 		if err != nil {
 			log.Error("oauth: start", "err", err)
 			return exitSetup
 		}
-		defer stopOAuth()
 	}
 
 	ch.Started() // Configuration is valid. The tunnel has not started yet.
@@ -111,6 +111,9 @@ func serve(args []string, supervised bool) int {
 	rawDev, tnet, err := netstack.CreateNetTUN(nil, masque.InnerMTU)
 	if err != nil {
 		log.Error("netstack", "err", err)
+		if stopOAuth != nil {
+			stopOAuth(0)
+		}
 		return exitSetup
 	}
 	installTestHooks(tnet)
@@ -144,32 +147,13 @@ func serve(args []string, supervised bool) int {
 	}
 	code, runEnded := loop.run()
 
-	// Closing sessions writes resets to the device. If the client has exited,
-	// nobody can read them, so close the device first to unblock writers.
-	// Otherwise give the client up to a second to send the resets.
-	if runEnded {
-		_ = rawDev.Close()
-	}
-	closed := make(chan struct{})
-	go func() { defer close(closed); mgr.Close() }()
-	select {
-	case <-closed:
-	case <-time.After(time.Second):
-		log.Warn("resets did not drain within 1 s; closing the device")
-		_ = rawDev.Close()
-		<-closed
-	}
-	cancelRun()
-	if !runEnded { // a result already taken in the loop would never come again
-		select {
-		case <-runErr:
-		case <-time.After(5 * time.Second):
-		}
-	}
-	_ = rawDev.Close()
+	deadline := loop.shutdown(code, runEnded, cancelRun)
 	close(stopPub)
 	<-pubDone
 	pub.Publish() // a last snapshot, so the supervisor sees the final state
+	if stopOAuth != nil {
+		stopOAuth(time.Until(deadline))
+	}
 	log.Info("exit", "code", code)
 	return code
 }

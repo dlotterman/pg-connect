@@ -5,6 +5,10 @@ accepts TCP connections on the assigned IPv6 address and connects each
 admitted peer to PostgreSQL from the loopback address in its policy rule.
 PostgreSQL handles TLS and login.
 
+The helper links the gVisor TCP/IP library into the Go binary. It handles
+IP packets and TCP sessions in memory. You do not need to install a container
+runtime or run PostgreSQL in a sandbox.
+
 For deployment, start with [installation](../docs/install.md) and
 [first connection](../docs/first-connection.md). For the interface between
 the worker and the helper, see the [contract](../docs/helper-contract.md).
@@ -76,9 +80,9 @@ an explicit refusal by the manager.
 
 | Task | Start here |
 | --- | --- |
-| Trace startup, tunnel events and shutdown | [main.go](cmd/pg-connect-helper/main.go), [serve.go](cmd/pg-connect-helper/serve.go), [events.go](cmd/pg-connect-helper/events.go), [device.go](cmd/pg-connect-helper/device.go) |
+| Trace startup, tunnel events and shutdown | [main.go](cmd/pg-connect-helper/main.go), [serve.go](cmd/pg-connect-helper/serve.go), [events.go](cmd/pg-connect-helper/events.go), [shutdown.go](cmd/pg-connect-helper/shutdown.go), [device.go](cmd/pg-connect-helper/device.go) |
 | Trace enrollment and DNS publication | [register.go](cmd/pg-connect-helper/register.go), [datumctl.go](cmd/pg-connect-helper/datumctl.go), [enroll](internal/enroll/) |
 | Check flags, file permissions or source prefixes | [config](internal/config/), [policy](internal/policy/) |
-| Trace a status field from the wire to SQL | [status](internal/status/status.go), [worker](../src/pg_connect.c), [SQL](../sql/pg_connect--0.1.1.sql) |
+| Trace a status field from the wire to SQL | [status](internal/status/status.go), [worker](../src/pg_connect.c), [SQL](../sql/pg_connect--0.1.2.sql) |
 | Follow device credentials or PostgreSQL login | [dck1](internal/dck1/) signs device credentials. [oauth](internal/oauth/) verifies user tokens. |
 | Run the local provider, address changes or OAuth fixtures | [harness](test/harness/), [addr-harness](test/addr-harness/), [fakeissuer](test/fakeissuer/), [oauthfake](test/oauthfake/) |

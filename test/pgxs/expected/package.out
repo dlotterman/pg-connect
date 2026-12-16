@@ -3,7 +3,7 @@ CREATE EXTENSION pg_connect;
 SELECT extversion FROM pg_extension WHERE extname = 'pg_connect';
  extversion 
 ------------
- 0.1.1
+ 0.1.2
 (1 row)
 
 SELECT pg_connect_version() = extversion AS module_matches FROM pg_extension WHERE extname = 'pg_connect';

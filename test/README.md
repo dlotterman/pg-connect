@@ -61,6 +61,37 @@ account is needed. Build first with `helper/fetch-deps.sh && helper/scripts/buil
 | `oauth/run.sh` | The OAuth validator module on PostgreSQL 18 and 19 |
 | `helper/scripts/integration.sh` | The helper alone under a status-channel stand-in: launch rules, admission and limits, reload, drain, revocation, exit codes |
 
+## Measure local network performance
+
+After building the helper and harness, run these from the repository root.
+
+```sh
+OFFLINE=1 helper/scripts/gocmd.sh go test -modfile=go.harness.mod -tags harness \
+  -run '^$' -bench '^BenchmarkTCPStream$' -benchmem -benchtime=3x -count=3 ./internal/netstack
+BENCHMARK=1 test/e2e/run.sh
+```
+
+The Go benchmark transfers 8 MiB between two in-memory TCP stacks and
+verifies the checksum. Allocation totals include both endpoints and the
+packet pump. The test runs without PostgreSQL or a tunnel.
+
+The second command runs the normal end-to-end suite with extra measurements
+in the disposable cluster. It enables a direct TLS connection on loopback
+for comparison. Both paths use certificate verification and SCRAM channel
+binding. Results appear in `test/e2e/work/e2e.out`.
+
+- Compare 100 warm `SELECT 1` queries and 20 new connections per path.
+  New connection time includes starting psql, TLS, login and one query.
+- Compare 8 MiB `COPY FROM` and `COPY TO` transfers. The latter includes
+  ordering and formatting the rows. Check the round trip with SHA-256.
+- Stop reading a large result on one peer, confirm PostgreSQL is waiting
+  on `ClientWrite`, and measure queries from another peer. Session recovery
+  includes the delay until the next stats sample. Peak RSS covers the
+  helper's lifetime up to that point, including startup.
+
+Timing varies with the host. Compare repeated runs under the same load.
+Only correctness checks and timeouts can fail the suite.
+
 ## Release tarballs
 
 ```sh

@@ -158,6 +158,11 @@ uses `waitid(WNOWAIT)` to check that the child is alive before accepting
 | SIGTERM | Send TERM, wait `drain_timeout_ms` + 2 s, then KILL | Close the listener, let sessions finish up to `drain_timeout_ms`, close the rest, exit 0 |
 | SIGINT | Restart the helper (new generation) | n/a |
 
+After draining, the helper shares up to 1.5 seconds of cleanup time across
+the tunnel, outstanding handshakes and optional OAuth server. Closing the
+device interrupts pending handshakes and blocked packet writes. The helper
+attempts a final status update before exiting.
+
 ## 4. Exit codes
 
 | Code | Meaning | Supervisor action |
@@ -181,12 +186,13 @@ helper exits with code 4. The worker waits for an operator to
 **Shutdown order.** Resetting live sessions writes TCP resets to the userspace
 stack. A write can block until the SDK reads it or the device closes. If the
 SDK has already stopped (exits 3, 4 and 6), close the device before resetting
-sessions. Otherwise give resets one second to drain before closing the device.
+sessions. Otherwise allow up to one second for resets and client shutdown
+before closing the device.
 
 ## 5. Admission rules (helper)
 
-- Policy is decided at **SYN time** (gVisor `tcp.Forwarder`). An unknown
-  source gets an RST and allocates no socket.
+- The helper checks policy at **SYN time** using `tcp.Forwarder` from the
+  gVisor TCP/IP library. An unknown source gets an RST and allocates no socket.
 - **Policy file format:** `<ipv6-prefix> <127.x.y.z>`, `#` comments. The
   prefix must be canonical IPv6. The source must be in 127.0.0.0/8 and **not**
   127.0.0.1. Duplicate prefixes are an error. Longest match wins.
@@ -211,6 +217,9 @@ sessions. Otherwise give resets one second to drain before closing the device.
 - The backend is dialed **before** the peer's handshake completes, so a dead
   backend also gives the peer an RST. A SYN can wait up to
   `setup_timeout_ms`.
+- When one side finishes sending, the helper forwards the TCP half-close
+  and keeps copying the reply. A failed half-close ends both sides so the
+  reverse copy cannot get stuck waiting for a reply.
 - Sessions the helper ends on purpose (reload, address change, drain
   deadline, shutdown) are reset (RST), not closed with FIN.
 - After an address change, connect-go drops packets from the old prefix, so
@@ -221,7 +230,7 @@ sessions. Otherwise give resets one second to drain before closing the device.
 - See [address changes and dead peers](research/design-notes.md#address-changes-and-dead-peers)
   for measurements and [configuration](configuration.md#when-a-peer-disappears)
   for client and server timeouts.
-- gVisor drops SYNs silently beyond its forwarder's in-flight limit. The
+- The TCP forwarder silently drops SYNs beyond its in-flight limit. The
   helper sizes it at `2*max_pending + 64`.
 
 ## 6. SQL functions
@@ -234,7 +243,7 @@ cluster starts the worker when the library is preloaded and
 - `pg_connect_ready()` returns true after the current helper sends `S` then
   `R`. It records startup readiness. Check fresh statistics for current health.
 - `pg_connect_stats()` returns one row. The
-  [SQL install script](../sql/pg_connect--0.1.1.sql) defines the column order
+  [SQL install script](../sql/pg_connect--0.1.2.sql) defines the column order
   and types. Unsigned counters use `numeric` and `sessions_open` uses `bigint`.
 
 Before the first valid sample of a generation, every field except

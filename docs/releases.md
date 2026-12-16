@@ -36,8 +36,8 @@ sudo install -m 0644 extension/* "$($PG_CONFIG --sharedir)/extension/"
 ```
 
 For a new installation, continue with [enabling the worker](install.md#enable-the-worker)
-and [first connection](first-connection.md). If you already use 0.1.0, follow
-the [upgrade steps](install.md#upgrade-from-010) after installing 0.1.1.
+and [first connection](first-connection.md). If you use 0.1.0 or 0.1.1, follow
+the [upgrade steps](install.md#upgrade-from-010-or-011) after installing 0.1.2.
 
 ## Build a release
 

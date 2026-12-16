@@ -87,6 +87,14 @@ sql "select pg_reload_conf()" >/dev/null; sleep 2
 check "policy generation advanced, helper not restarted" '[ "$(sql "select policy_generation from pg_connect_stats()")" -gt "$pg0" ] && [ "$(gen)" = "$g0" ]'
 check "peer B now allowed" '[ "$(tpsql 6433 "select inet_client_addr()")" = "127.0.1.17" ]'
 
+if [ "${BENCHMARK:-0}" = 1 ]; then
+  echo; echo "== optional local performance checks"
+  # Allow a direct TLS baseline only in this disposable benchmark cluster.
+  podman exec -u postgres "$PG" sh -ec 'sed -i "1i hostssl postgres postgres 127.0.0.1/32 scram-sha-256" "$PGDATA/pg_hba.conf"'
+  sql "select pg_reload_conf()" >/dev/null
+  podman exec -u postgres -e PGPASSWORD "$PG" python3 -I -u /repo/test/e2e/bench.py
+fi
+
 echo; echo "== 4. helper killed with SIGKILL: supervisor restarts it, new generation"
 hpid=$(podman exec $PG pgrep -f pg-connect-helper); podman exec -u root $PG kill -9 "$hpid"
 sleep 0.5; check "readiness returns after restart" wait_ready
