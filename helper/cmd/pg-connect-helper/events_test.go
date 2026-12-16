@@ -4,10 +4,12 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"os"
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"time"
 
 	"go.datum.net/connect-go"
 	"go.datum.net/connect-go/masque"
@@ -63,4 +65,56 @@ func TestTunnelLoopExit(t *testing.T) {
 	loop.term = term
 	term <- syscall.SIGTERM
 	check(t, exitOK, false)
+}
+
+func TestShutdownDoesNotWaitTwiceForClient(t *testing.T) {
+	_, stack, err := netstack.CreateNetTUN(nil, masque.InnerMTU)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stack.Close()
+	mgr := splice.New(splice.Options{})
+	loop := tunnelLoop{
+		log: slog.New(slog.DiscardHandler), stack: stack, mgr: mgr,
+		runErr: make(chan error), // result already consumed in run
+	}
+	cancelled := false
+	start := time.Now()
+	loop.shutdown(exitClient, true, func() { cancelled = true })
+	if !cancelled || time.Since(start) >= time.Second {
+		t.Fatal("shutdown waited for an already consumed client result")
+	}
+	select {
+	case <-stack.Done():
+	default:
+		t.Fatal("device still open")
+	}
+}
+
+func TestShutdownInterruptsClientWaitingOnDevice(t *testing.T) {
+	_, stack, err := netstack.CreateNetTUN(nil, masque.InnerMTU)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stack.Close()
+	mgr := splice.New(splice.Options{})
+	results := make(chan error, 1)
+	loop := tunnelLoop{
+		log: slog.New(slog.DiscardHandler), stack: stack, mgr: mgr,
+		runErr: results, drainTimeout: 50 * time.Millisecond,
+	}
+	go func() {
+		<-stack.Done()
+		results <- net.ErrClosed
+	}()
+	start := time.Now()
+	loop.shutdown(exitOK, false, func() {})
+	if elapsed := time.Since(start); elapsed >= loop.drainTimeout+2*time.Second {
+		t.Fatalf("exceeded supervisor deadline after %s", elapsed)
+	}
+	select {
+	case <-stack.Done():
+	default:
+		t.Fatal("device still open")
+	}
 }

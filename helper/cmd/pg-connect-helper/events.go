@@ -15,10 +15,6 @@ import (
 	"pg-connect/helper/internal/status"
 )
 
-// flushGrace is how long the tunnel is kept up after sessions were reset on
-// purpose, so that the RSTs are on the wire before the client stops.
-const flushGrace = 300 * time.Millisecond
-
 type tunnelLoop struct {
 	log          *slog.Logger
 	mgr          *splice.Manager
@@ -41,12 +37,6 @@ func (l *tunnelLoop) run() (code int, runEnded bool) {
 	for {
 		select {
 		case <-l.term:
-			l.log.Info("SIGTERM: draining", "timeout", l.drainTimeout)
-			forced := l.mgr.Drain(l.drainTimeout)
-			l.log.Info("drained", "closed_at_deadline", forced)
-			if forced > 0 {
-				time.Sleep(flushGrace)
-			}
 			return exitOK, false
 		case <-l.hup:
 			if err := l.mgr.Reload(); err != nil {

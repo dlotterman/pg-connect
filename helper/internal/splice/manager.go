@@ -201,18 +201,19 @@ func (m *Manager) Drain(timeout time.Duration) (forced int) {
 		}
 	}
 	m.cancel() // ends backend dials still in progress
-	select {
-	case <-m.idle:
-	case <-time.After(5 * time.Second):
-		m.o.Log.Warn("sessions still open 5 s after being closed")
-	}
+	// A handshake may need the caller to close the device before it can
+	// return. Waiting for it here would keep the device open.
 	return forced
 }
+
+// Done closes once shutdown has started and all admitted handlers have returned.
+func (m *Manager) Done() <-chan struct{} { return m.idle }
 
 // Close stops everything at once.
 func (m *Manager) Close() {
 	m.mu.Lock()
 	m.draining = true
+	m.checkIdleLocked()
 	victims := m.sessionList()
 	m.mu.Unlock()
 	m.cancel()
@@ -475,7 +476,10 @@ func (m *Manager) pipe(ss *session, dst, src net.Conn, per, total *atomic.Uint64
 	defer bufPool.Put(bp)
 	_, err := io.CopyBuffer(countWriter{dst, per, total}, struct{ io.Reader }{src}, *bp)
 	if cw, ok := dst.(closeWriter); ok && err == nil {
-		_ = cw.CloseWrite()
+		if err := cw.CloseWrite(); err != nil {
+			// The other side may wait forever for the FIN before replying.
+			ss.closeWith("half-close failed", false)
+		}
 		return
 	}
 	ss.closeWith("copy ended: error", false)

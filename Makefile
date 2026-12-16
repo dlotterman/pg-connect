@@ -7,7 +7,8 @@
 EXTENSION = pg_connect
 MODULE_big = pg_connect
 OBJS = src/pg_connect.o
-DATA = sql/pg_connect--0.1.0.sql sql/pg_connect--0.1.0--0.1.1.sql sql/pg_connect--0.1.1.sql
+DATA = sql/pg_connect--0.1.0.sql sql/pg_connect--0.1.0--0.1.1.sql \
+       sql/pg_connect--0.1.1.sql sql/pg_connect--0.1.1--0.1.2.sql sql/pg_connect--0.1.2.sql
 REGRESS = package
 REGRESS_OPTS += --inputdir=$(srcdir)/test/pgxs
 # The OAuth validator module (src/pg_connect_oauth.c) needs PostgreSQL >= 18 headers

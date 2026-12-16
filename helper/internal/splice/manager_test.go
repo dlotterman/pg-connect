@@ -838,3 +838,73 @@ func TestReloadMovesKeptSessionsToTheirNewRule(t *testing.T) {
 		t.Fatalf("after release: %s", d)
 	}
 }
+
+// A handshake cannot complete while the caller is waiting in Drain to close
+// the device. Model a SYN whose final ACK never arrives.
+func TestDrainReturnsBeforeHandshakeCompletes(t *testing.T) {
+	e := newEnv(t, admission.Limits{Pending: 1, Global: 1, PerRule: 1}, time.Second)
+	s := e.syn(peerA)
+	deviceClosed := make(chan struct{})
+	s.accept = func() (net.Conn, error) {
+		s.result <- "handshake"
+		<-deviceClosed
+		return nil, net.ErrClosed
+	}
+	decision, finished := e.open(s)
+	if decision != "handshake" {
+		t.Fatal(decision)
+	}
+	forced := make(chan int, 1)
+	go func() { forced <- e.m.Drain(50 * time.Millisecond) }()
+	select {
+	case n := <-forced:
+		if n != 1 {
+			t.Errorf("forced %d sessions, want 1", n)
+		}
+	case <-time.After(time.Second):
+		t.Error("drain waited for the unfinished handshake")
+	}
+	select {
+	case <-e.m.Done():
+		t.Error("manager went idle during a handshake")
+	default:
+	}
+	close(deviceClosed)
+	select {
+	case <-e.m.Done():
+	case <-time.After(time.Second):
+		t.Fatal("manager did not go idle after the handshake ended")
+	}
+	<-finished
+	if !e.idle() {
+		t.Fatal("held a permit after shutdown")
+	}
+}
+
+type failedHalfClose struct{ net.Conn }
+
+func (failedHalfClose) CloseWrite() error { return errors.New("write shutdown failed") }
+
+func TestHalfCloseFailureStopsReverseCopy(t *testing.T) {
+	backend, server := net.Pipe()
+	defer server.Close()
+	tunnel, peer := net.Pipe()
+	defer peer.Close()
+	ss := &session{b: failedHalfClose{backend}, c: tunnel}
+	defer ss.closeWith("cleanup", false)
+	m := New(Options{})
+	defer m.Close()
+	done := make(chan struct{})
+	go func() { m.relay(ss); close(done) }()
+	// EOF toward the backend triggers CloseWrite. The backend will never
+	// reply, so the reverse copy must be interrupted by the helper.
+	peer.Close()
+	select {
+	case <-done:
+		if why := ss.reason(); why != "half-close failed" {
+			t.Fatalf("unexpected reason %q", why)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("reverse copy still waiting for a reply")
+	}
+}
