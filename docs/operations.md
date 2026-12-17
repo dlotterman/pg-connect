@@ -66,7 +66,7 @@ The worker logs `pg_connect lifecycle event=...`:
 | `parked`, `unparked` | See [parking](#exit-codes-and-what-the-supervisor-does) |
 | `reload_forwarded` | `pg_reload_conf()` sent the settings to the running helper |
 | `reload_restart` | The new settings need a new helper; the worker restarts it |
-| `reload_refused reason=...` | The new settings can't work; the helper keeps its old ones |
+| `reload_refused reason=...` | The worker's [checks](configuration.md#apply-a-change) failed; the helper keeps its old settings |
 | `helper_stopping`, `helper_term_timeout` | Shutdown, and a helper that needed SIGKILL |
 
 Useful helper lines:

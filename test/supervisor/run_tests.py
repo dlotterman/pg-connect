@@ -813,6 +813,16 @@ def t_term_kill(ctx):
     assert proc_state(pid) is None and f'helper reaped on shutdown pid={pid}' in c.logtext()
     assert not (c.data / 'postmaster.pid').exists()
     ctx.note = f'KILL after {waited:.2f}s; pg_ctl stop took {took:.2f}s'
+    # A helper may reject a lower drain timeout along with a bad policy, so it keeps the longer allowance.
+    e = ctx.cluster(name='lowered', script='S;R;ignoreterm;loop', conf='pg_connect.drain_timeout_ms = 3000').start()
+    e.wait_ready()
+    e.sql("ALTER SYSTEM SET pg_connect.drain_timeout_ms = 1")
+    e.sql('SELECT pg_reload_conf()')
+    wait_until(lambda: e.updates() == 1, 5, 'update')
+    e.stop('fast')
+    assert e.events('helper_stopping')[0]['kv']['timeout_ms'] == '5000', e.events('helper_stopping')[0]['line']
+    waited = e.events('helper_exit')[-1]['ts'] - e.events('helper_stopping')[0]['ts']
+    assert 4.9 <= waited <= 6.0, f'KILL after {waited:.2f}s, expected ~5.0'
     # Cooperative helper.
     d = ctx.cluster(name='coop', script='S;R;loop').start()
     d.wait_ready()

@@ -533,8 +533,12 @@ static int64 generation = 0;
 static int helper_config = -1;
 static StringInfoData config_sent;
 static int config_fixed = 0;
-static int sent_drain_timeout_ms = 0;
-/* The highest max_connections this helper was given: lowering it ends no session. */
+/*
+ * The highest values sent to this helper. Lowering max_connections ends no session,
+ * and the helper keeps its old settings if it can't load the policy that came with
+ * new ones. It doesn't report that, so allow for the longest drain it may still use.
+ */
+static int drain_limit_ms = 0;
 static int sessions_limit = 0;
 static uint64 last_sequence, last_sample_ms;
 
@@ -746,7 +750,7 @@ close_helper_config(void)
     helper_config = -1;
 }
 
-/* TERM, wait drain_timeout_ms + 2 s (contract section 3), then KILL; always reap. */
+/* TERM, wait drain_limit_ms + 2 s (contract section 3), then KILL; always reap. */
 static void
 stop_helper(int code, Datum arg)
 {
@@ -755,9 +759,9 @@ stop_helper(int code, Datum arg)
     {
         int status = 0;
         pid_t result = 0;
-        int64 deadline = monotonic_ms_or_fatal() + (int64) sent_drain_timeout_ms + 2000;
+        int64 deadline = monotonic_ms_or_fatal() + (int64) drain_limit_ms + 2000;
         elog(LOG, "pg_connect lifecycle event=helper_stopping generation=%lld pid=%d timeout_ms=%lld",
-             (long long) generation, (int) helper, (long long) (sent_drain_timeout_ms + 2000));
+             (long long) generation, (int) helper, (long long) (drain_limit_ms + 2000));
         kill(helper, SIGTERM);
         for (;;)
         {
@@ -923,7 +927,7 @@ send_config(int fd)
     while (n < 0 && errno == EINTR);
     if (n != config_sent.len)
         return false;
-    sent_drain_timeout_ms = drain_timeout_ms;
+    drain_limit_ms = Max(drain_limit_ms, drain_timeout_ms);
     sessions_limit = Max(sessions_limit, max_connections);
     return true;
 }
@@ -931,7 +935,8 @@ send_config(int fd)
 /*
  * The settings may have changed under a running helper. Send it what it can apply
  * while sessions stay open; otherwise stop it, and the main loop starts another.
- * Settings that can't work leave the running helper alone.
+ * Settings that fail the worker's checks leave the running helper alone. The worker
+ * doesn't read the files' contents; a bad key or CA file stops the new helper.
  */
 static void
 reconfigure_helper(void)
@@ -1040,7 +1045,7 @@ start_helper(void)
         return;
     }
     /* Queue the settings before the fork: the helper never waits for them. */
-    sessions_limit = 0;
+    drain_limit_ms = sessions_limit = 0;
     config_fixed = build_config(&config_sent);
     if (!send_config(config[0]))
     {

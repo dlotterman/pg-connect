@@ -106,8 +106,10 @@ limit applies to supervised startup. Both reject a symlink in the final
 path component.
 
 On a reload, the worker checks the required combinations again. Before it replaces a
-helper, it also checks the data files. If a check fails, it logs `reload_refused`, and
-the running helper keeps its settings.
+helper, it also checks the data files as in the second row. If a check fails, it logs
+`reload_refused`, and the running helper keeps its settings. The worker doesn't read file
+contents, so a malformed key, grant, or CA file passes: the old helper stops, and the new
+one exits with code 2.
 
 At startup the helper checks that the grant's `vpc`, if present, matches
 `vpc`. It checks file permissions and reads the grant on every connection
@@ -183,7 +185,7 @@ uses `waitid(WNOWAIT)` to check that the child is alive before accepting
 | Signal | Supervisor (worker) | Helper |
 | --- | --- | --- |
 | SIGHUP | Read the configuration files, then use [fd 4](#configuration-channel-fd-4) | Ignored. (`run` reads the policy file again.) |
-| SIGTERM | Send TERM, wait `drain_timeout_ms` + 2 s, then KILL | Close the listener, let sessions finish up to `drain_timeout_ms`, close the rest, exit 0 |
+| SIGTERM | Send TERM, wait 2 s more than the highest `drain_timeout_ms` sent to this helper, then KILL | Close the listener, let sessions finish up to `drain_timeout_ms`, close the rest, exit 0 |
 | SIGINT | Restart the helper (new generation) | n/a |
 
 After draining, the helper shares up to 1.5 seconds of cleanup time across

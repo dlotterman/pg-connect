@@ -26,7 +26,8 @@ extension and the helper are versioned separately.
 - `SELECT pg_reload_conf()` now applies every `pg_connect.*` setting except `enabled`
   and `helper_path`. The policy, limits, and timers change under open sessions. Other
   settings restart only the helper, which disconnects tunnelled sessions. Settings
-  that can't work leave the running helper alone.
+  that fail the worker's checks leave the running helper alone. The checks don't cover
+  the contents of key, grant, and CA files.
 - The worker sends settings to the helper over a private socket instead of the
   command line (`pgc-supervised-v2`). Install the extension and the helper together,
   as before, and restart PostgreSQL.

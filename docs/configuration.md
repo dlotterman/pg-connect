@@ -167,7 +167,8 @@ The [file checks](#checks-at-every-helper-start) run later.
 
 Exactly one of `key_file` and `grant_file` must be set when enabled. Time settings
 accept PostgreSQL units (`3s`). On shutdown the supervisor sends SIGTERM and waits
-`drain_timeout_ms` + 2 s before SIGKILL.
+`drain_timeout_ms` + 2 s before SIGKILL. If you lowered `drain_timeout_ms` while the
+helper was running, the supervisor still allows for the highest value it sent.
 
 ### Apply a change
 
@@ -181,8 +182,17 @@ Run `SELECT pg_reload_conf();`. The *Applies* column says what happens:
   tunnelled sessions. PostgreSQL and its other connections keep running.
 - **Restart:** restart PostgreSQL.
 
-If the new settings can't work, the worker logs `event=reload_refused` and the helper
-keeps its old ones. Correct them before the next restart: PostgreSQL doesn't start
+The worker checks new settings before it stops a helper. If a required setting is
+missing, settings conflict, or a file is missing or has the wrong type, size, owner, or
+mode, the worker logs `event=reload_refused` and the helper keeps its old settings.
+
+The worker doesn't check what is inside a file, or whether a gateway can be reached. If
+you switch to a malformed key, grant, or CA file, the worker stops the running helper, and
+the new one exits with code 2. The tunnel is then down until you correct the file or the
+setting and run `SELECT pg_reload_conf();` again. A malformed policy file is
+different: the running helper rejects it and keeps its old policy and limits.
+
+Correct refused settings before the next restart: PostgreSQL doesn't start
 with an invalid combination.
 
 ## When the helper exits
