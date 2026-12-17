@@ -13,7 +13,7 @@ flowchart LR
   gw <-->|"MASQUE CONNECT-IP over HTTP/3 or HTTP/2"| helper["pg-connect-helper"]
   subgraph server["Database server"]
     pm["postmaster"] -.->|starts| worker["pg_connect supervisor"]
-    worker -.->|"starts, watches (fd 3)"| helper
+    worker -.->|"starts, watches (fd 3), configures (fd 4)"| helper
     helper <-->|"TCP from 127.0.1.x"| db[("PostgreSQL backend")]
   end
 ```
@@ -37,19 +37,20 @@ and nothing runs as root.
 ## Processes
 
 - **The postmaster** registers a background worker, `pg_connect supervisor`,
-  when `pg_connect` is preloaded and `pg_connect.enabled` is on. All settings are
-  read once, at server start.
+  when `pg_connect` is preloaded and `pg_connect.enabled` is on. Only
+  `enabled` and `helper_path` are fixed at server start.
 - **The worker** checks the helper binary and the files, then forks and execs
   the helper:
 
   ```text
-  pg-connect-helper pgc-supervised-v1 --authority ... --vpc ... --policy ... --status-fd 3
+  pg-connect-helper pgc-supervised-v2 --status-fd 3 --config-fd 4
   ```
 
   The helper's stdout and stderr go to the server log. If the worker dies, the
   kernel kills the helper.
-- **The helper** reports on fd 3, a datagram socket. It sends `S` once its
-  flags and files are valid, `R` once it serves its address, and a `PGCS0001`
+- **The helper** takes its settings from fd 4, so they never appear on a command
+  line. It reports on fd 3, a datagram socket. It sends `S` once its
+  settings and files are valid, `R` once it serves its address, and a `PGCS0001`
   statistics packet every second. The worker sets `pg_connect_ready()` on
   receipt of `R`. It keeps the latest valid sample for `pg_connect_stats()`.
   A sample older than 3 seconds is `stale`.
@@ -65,8 +66,9 @@ exit codes.
 
 Signals:
 
-- `pg_reload_conf()` makes the worker forward SIGHUP to the helper, which
-  reloads the policy file.
+- `pg_reload_conf()` makes the worker read its settings again and send them to the
+  helper. The helper applies a new policy, limits, and timers while sessions stay
+  open. For other settings, the worker restarts the helper.
 - SIGINT to the worker restarts the helper.
 - At server shutdown the worker sends SIGTERM. The helper stops accepting,
   lets sessions finish for up to `drain_timeout_ms`, then resets the rest. The

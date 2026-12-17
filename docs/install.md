@@ -138,7 +138,8 @@ client_connection_check_interval = 1000
 - PostgreSQL must accept TCP on `127.0.0.1:5432` (the default
   `listen_addresses = 'localhost'` does), or set `pg_connect.backend_address`.
 
-All `pg_connect.*` settings need a server restart. A missing or invalid setting
+The first start needs a server restart. Later, most settings
+[change without one](configuration.md#apply-a-change). A missing or invalid setting
 stops the server from starting, with a message that names it.
 [Configuration](configuration.md) lists every setting.
 

@@ -2,13 +2,15 @@
  * pg_connect: PostgreSQL supervisor for the pg-connect-helper data plane.
  *
  * Ported from pg-iroh's supervisor (public domain). The helper contract is
- * docs/helper-contract.md (launch name pgc-supervised-v1, status PGCS0001).
+ * docs/helper-contract.md (launch name pgc-supervised-v2, configuration PGCC0001,
+ * status PGCS0001).
  */
 #include "postgres.h"
 #include "fmgr.h"
 #include "funcapi.h"
 #include "access/htup_details.h"
 #include "catalog/pg_type_d.h"
+#include "lib/stringinfo.h"
 #include "utils/array.h"
 #include "utils/timestamp.h"
 #include "utils/inet.h"
@@ -22,6 +24,7 @@
 #include "storage/lwlock.h"
 #include "utils/guc.h"
 #include "utils/builtins.h"
+#include "utils/memutils.h"
 #include "utils/wait_event.h"
 #include <signal.h>
 #include <fcntl.h>
@@ -38,7 +41,8 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-#define LAUNCH_NAME "pgc-supervised-v1"
+#define LAUNCH_NAME "pgc-supervised-v2"
+#define CONFIG_HEADER "PGCC0001"
 #define PGCS_LENGTH 232
 #define PGCS_WORDS 28
 #define STALE_MS 3000
@@ -522,6 +526,16 @@ static bool parked = false;
 static bool helper_ready = false;
 static int helper_status = -1;
 static int64 generation = 0;
+
+/* The helper gets its settings over fd 4, never on its command line. Each message
+ * holds the complete configuration. The first config_fixed bytes of the last one
+ * sent hold what a running helper can't change; if they differ, it is restarted. */
+static int helper_config = -1;
+static StringInfoData config_sent;
+static int config_fixed = 0;
+static int sent_drain_timeout_ms = 0;
+/* The highest max_connections this helper was given: lowering it ends no session. */
+static int sessions_limit = 0;
 static uint64 last_sequence, last_sample_ms;
 
 /* A failed clock must not leave the supervisor waiting on a deadline forever. */
@@ -583,7 +597,7 @@ decode_packet(const unsigned char *packet, ssize_t length, uint64 *fields, uint6
         return "unbound_with_address";
     if (fields[10] == 1 && fields[11] == 0 && fields[12] == 0)
         return "bound_without_address";
-    if (fields[13] > (uint64) max_connections)
+    if (fields[13] > (uint64) sessions_limit)
         return "sessions_open_above_limit";
     if (fields[27] != 0)
         return "reserved_word_nonzero";
@@ -724,6 +738,14 @@ handle_signal(SIGNAL_ARGS)
     errno = saved_errno;
 }
 
+static void
+close_helper_config(void)
+{
+    if (helper_config >= 0)
+        close(helper_config);
+    helper_config = -1;
+}
+
 /* TERM, wait drain_timeout_ms + 2 s (contract section 3), then KILL; always reap. */
 static void
 stop_helper(int code, Datum arg)
@@ -733,9 +755,9 @@ stop_helper(int code, Datum arg)
     {
         int status = 0;
         pid_t result = 0;
-        int64 deadline = monotonic_ms_or_fatal() + (int64) drain_timeout_ms + 2000;
+        int64 deadline = monotonic_ms_or_fatal() + (int64) sent_drain_timeout_ms + 2000;
         elog(LOG, "pg_connect lifecycle event=helper_stopping generation=%lld pid=%d timeout_ms=%lld",
-             (long long) generation, (int) helper, (long long) (drain_timeout_ms + 2000));
+             (long long) generation, (int) helper, (long long) (sent_drain_timeout_ms + 2000));
         kill(helper, SIGTERM);
         for (;;)
         {
@@ -766,19 +788,20 @@ stop_helper(int code, Datum arg)
             elog(WARNING, "pg_connect could not reap helper pid=%d: %m", (int) helper);
         helper = -1;
     }
+    close_helper_config();
 }
 
 /* Files the helper opens: absolute, regular, owned by us, < 64 KiB, optionally 0600. */
 static bool
-check_data_file(const char *name, const char *path, bool private_mode)
+check_data_file(const char *event, const char *name, const char *path, bool private_mode)
 {
     struct stat st;
     if (path[0] != '/' || lstat(path, &st) != 0 || !S_ISREG(st.st_mode) ||
         st.st_uid != geteuid() || st.st_size >= 65536 ||
         (private_mode && (st.st_mode & 0777) != 0600))
     {
-        elog(LOG, "pg_connect lifecycle event=start_refused generation=%lld reason=bad_file file=%s; the file must be an absolute regular file (no symlink) owned by the postgres OS user, under 64 KiB%s",
-             (long long) generation, name, private_mode ? ", mode 0600" : "");
+        elog(LOG, "pg_connect lifecycle event=%s generation=%lld reason=bad_file file=%s; the file must be an absolute regular file (no symlink) owned by the postgres OS user, under 64 KiB%s",
+             event, (long long) generation, name, private_mode ? ", mode 0600" : "");
         return false;
     }
     return true;
@@ -814,19 +837,157 @@ check_helper_executable(void)
     return true;
 }
 
+/* Every file the current settings name, before a helper that needs them starts. */
+static bool
+check_data_files(const char *event)
+{
+    return check_data_file(event, "policy_file", policy_file, false) &&
+        (ca_file[0] == '\0' || check_data_file(event, "ca_file", ca_file, false)) &&
+        (key_file[0] == '\0' || check_data_file(event, "key_file", key_file, true)) &&
+        (grant_file[0] == '\0' || check_data_file(event, "grant_file", grant_file, true)) &&
+        (oauth_issuer[0] == '\0' || oauth_ca_file[0] == '\0' || check_data_file(event, "oauth_ca_file", oauth_ca_file, false));
+}
+
+/* ---- Helper configuration (contract section 1) ------------------------- */
+
+/* Settings with an empty value are left out. */
 static void
-close_from_four(long max_fd)
+put_setting(StringInfo message, const char *name, const char *value)
+{
+    if (value[0] == '\0')
+        return;
+    appendBinaryStringInfo(message, name, strlen(name) + 1);
+    appendBinaryStringInfo(message, value, strlen(value) + 1);
+}
+
+static void
+put_number(StringInfo message, const char *name, int value)
+{
+    char text[16];
+    snprintf(text, sizeof(text), "%d", value);
+    put_setting(message, name, text);
+}
+
+/* Build the message for the current, validated settings. Returns the length of its
+ * fixed part, see config_fixed. */
+static int
+build_config(StringInfo message)
+{
+    int fixed;
+
+    resetStringInfo(message);
+    appendBinaryStringInfo(message, CONFIG_HEADER, strlen(CONFIG_HEADER));
+    put_setting(message, "authority", authority);
+    put_setting(message, "endpoint", endpoint);
+    put_setting(message, "server-name", server_name);
+    put_setting(message, "vpc", vpc);
+    put_setting(message, "ca-file", ca_file);
+    put_setting(message, "key-file", key_file);
+    put_setting(message, "grant-file", grant_file);
+    put_setting(message, "backend", backend_address);
+    put_number(message, "listen-port", listen_port);
+    put_setting(message, "http", http_mode == 1 ? "h3" : http_mode == 2 ? "h2" : "auto");
+    if (oauth_issuer[0] != '\0')
+    {
+        char path[MAXPGPATH + 64];
+        const char *problem = NULL;
+
+        /* validate_config() has already reported an unusable path. */
+        if (!pgc_oauth_resolve_socket(oauth_socket, path, sizeof(path), &problem))
+            path[0] = '\0';
+        put_setting(message, "oauth-issuer", oauth_issuer);
+        put_setting(message, "oauth-audience", oauth_audience);
+        put_setting(message, "oauth-identity-claim", oauth_identity_claim);
+        put_setting(message, "oauth-ca-file", oauth_ca_file);
+        put_setting(message, "oauth-socket", path);
+    }
+    fixed = message->len;
+    put_setting(message, "policy", policy_file);
+    put_number(message, "max-connections", max_connections);
+    put_number(message, "max-pending", max_pending);
+    put_number(message, "max-connections-per-peer", max_connections_per_peer);
+    put_number(message, "setup-timeout-ms", setup_timeout_ms);
+    put_number(message, "drain-timeout-ms", drain_timeout_ms);
+    put_number(message, "keepalive-ms", keepalive_ms);
+    return fixed;
+}
+
+/* Never blocks. A message is queued whole or not at all. */
+static bool
+send_config(int fd)
+{
+    ssize_t n;
+
+    do
+        n = send(fd, config_sent.data, config_sent.len, MSG_DONTWAIT | MSG_NOSIGNAL);
+    while (n < 0 && errno == EINTR);
+    if (n != config_sent.len)
+        return false;
+    sent_drain_timeout_ms = drain_timeout_ms;
+    sessions_limit = Max(sessions_limit, max_connections);
+    return true;
+}
+
+/*
+ * The settings may have changed under a running helper. Send it what it can apply
+ * while sessions stay open; otherwise stop it, and the main loop starts another.
+ * Settings that can't work leave the running helper alone.
+ */
+static void
+reconfigure_helper(void)
+{
+    StringInfoData next;
+    const char *problem = validate_config();
+    int fixed;
+    bool same;
+
+    if (problem != NULL)
+    {
+        elog(WARNING, "pg_connect lifecycle event=reload_refused generation=%lld reason=bad_config: %s; the helper keeps its settings",
+             (long long) generation, problem);
+        return;
+    }
+    initStringInfo(&next);
+    fixed = build_config(&next);
+    same = fixed == config_fixed && memcmp(next.data, config_sent.data, fixed) == 0;
+    if (same)
+    {
+        resetStringInfo(&config_sent);
+        appendBinaryStringInfo(&config_sent, next.data, next.len);
+    }
+    pfree(next.data);
+    if (!same)
+    {
+        if (!check_data_files("reload_refused"))
+            return;
+        elog(LOG, "pg_connect lifecycle event=reload_restart generation=%lld pid=%d; the new settings need a new helper, all tunnels disconnected",
+             (long long) generation, (int) helper);
+        stop_helper(0, (Datum) 0);
+    }
+    else if (send_config(helper_config))
+        elog(LOG, "pg_connect lifecycle event=reload_forwarded generation=%lld pid=%d", (long long) generation, (int) helper);
+    else if (errno != EPIPE && errno != ECONNRESET && errno != ECONNREFUSED)
+    {
+        /* A full queue: the helper no longer reads its settings. */
+        elog(WARNING, "pg_connect could not send settings to the helper, restarting it: %m");
+        stop_helper(0, (Datum) 0);
+    }
+    /* Otherwise the helper is gone. The main loop reaps it and starts another. */
+}
+
+static void
+close_from_five(long max_fd)
 {
     long fd;
 #if defined(__linux__) && defined(SYS_close_range)
     /* A container nofile limit can be ~10^9; a close() loop would take minutes. */
-    if (syscall(SYS_close_range, 4U, ~0U, 0) == 0)
+    if (syscall(SYS_close_range, 5U, ~0U, 0) == 0)
         return;
 #elif defined(__FreeBSD__)
-    closefrom(4);
+    closefrom(5);
     return;
 #endif
-    for (fd = 4; fd < max_fd; fd++)
+    for (fd = 5; fd < max_fd; fd++)
         close((int) fd);
 }
 
@@ -836,14 +997,9 @@ start_helper(void)
     pid_t parent = getpid();
     long max_fd = sysconf(_SC_OPEN_MAX);
     pid_t child;
-    int channel[2];
+    int channel[2], config[2];
     sigset_t blocked, oldmask;
-    char connections[16], pending[16], per_peer[16], setup[16], drain[16], keepalive[16], port[16];
-    const char *http_name = http_mode == 1 ? "h3" : http_mode == 2 ? "h2" : "auto";
-    const char *argv[64];
-    char oauth_path[MAXPGPATH + 64];
-    const char *oauth_problem = NULL;
-    int argc = 0;
+    const char *const argv[] = {helper_path, LAUNCH_NAME, "--status-fd", "3", "--config-fd", "4", NULL};
     const char *problem;
     int64 epoch;
 
@@ -860,61 +1016,12 @@ start_helper(void)
     }
     generation = epoch;
 
-    /* Format before fork: no PostgreSQL/library allocation in the child. */
-    snprintf(connections, sizeof(connections), "%d", max_connections);
-    snprintf(pending, sizeof(pending), "%d", max_pending);
-    snprintf(per_peer, sizeof(per_peer), "%d", max_connections_per_peer);
-    snprintf(setup, sizeof(setup), "%d", setup_timeout_ms);
-    snprintf(drain, sizeof(drain), "%d", drain_timeout_ms);
-    snprintf(keepalive, sizeof(keepalive), "%d", keepalive_ms);
-    snprintf(port, sizeof(port), "%d", listen_port);
-#define ARG(x) (argv[argc++] = (x))
-#define FLAG(name, value) do { ARG(name); ARG(value); } while (0)
-#define OPTIONAL_FLAG(name, value) do { if ((value)[0] != '\0') FLAG(name, value); } while (0)
-    ARG(helper_path);
-    ARG(LAUNCH_NAME);
-    FLAG("--authority", authority);
-    OPTIONAL_FLAG("--endpoint", endpoint);
-    OPTIONAL_FLAG("--server-name", server_name);
-    FLAG("--vpc", vpc);
-    OPTIONAL_FLAG("--ca-file", ca_file);
-    OPTIONAL_FLAG("--key-file", key_file);
-    OPTIONAL_FLAG("--grant-file", grant_file);
-    FLAG("--policy", policy_file);
-    FLAG("--backend", backend_address);
-    FLAG("--listen-port", port);
-    FLAG("--http", http_name);
-    FLAG("--max-connections", connections);
-    FLAG("--max-pending", pending);
-    FLAG("--max-connections-per-peer", per_peer);
-    FLAG("--setup-timeout-ms", setup);
-    FLAG("--drain-timeout-ms", drain);
-    FLAG("--keepalive-ms", keepalive);
-    if (oauth_issuer[0] != '\0')
-    {
-        /* validate_config() below reports an unusable path; keep argv formatting total */
-        if (!pgc_oauth_resolve_socket(oauth_socket, oauth_path, sizeof(oauth_path), &oauth_problem))
-            oauth_path[0] = '\0';
-        FLAG("--oauth-issuer", oauth_issuer);
-        FLAG("--oauth-audience", oauth_audience);
-        OPTIONAL_FLAG("--oauth-identity-claim", oauth_identity_claim);
-        OPTIONAL_FLAG("--oauth-ca-file", oauth_ca_file);
-        FLAG("--oauth-socket", oauth_path);
-    }
-    FLAG("--status-fd", "3");
-    ARG(NULL);
-
     if ((problem = validate_config()) != NULL)
     {
         elog(LOG, "pg_connect lifecycle event=start_refused generation=%lld reason=bad_config: %s", (long long) generation, problem);
         return;
     }
-    if (!check_helper_executable() ||
-        !check_data_file("policy_file", policy_file, false) ||
-        (ca_file[0] != '\0' && !check_data_file("ca_file", ca_file, false)) ||
-        (key_file[0] != '\0' && !check_data_file("key_file", key_file, true)) ||
-        (grant_file[0] != '\0' && !check_data_file("grant_file", grant_file, true)) ||
-        (oauth_issuer[0] != '\0' && oauth_ca_file[0] != '\0' && !check_data_file("oauth_ca_file", oauth_ca_file, false)))
+    if (!check_helper_executable() || !check_data_files("start_refused"))
         return;
     if (max_fd < 0)
         ereport(FATAL, (errmsg("pg_connect cannot determine descriptor limit")));
@@ -924,14 +1031,28 @@ start_helper(void)
         elog(LOG, "pg_connect could not create helper status channel: %m");
         return;
     }
+    /* SOCK_SEQPACKET keeps message boundaries too, and reports the worker's end closing. */
+    if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, config) != 0)
+    {
+        elog(LOG, "pg_connect could not create helper configuration channel: %m");
+        close(channel[0]);
+        close(channel[1]);
+        return;
+    }
+    /* Queue the settings before the fork: the helper never waits for them. */
+    sessions_limit = 0;
+    config_fixed = build_config(&config_sent);
+    if (!send_config(config[0]))
+    {
+        elog(LOG, "pg_connect could not queue helper configuration: %m");
+        goto fail;
+    }
     /* Do not let an inherited PG signal handler run in the pre-exec child. */
     sigfillset(&blocked);
     if (sigprocmask(SIG_SETMASK, &blocked, &oldmask) != 0)
     {
-        close(channel[0]);
-        close(channel[1]);
         elog(LOG, "pg_connect could not block signals before fork: %m");
-        return;
+        goto fail;
     }
     child = fork();
     if (child != 0)
@@ -942,25 +1063,23 @@ start_helper(void)
     }
     if (child < 0)
     {
-        close(channel[0]);
-        close(channel[1]);
         elog(LOG, "pg_connect fork failed: %m");
-        return;
+        goto fail;
     }
     if (child == 0)
     {
         sigset_t empty;
-        int fd;
+        int fd, status_fd, config_fd;
         /* No PostgreSQL APIs in the child; exec replaces inherited mappings. */
         if (pg_connect_arm_parent_death(parent) != 0)
             _exit(125);
-        /* Only fd 3 survives exec; all PostgreSQL descriptors still close.
-         * dup2 clears CLOEXEC unless already at 3, so handle that case too. */
-        if (channel[1] != 3 && dup2(channel[1], 3) != 3)
+        /* Only fds 3 and 4 survive exec. Move both ends out of the way first, since
+         * either may already be 3 or 4. dup2 clears CLOEXEC. */
+        status_fd = fcntl(channel[1], F_DUPFD, 5);
+        config_fd = fcntl(config[1], F_DUPFD, 5);
+        if (status_fd < 0 || config_fd < 0 || dup2(status_fd, 3) != 3 || dup2(config_fd, 4) != 4)
             _exit(126);
-        if (fcntl(3, F_SETFD, 0) < 0)
-            _exit(126);
-        close_from_four(max_fd);
+        close_from_five(max_fd);
         /* Reset all inherited handlers before unblocking signals. */
         for (fd = 1; fd < NSIG; fd++)
             if (fd != SIGKILL && fd != SIGSTOP)
@@ -969,16 +1088,23 @@ start_helper(void)
         if (open("/dev/null", O_RDONLY) != STDIN_FILENO)
             _exit(126);
         sigemptyset(&empty);
-        /* Keep reload pending across exec until the helper subscribes. */
-        sigaddset(&empty, SIGHUP);
         sigprocmask(SIG_SETMASK, &empty, NULL);
         execv(helper_path, (char *const *) argv);
         _exit(127);
     }
     close(channel[1]);
+    close(config[1]);
     helper_status = channel[0];
+    helper_config = config[0];
     helper = child;
     elog(LOG, "pg_connect lifecycle event=child_forked generation=%lld pid=%d", (long long) generation, (int) helper);
+    return;
+
+fail:
+    close(channel[0]);
+    close(channel[1]);
+    close(config[0]);
+    close(config[1]);
 }
 
 /* ---- Registration ------------------------------------------------------ */
@@ -1020,52 +1146,52 @@ _PG_init(void)
     DefineCustomStringVariable("pg_connect.helper_path", "Absolute administrator-installed pg-connect-helper executable.",
                                NULL, &helper_path, "", PGC_POSTMASTER, GUC_SUPERUSER_ONLY, check_path, NULL, NULL);
     DefineCustomStringVariable("pg_connect.authority", "Provider :authority (host[:port]) of the Datum Connect gateway.",
-                               NULL, &authority, "", PGC_POSTMASTER, GUC_SUPERUSER_ONLY, check_token, NULL, NULL);
+                               NULL, &authority, "", PGC_SIGHUP, GUC_SUPERUSER_ONLY, check_token, NULL, NULL);
     DefineCustomStringVariable("pg_connect.endpoint", "Dial address if different from the authority; empty means the authority.",
-                               NULL, &endpoint, "", PGC_POSTMASTER, GUC_SUPERUSER_ONLY, check_token, NULL, NULL);
+                               NULL, &endpoint, "", PGC_SIGHUP, GUC_SUPERUSER_ONLY, check_token, NULL, NULL);
     DefineCustomStringVariable("pg_connect.server_name", "TLS name to verify on the provider's certificate; empty means the authority's host.",
-                               NULL, &server_name, "", PGC_POSTMASTER, GUC_SUPERUSER_ONLY, check_token, NULL, NULL);
+                               NULL, &server_name, "", PGC_SIGHUP, GUC_SUPERUSER_ONLY, check_token, NULL, NULL);
     DefineCustomStringVariable("pg_connect.vpc", "gVPC as namespace/name.",
-                               NULL, &vpc, "", PGC_POSTMASTER, GUC_SUPERUSER_ONLY, check_vpc, NULL, NULL);
+                               NULL, &vpc, "", PGC_SIGHUP, GUC_SUPERUSER_ONLY, check_vpc, NULL, NULL);
     DefineCustomStringVariable("pg_connect.ca_file", "Absolute CA bundle path; empty means system roots.",
-                               NULL, &ca_file, "", PGC_POSTMASTER, GUC_SUPERUSER_ONLY, check_path, NULL, NULL);
+                               NULL, &ca_file, "", PGC_SIGHUP, GUC_SUPERUSER_ONLY, check_path, NULL, NULL);
     DefineCustomStringVariable("pg_connect.key_file", "Absolute path of the Ed25519 seed that signs dck1; exclusive with grant_file.",
-                               NULL, &key_file, "", PGC_POSTMASTER, GUC_SUPERUSER_ONLY, check_path, NULL, NULL);
+                               NULL, &key_file, "", PGC_SIGHUP, GUC_SUPERUSER_ONLY, check_path, NULL, NULL);
     DefineCustomStringVariable("pg_connect.grant_file", "Absolute path of the bearer grant JSON; exclusive with key_file.",
-                               NULL, &grant_file, "", PGC_POSTMASTER, GUC_SUPERUSER_ONLY, check_path, NULL, NULL);
+                               NULL, &grant_file, "", PGC_SIGHUP, GUC_SUPERUSER_ONLY, check_path, NULL, NULL);
     DefineCustomStringVariable("pg_connect.policy_file", "Absolute administrator-owned admission policy file.",
-                               NULL, &policy_file, "", PGC_POSTMASTER, GUC_SUPERUSER_ONLY, check_path, NULL, NULL);
+                               NULL, &policy_file, "", PGC_SIGHUP, GUC_SUPERUSER_ONLY, check_path, NULL, NULL);
     DefineCustomStringVariable("pg_connect.backend_address", "Local PostgreSQL TCP target (IPv4 loopback host:port).",
-                               NULL, &backend_address, "127.0.0.1:5432", PGC_POSTMASTER, GUC_SUPERUSER_ONLY, check_address, NULL, NULL);
+                               NULL, &backend_address, "127.0.0.1:5432", PGC_SIGHUP, GUC_SUPERUSER_ONLY, check_address, NULL, NULL);
     DefineCustomIntVariable("pg_connect.listen_port", "TCP port the helper listens on at the gVPC address.",
-                            NULL, &listen_port, 5432, 1, 65535, PGC_POSTMASTER, GUC_SUPERUSER_ONLY, NULL, NULL, NULL);
+                            NULL, &listen_port, 5432, 1, 65535, PGC_SIGHUP, GUC_SUPERUSER_ONLY, NULL, NULL, NULL);
     DefineCustomEnumVariable("pg_connect.http", "Tunnel HTTP version policy: auto, h3 or h2.",
-                             NULL, &http_mode, 0, http_options, PGC_POSTMASTER, GUC_SUPERUSER_ONLY, NULL, NULL, NULL);
+                             NULL, &http_mode, 0, http_options, PGC_SIGHUP, GUC_SUPERUSER_ONLY, NULL, NULL, NULL);
     DefineCustomIntVariable("pg_connect.max_connections", "Maximum open sessions.",
-                            NULL, &max_connections, 64, 1, 1024, PGC_POSTMASTER, GUC_SUPERUSER_ONLY, NULL, NULL, NULL);
+                            NULL, &max_connections, 64, 1, 1024, PGC_SIGHUP, GUC_SUPERUSER_ONLY, NULL, NULL, NULL);
     DefineCustomIntVariable("pg_connect.max_pending", "Maximum backend dials in progress.",
-                            NULL, &max_pending, 16, 1, 1024, PGC_POSTMASTER, GUC_SUPERUSER_ONLY, NULL, NULL, NULL);
+                            NULL, &max_pending, 16, 1, 1024, PGC_SIGHUP, GUC_SUPERUSER_ONLY, NULL, NULL, NULL);
     DefineCustomIntVariable("pg_connect.max_connections_per_peer", "Maximum open sessions per policy rule.",
-                            NULL, &max_connections_per_peer, 8, 1, 1024, PGC_POSTMASTER, GUC_SUPERUSER_ONLY, NULL, NULL, NULL);
+                            NULL, &max_connections_per_peer, 8, 1, 1024, PGC_SIGHUP, GUC_SUPERUSER_ONLY, NULL, NULL, NULL);
     DefineCustomIntVariable("pg_connect.setup_timeout_ms", "Backend dial deadline in milliseconds.",
-                            NULL, &setup_timeout_ms, 10000, 1, 120000, PGC_POSTMASTER, GUC_SUPERUSER_ONLY | GUC_UNIT_MS, NULL, NULL, NULL);
+                            NULL, &setup_timeout_ms, 10000, 1, 120000, PGC_SIGHUP, GUC_SUPERUSER_ONLY | GUC_UNIT_MS, NULL, NULL, NULL);
     DefineCustomIntVariable("pg_connect.drain_timeout_ms", "Session drain on SIGTERM in milliseconds; the supervisor waits this plus 2 s before SIGKILL.",
-                            NULL, &drain_timeout_ms, 10000, 1, 120000, PGC_POSTMASTER, GUC_SUPERUSER_ONLY | GUC_UNIT_MS, NULL, NULL, NULL);
+                            NULL, &drain_timeout_ms, 10000, 1, 120000, PGC_SIGHUP, GUC_SUPERUSER_ONLY | GUC_UNIT_MS, NULL, NULL, NULL);
     DefineCustomIntVariable("pg_connect.keepalive_ms", "TCP keepalive interval for tunnel and backend sockets in milliseconds.",
-                            NULL, &keepalive_ms, 5000, 1000, 120000, PGC_POSTMASTER, GUC_SUPERUSER_ONLY | GUC_UNIT_MS, NULL, NULL, NULL);
+                            NULL, &keepalive_ms, 5000, 1000, 120000, PGC_SIGHUP, GUC_SUPERUSER_ONLY | GUC_UNIT_MS, NULL, NULL, NULL);
     DefineCustomStringVariable("pg_connect.oauth_issuer", "OAuth issuer (https URL, exact iss) accepted by the pg_connect_oauth validator; empty disables the helper's verifier.",
-                               NULL, &oauth_issuer, "", PGC_POSTMASTER, GUC_SUPERUSER_ONLY, check_issuer, NULL, NULL);
+                               NULL, &oauth_issuer, "", PGC_SIGHUP, GUC_SUPERUSER_ONLY, check_issuer, NULL, NULL);
     DefineCustomStringVariable("pg_connect.oauth_audience", "Audience (aud) the OAuth token must carry; use a value dedicated to this database.",
-                               NULL, &oauth_audience, "", PGC_POSTMASTER, GUC_SUPERUSER_ONLY, check_audience, NULL, NULL);
+                               NULL, &oauth_audience, "", PGC_SIGHUP, GUC_SUPERUSER_ONLY, check_audience, NULL, NULL);
     DefineCustomStringVariable("pg_connect.oauth_identity_claim", "Token claim used as the authenticated identity: email (default) or sub.",
-                               NULL, &oauth_identity_claim, "", PGC_POSTMASTER, GUC_SUPERUSER_ONLY, check_claim, NULL, NULL);
+                               NULL, &oauth_identity_claim, "", PGC_SIGHUP, GUC_SUPERUSER_ONLY, check_claim, NULL, NULL);
     DefineCustomStringVariable("pg_connect.oauth_ca_file", "Absolute CA bundle for the OAuth issuer's TLS (tests and private issuers); empty means system roots.",
-                               NULL, &oauth_ca_file, "", PGC_POSTMASTER, GUC_SUPERUSER_ONLY, check_path, NULL, NULL);
+                               NULL, &oauth_ca_file, "", PGC_SIGHUP, GUC_SUPERUSER_ONLY, check_path, NULL, NULL);
     DefineCustomStringVariable("pg_connect.oauth_socket", "Unix socket of the helper's OAuth verifier; empty means $PGDATA/pg_connect_oauth.sock (107 bytes at most).",
-                               NULL, &oauth_socket, "", PGC_POSTMASTER, GUC_SUPERUSER_ONLY, check_oauth_socket, NULL, NULL);
+                               NULL, &oauth_socket, "", PGC_SIGHUP, GUC_SUPERUSER_ONLY, check_oauth_socket, NULL, NULL);
     DefineCustomIntVariable("pg_connect.oauth_timeout_ms", "Deadline for the validator's exchange with the helper in milliseconds; it fails closed when exceeded.",
                             NULL, &oauth_timeout_ms, PGC_OAUTH_TIMEOUT_DEFAULT_MS, PGC_OAUTH_TIMEOUT_MIN_MS, PGC_OAUTH_TIMEOUT_MAX_MS,
-                            PGC_POSTMASTER, GUC_SUPERUSER_ONLY | GUC_UNIT_MS, NULL, NULL, NULL);
+                            PGC_SIGHUP, GUC_SUPERUSER_ONLY | GUC_UNIT_MS, NULL, NULL, NULL);
     MarkGUCPrefixReserved("pg_connect");
 
     previous_request_hook = shmem_request_hook;
@@ -1101,6 +1227,8 @@ pg_connect_main(Datum arg)
 #if PG_VERSION_NUM >= 170000
     supervisor_wait_event = WaitEventExtensionNew("PgConnectSupervisorMain");
 #endif
+    MemoryContextSwitchTo(TopMemoryContext);
+    initStringInfo(&config_sent);
     publish_readiness(false);
     pqsignal(SIGTERM, handle_signal);
     pqsignal(SIGINT, handle_signal);
@@ -1121,19 +1249,17 @@ pg_connect_main(Datum arg)
         if (reload_requested)
         {
             reload_requested = false;
-            if (parked && helper < 0)
+            ProcessConfigFile(PGC_SIGHUP);
+            if (helper > 0)
+                reconfigure_helper();
+            if (helper < 0)
             {
+                /* Parked, waiting to retry, or just stopped: start with the new settings now. */
+                if (parked)
+                    elog(LOG, "pg_connect lifecycle event=unparked cause=reload");
                 parked = false;
                 next_start = 0;
                 delay = 1;
-                elog(LOG, "pg_connect lifecycle event=unparked cause=reload");
-            }
-            else if (helper > 0)
-            {
-                if (kill(helper, SIGHUP) != 0 && errno != ESRCH)
-                    elog(WARNING, "pg_connect could not forward policy reload: %m");
-                else
-                    elog(LOG, "pg_connect lifecycle event=reload_forwarded generation=%lld pid=%d", (long long) generation, (int) helper);
             }
         }
         if (restart_requested)
@@ -1158,6 +1284,7 @@ pg_connect_main(Datum arg)
                 if (helper_status >= 0 && !helper_entered)
                     elog(LOG, "pg_connect lifecycle event=helper_startup_unconfirmed generation=%lld pid=%d expected_launch=" LAUNCH_NAME " expected_status=S/R/PGCS0001; check installed supervisor/helper compatibility and preceding helper stderr", (long long) generation, (int) helper);
                 clear_helper_status();
+                close_helper_config();
                 log_helper_exit(status);
                 helper = -1;
                 if (WIFEXITED(status) && WEXITSTATUS(status) == 4)
@@ -1180,6 +1307,7 @@ pg_connect_main(Datum arg)
             else if (errno != EINTR)
             {
                 clear_helper_status();
+                close_helper_config();
                 elog(LOG, "pg_connect lifecycle event=helper_wait_failed generation=%lld pid=%d: %m", (long long) generation, (int) helper);
                 helper = -1;
                 next_start = monotonic_ms_or_fatal() + (int64) delay * 1000;

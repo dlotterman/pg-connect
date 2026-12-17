@@ -139,7 +139,7 @@ being a superuser. No function returns the private key.
 
 Each step is one pull request that leaves the extension working:
 
-1. The fd 4 channel and live updates, still fed from the existing settings.
+1. The fd 4 channel and live updates, still fed from the existing settings. Built.
 2. The tables, the SQL functions, and the worker's database connection.
 3. `pg_connect.autostart` and `pg_connect.instance`, the TLS check, and `register` output as SQL.
 4. The guides, with SQL as the main path.

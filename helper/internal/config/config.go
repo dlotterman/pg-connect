@@ -1,5 +1,6 @@
-// Package config parses the helper's argv (the pgc-supervised-v1 launch
-// contract, docs/helper-contract.md section 1) and guards the files it names.
+// Package config parses the helper's settings, from the command line (`run`) or
+// from the worker's configuration channel (docs/helper-contract.md), and guards
+// the files they name.
 package config
 
 import (
@@ -18,7 +19,10 @@ import (
 )
 
 // LaunchWord is the mandatory first argument of a supervised launch.
-const LaunchWord = "pgc-supervised-v1"
+const LaunchWord = "pgc-supervised-v2"
+
+// MaxPendingLimit is the largest --max-pending.
+const MaxPendingLimit = 1024
 
 type Config struct {
 	Authority  string
@@ -48,8 +52,7 @@ type Config struct {
 	OAuthCAFile        string
 	OAuthSocket        string
 
-	StatusFD int    // 3 in supervised mode, -1 otherwise
-	LogLevel string // human mode only
+	LogLevel string // `run` only
 }
 
 // Defaults are the contract's table.
@@ -64,18 +67,16 @@ func Defaults() Config {
 		SetupTimeout:   10 * time.Second,
 		DrainTimeout:   10 * time.Second,
 		Keepalive:      5 * time.Second,
-		StatusFD:       -1,
 		LogLevel:       "info",
 	}
 }
 
-// Parse reads `--name value` pairs (the argv after the launch word). It
-// refuses unknown flags, missing, empty or invalid values and duplicates.
-// With supervised, --status-fd 3 is required; otherwise it is unknown, and
-// --log-level is accepted instead.
-func Parse(args []string, supervised bool) (*Config, error) {
-	c := Defaults()
-	seen := map[string]bool{}
+type pair struct{ name, value string }
+
+// Parse reads the `--name value` pairs of `run`. It refuses unknown flags,
+// missing, empty or invalid values and duplicates.
+func Parse(args []string) (*Config, error) {
+	var pairs []pair
 	for i := 0; i < len(args); i += 2 {
 		name := args[i]
 		if !strings.HasPrefix(name, "--") {
@@ -85,13 +86,25 @@ func Parse(args []string, supervised bool) (*Config, error) {
 		if i+1 >= len(args) || args[i+1] == "" || strings.HasPrefix(args[i+1], "--") {
 			return nil, fmt.Errorf("--%s: missing value", name)
 		}
-		val := args[i+1]
-		if seen[name] {
-			return nil, fmt.Errorf("--%s given twice", name)
+		pairs = append(pairs, pair{name, args[i+1]})
+	}
+	return build(pairs, false)
+}
+
+// build applies the pairs and checks the whole. supervised refuses --log-level.
+func build(pairs []pair, supervised bool) (*Config, error) {
+	c := Defaults()
+	seen := map[string]bool{}
+	for _, p := range pairs {
+		if p.value == "" {
+			return nil, fmt.Errorf("--%s: missing value", p.name)
 		}
-		seen[name] = true
-		if err := c.set(name, val, supervised); err != nil {
-			return nil, fmt.Errorf("--%s: %w", name, err)
+		if seen[p.name] {
+			return nil, fmt.Errorf("--%s given twice", p.name)
+		}
+		seen[p.name] = true
+		if err := c.set(p.name, p.value, supervised); err != nil {
+			return nil, fmt.Errorf("--%s: %w", p.name, err)
 		}
 	}
 	for _, req := range []string{"authority", "vpc", "policy"} {
@@ -104,9 +117,6 @@ func Parse(args []string, supervised bool) (*Config, error) {
 	}
 	if seen["key-file"] == seen["grant-file"] {
 		return nil, errors.New("exactly one of --key-file and --grant-file is required")
-	}
-	if supervised && !seen["status-fd"] {
-		return nil, errors.New("--status-fd 3 is required")
 	}
 	return &c, nil
 }
@@ -158,7 +168,7 @@ func (c *Config) set(name, v string, supervised bool) error {
 	case "max-connections":
 		return numInto(&c.MaxConnections, v, 1, 1024)
 	case "max-pending":
-		return numInto(&c.MaxPending, v, 1, 1024)
+		return numInto(&c.MaxPending, v, 1, MaxPendingLimit)
 	case "max-connections-per-peer":
 		return numInto(&c.MaxPerPeer, v, 1, 1024)
 	case "setup-timeout-ms":
@@ -192,14 +202,6 @@ func (c *Config) set(name, v string, supervised bool) error {
 		if len(v) > oauth.MaxSocketPath || strings.ContainsRune(v, 0) {
 			return fmt.Errorf("a Unix socket path is limited to %d bytes", oauth.MaxSocketPath)
 		}
-	case "status-fd":
-		if !supervised {
-			return errors.New("unknown flag")
-		}
-		if v != "3" {
-			return errors.New("must be 3")
-		}
-		c.StatusFD = 3
 	case "log-level":
 		if supervised {
 			return errors.New("unknown flag")

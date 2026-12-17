@@ -17,7 +17,7 @@ const (
 func (l *tunnelLoop) shutdown(code int, runEnded bool, cancelRun context.CancelFunc) time.Time {
 	drainUntil := time.Now()
 	if code == exitOK {
-		drainUntil = drainUntil.Add(l.drainTimeout)
+		drainUntil = drainUntil.Add(l.cfg.DrainTimeout)
 	}
 	sessionsClosed := make(chan struct{})
 	go func() {
@@ -82,7 +82,7 @@ func (l *tunnelLoop) shutdown(code int, runEnded bool, cancelRun context.CancelF
 }
 
 func (l *tunnelLoop) drain(until time.Time) {
-	l.log.Info("SIGTERM: draining", "timeout", l.drainTimeout)
+	l.log.Info("SIGTERM: draining", "timeout", l.cfg.DrainTimeout)
 	forced := l.mgr.Drain(time.Until(until))
 	l.log.Info("drained", "closed_at_deadline", forced)
 	if forced > 0 {

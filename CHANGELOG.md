@@ -9,8 +9,8 @@ pg-connect has one version number. The SQL package (`pg_connect.control`), the
 compiled module (`pg_connect_version()`) and the helper
 (`pg-connect-helper --version`) all report it, and
 `test/ci/check_versions.py` checks that they agree. The launch word
-(`pgc-supervised-v1`) and the status format (`PGCS0001`) between the extension
-and the helper are versioned separately.
+(`pgc-supervised-v2`) and the message formats (`PGCC0001`, `PGCS0001`) between the
+extension and the helper are versioned separately.
 
 ## [Unreleased]
 
@@ -23,6 +23,13 @@ and the helper are versioned separately.
 
 ### Changed
 
+- `SELECT pg_reload_conf()` now applies every `pg_connect.*` setting except `enabled`
+  and `helper_path`. The policy, limits, and timers change under open sessions. Other
+  settings restart only the helper, which disconnects tunnelled sessions. Settings
+  that can't work leave the running helper alone.
+- The worker sends settings to the helper over a private socket instead of the
+  command line (`pgc-supervised-v2`). Install the extension and the helper together,
+  as before, and restart PostgreSQL.
 - **Breaking:** `register` calls the Datum API itself and no longer needs
   `datumctl`. Pass `--credentials-file` (a service account) or `--token-file`. The
   `--datumctl` option is removed. The helper gains no new Go modules.
