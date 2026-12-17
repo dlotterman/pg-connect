@@ -31,7 +31,7 @@ a separate, earlier check.
 | `Containerfile`, `.dockerignore` | The official PostgreSQL image with pg-connect installed. The ignore file is an allowlist: add new build inputs to it. |
 | `helper/` | The Go helper. `go.mod` uses public modules; `go.harness.mod` adds a patched connect-go for test builds only. |
 | `test/` | Regression, supervisor, end-to-end and live tests. See `test/README.md`. |
-| `scripts/release/` | Release tarballs (`build.sh`) and their install smoke test (`smoke.sh`). |
+| `scripts/release/` | Release tarballs (`build.sh`), their install smoke test (`smoke.sh`), and release notes (`notes.sh`). `.github/workflows/release.yml` runs them. |
 | `docs/` | User and contributor documentation. `docs/README.md` is the index. |
 | `docs/helper-contract.md` | The interface between the extension and the helper. |
 | `docs/research/` | Findings from live runs against Datum Connect, and design notes. |

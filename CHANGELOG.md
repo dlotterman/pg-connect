@@ -12,13 +12,17 @@ compiled module (`pg_connect_version()`) and the helper
 (`pgc-supervised-v1`) and the status format (`PGCS0001`) between the extension
 and the helper are versioned separately.
 
-## [Unreleased]
+## [0.1.2] - 2026-12-17
+
+First release published on GitHub.
 
 ### Added
 
 - A `Containerfile` that builds pg-connect into the official PostgreSQL image,
   for PostgreSQL 15 to 19, and a [guide](docs/container.md) to running it. CI
   builds the image and runs the end-to-end test against it.
+- A release workflow that builds and tests the tarballs when a version tag is
+  pushed, signs a build provenance attestation, and drafts the GitHub release.
 - Optional TCP allocation and PostgreSQL benchmarks cover connection setup, query
   latency, bulk transfers, and a slow reader alongside another peer.
 
@@ -37,6 +41,8 @@ and the helper are versioned separately.
 - Tunnel event handling is separate from helper startup and shutdown, and the
   registration and connection accounting code is clearer. The C clock functions
   state in their names how they handle a failed read.
+- The release tarballs state the oldest glibc that they work with, 2.33, instead of
+  the version on the build system. The install test also runs on Debian 12.
 - CI runs the local end-to-end test on PostgreSQL 18.
 
 ### Fixed

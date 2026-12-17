@@ -69,6 +69,9 @@ For the full list, see [Installation](docs/install.md#prerequisites).
 
 ### 1. Build and install
 
+On Linux amd64, you can [install a release tarball](docs/releases.md#install-from-a-tarball)
+instead of building. To build from source, run the following:
+
 ```sh
 make PG_CONFIG=/usr/lib/postgresql/18/bin/pg_config with_llvm=no
 sudo make PG_CONFIG=/usr/lib/postgresql/18/bin/pg_config with_llvm=no install
