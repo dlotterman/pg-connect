@@ -201,7 +201,7 @@ podman stop db1 && podman rm db1
 
 Run the `podman run` command from [step 4](#4-start-the-server) again. If the
 pg-connect version changed,
-[update the extension](install.md#upgrade-from-010-or-011) in each database that
+[update the extension](install.md#upgrade-from-an-earlier-version) in each database that
 uses it.
 
 **Run more than one server.** Register each server under its own name. Two

@@ -13,9 +13,9 @@ SELECT stale, generation IS NULL AS generation_null, observed_at IS NULL AS obse
        transport IS NULL AS transport_null, address IS NULL AS address_null, sessions_open IS NULL AS open_null,
        setup_latency_ms IS NULL AS latency_null
   FROM pg_connect_stats();
--- Both functions are revoked from PUBLIC.
+-- Every function but pg_connect_version() is revoked from PUBLIC.
 SELECT proname, EXISTS (SELECT 1 FROM aclexplode(proacl) a WHERE a.grantee = 0) AS public_grant
-  FROM pg_proc WHERE proname IN ('pg_connect_ready', 'pg_connect_stats') ORDER BY 1;
+  FROM pg_proc WHERE proname LIKE 'pg\_connect\_%' AND proname <> 'pg_connect_version' ORDER BY 1;
 CREATE ROLE pgc_regress_nobody;
 SET ROLE pgc_regress_nobody;
 SELECT pg_connect_ready();

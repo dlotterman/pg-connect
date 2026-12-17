@@ -168,13 +168,24 @@ func (c *datumLogin) client(project, namespace string, stdin io.Reader) (*datuma
 }
 
 // keygen creates the device key and prints its public half, for a later
-// register --public-key on another machine. An existing key is reused.
+// register --public-key on another machine. An existing key is reused. With
+// --key-file - the new key goes to stdout before the public half, and nowhere
+// else: pg_connect keeps it in a table.
 func keygen(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("keygen", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	keyFile := fs.String("key-file", "", "absolute path of the device key; created (0600) if missing (required)")
+	keyFile := fs.String("key-file", "", "absolute path of the device key; created (0600) if missing, or - to print a new key (required)")
 	if err := fs.Parse(args); err != nil {
 		return exitConfig
+	}
+	if fs.NArg() == 0 && *keyFile == "-" {
+		pub, key, err := ed25519.GenerateKey(nil)
+		if err != nil {
+			fmt.Fprintln(stderr, "keygen:", err)
+			return exitSetup
+		}
+		fmt.Fprintf(stdout, "%x %s\n", key.Seed(), enroll.PublicKeyHex(pub))
+		return exitOK
 	}
 	if fs.NArg() != 0 || !filepath.IsAbs(*keyFile) {
 		fmt.Fprintln(stderr, "keygen: --key-file with an absolute path is required, and nothing else")

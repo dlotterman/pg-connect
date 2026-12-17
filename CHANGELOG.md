@@ -16,12 +16,38 @@ extension and the helper are versioned separately.
 
 ### Added
 
+- Set up the tunnel with SQL instead of files: `pg_connect_public_key()`,
+  `pg_connect_configure()`, `pg_connect_allow()`, `pg_connect_deny()`,
+  `pg_connect_peers()`, `pg_connect_start()`, `pg_connect_stop()` and
+  `pg_connect_rotate_key()`. Changes take effect at commit; peer changes keep open
+  sessions. The device key is stored in an extension table that no role but a
+  superuser can read, and that logical replication and `pg_dump` leave out. The SQL
+  setup is used when no tunnel setting is in `postgresql.conf`. Tested on
+  PostgreSQL 15-19 with the local test provider, and on PostgreSQL 18 against Datum
+  Connect.
+- `pg_connect_status()` says whether the setup comes from files or SQL, what the
+  worker is doing, and why.
+- `pg_connect.database` names the database that holds the SQL setup (`postgres`).
+- `pg-connect-helper keygen --key-file -` prints a new key instead of storing it.
+
 - `pg-connect-helper keygen` and `register --public-key` enroll a database from
   another machine, so the database server never holds a Datum credential.
 - `pg-connect-helper unregister` deletes the Connector, binding, and DNS record
   that `register` created.
 
 ### Changed
+
+- The extension version is 0.2.0. Run `ALTER EXTENSION pg_connect UPDATE` in each
+  database that has it. The extension is no longer relocatable.
+- `pg_connect.enabled` is on by default. With nothing set up, the worker waits.
+- An empty `pg_connect.helper_path` (the default) means `pg-connect-helper` next to
+  `postgres`, and an empty `pg_connect.backend_address` (the default) means
+  `127.0.0.1` and the server's `port`.
+- When a helper is replaced right away, it drains for at most 1 second (SIGINT)
+  instead of `drain_timeout_ms`.
+- The helper sends statistics as soon as the tunnel state or address changes, and
+  before it reports readiness, so `pg_connect_stats()` agrees with
+  `pg_connect_ready()`.
 
 - `SELECT pg_reload_conf()` now applies every `pg_connect.*` setting except `enabled`
   and `helper_path`. The policy, limits, and timers change under open sessions. Other

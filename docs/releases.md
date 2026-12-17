@@ -59,8 +59,8 @@ glibc or another architecture, [build from source](install.md).
    ```
 
 For a new installation, continue with [enabling the worker](install.md#enable-the-worker)
-and [first connection](first-connection.md). If you use 0.1.0 or 0.1.1, follow
-the [upgrade steps](install.md#upgrade-from-010-or-011) after installing 0.1.2.
+and [first connection](first-connection.md). If you use an earlier version, follow
+the [upgrade steps](install.md#upgrade-from-an-earlier-version) after installing.
 
 ## Build the tarballs
 

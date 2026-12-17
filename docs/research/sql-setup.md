@@ -2,7 +2,7 @@
 
 [Research notes](README.md) · [Documentation](../README.md)
 
-Status: accepted on 2026-12-17, and being built in the steps listed at the end.
+Status: accepted on 2026-12-17. Steps 1 and 2 are built; see the list at the end.
 Statements marked *measured* were tested on PostgreSQL 15 and 19 with a small test extension.
 
 ## Goal
@@ -31,7 +31,8 @@ set. Changes take effect when the transaction commits.
 `CREATE EXTENSION` still only installs SQL objects. The tunnel starts after
 `pg_connect_start()`. The worker and the helper still belong to the cluster, and
 read their settings from one database, named by `pg_connect.database` (default
-`postgres`). The existing file settings keep working and take precedence.
+`postgres`). The existing file settings keep working: if any of `authority`, `vpc`,
+`key_file`, `grant_file` and `policy_file` is set, the worker ignores the tables.
 
 ## Where the device key lives
 
@@ -55,7 +56,10 @@ A plain table leaks the key in two ways. Both were measured, and both have a fix
 The second fix also keeps a subscriber that lacks the table from failing. The other
 configuration tables use the same write path. A side effect is that SQL `DELETE` on
 these tables fails while such a publication exists, so `pg_connect_deny()` must
-delete through C. That path isn't tested yet.
+delete through C. With a `FOR ALL TABLES` publication, every function works, and
+`test_decoding` shows no key, peer, or gateway (*measured*, supervisor test
+`sql_logical`). A delete still reaches the stream as a row without data, which names
+the table.
 
 What remains: whoever holds a base backup holds the key. That is also true of the
 data itself. `pg_connect_rotate_key()` limits the damage. The key only joins the
@@ -140,9 +144,30 @@ being a superuser. No function returns the private key.
 Each step is one pull request that leaves the extension working:
 
 1. The fd 4 channel and live updates, still fed from the existing settings. Built.
-2. The tables, the SQL functions, and the worker's database connection.
+2. The tables, the SQL functions, and the worker's database connection. Built; see
+   below.
 3. `pg_connect.autostart` and `pg_connect.instance`, the TLS check, and `register` output as SQL.
 4. The guides, with SQL as the main path.
+
+## Built in step 2
+
+- The worker connects to `pg_connect.database` only when no tunnel setting is in
+  `postgresql.conf`, and stays connected. While it is connected, `DROP DATABASE` and
+  `CREATE DATABASE ... TEMPLATE` refuse that database.
+- The worker reads the tables in a transaction of its own, with the newest snapshot,
+  and never waits for a lock. A reading error is logged and leaves the helper running.
+- The helper makes the key (`keygen --key-file -`), so the extension needs no
+  cryptography code. The key reaches the server through a pipe.
+- A replaced helper gets SIGINT and drains for at most 1 second. Stopping the tunnel
+  still drains for `drain_timeout_ms`.
+- `CREATE`, `ALTER` and `DROP EXTENSION` of any extension wake the worker. Reading the
+  setup again is cheap, and the hook can't always tell which extension it is.
+- Against Datum Connect (PostgreSQL 18, 2026-12-17), a server set up only with the
+  functions was ready 1.8 s after `pg_connect_start()`, and the first query through
+  the tunnel succeeded 1.9 s later. `pg_connect_deny()` and `pg_connect_allow()` took
+  effect within a second without a new helper (*measured*, `test/live/run.sh` stage Q).
+- Until step 3, `pg_connect_start()` is remembered with no timeline or instance: a
+  promoted standby or a restored copy starts the tunnel, and takes over the session.
 
 ## Not in this design
 

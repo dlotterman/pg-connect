@@ -10,6 +10,9 @@ const (
 	// Leave half a second for the final status packet and process exit.
 	cleanupBudget = 1500 * time.Millisecond
 	flushGrace    = 300 * time.Millisecond
+	// A planned restart refuses new sessions until the next helper is up, so
+	// short transactions may finish and longer ones are cut.
+	replaceDrain = time.Second
 )
 
 // shutdown returns the same deadline to the optional OAuth server. Waiting
@@ -17,7 +20,7 @@ const (
 func (l *tunnelLoop) shutdown(code int, runEnded bool, cancelRun context.CancelFunc) time.Time {
 	drainUntil := time.Now()
 	if code == exitOK {
-		drainUntil = drainUntil.Add(l.cfg.DrainTimeout)
+		drainUntil = drainUntil.Add(l.drainTimeout())
 	}
 	sessionsClosed := make(chan struct{})
 	go func() {
@@ -81,8 +84,15 @@ func (l *tunnelLoop) shutdown(code int, runEnded bool, cancelRun context.CancelF
 	return deadline
 }
 
+func (l *tunnelLoop) drainTimeout() time.Duration {
+	if l.quick {
+		return min(l.cfg.DrainTimeout, replaceDrain)
+	}
+	return l.cfg.DrainTimeout
+}
+
 func (l *tunnelLoop) drain(until time.Time) {
-	l.log.Info("SIGTERM: draining", "timeout", l.cfg.DrainTimeout)
+	l.log.Info("draining", "timeout", l.drainTimeout())
 	forced := l.mgr.Drain(time.Until(until))
 	l.log.Info("drained", "closed_at_deadline", forced)
 	if forced > 0 {

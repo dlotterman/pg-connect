@@ -163,7 +163,7 @@ func (c *Channel) Updates(bad func(error)) <-chan *Config {
 // helper can apply: the policy, the limits and the timers.
 func (c Config) SameTunnel(n Config) bool {
 	for _, x := range []*Config{&c, &n} {
-		x.Policy = ""
+		x.Policy, x.PolicyText = "", ""
 		x.MaxConnections, x.MaxPending, x.MaxPerPeer = 0, 0, 0
 		x.SetupTimeout, x.DrainTimeout, x.Keepalive = 0, 0, 0
 	}

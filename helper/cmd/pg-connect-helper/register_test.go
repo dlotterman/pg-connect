@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/netip"
@@ -623,5 +625,24 @@ func TestUnregister(t *testing.T) {
 	r, _ = newReg(f)
 	if err := r.remove(ctx(t), "db1"); err == nil || !strings.Contains(err.Error(), "not made by pg-connect") || len(f.deletes) != 0 {
 		t.Fatalf("%v, deleted %v", err, f.deletes)
+	}
+}
+
+// keygen --key-file - hands the key to pg_connect, which stores it.
+func TestKeygenToStdout(t *testing.T) {
+	var out, errs bytes.Buffer
+	if code := keygen([]string{"--key-file", "-"}, &out, &errs); code != exitOK || errs.Len() != 0 {
+		t.Fatalf("exit %d: %s", code, &errs)
+	}
+	f := strings.Fields(out.String())
+	if len(f) != 2 {
+		t.Fatal("want a seed and a public key")
+	}
+	seed, err := hex.DecodeString(f[0])
+	if err != nil || len(seed) != ed25519.SeedSize {
+		t.Fatal("bad seed")
+	}
+	if pub := ed25519.NewKeyFromSeed(seed).Public().(ed25519.PublicKey); hex.EncodeToString(pub) != f[1] {
+		t.Fatal("the public key belongs to another seed")
 	}
 }

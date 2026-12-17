@@ -205,3 +205,53 @@ func TestClosedConfigChannelStops(t *testing.T) {
 		t.Fatalf("run() = (%d, %t)", code, ended)
 	}
 }
+
+// SIGINT from the worker is a planned restart: the drain is short.
+func TestQuickDrain(t *testing.T) {
+	_, stack, err := netstack.CreateNetTUN(nil, masque.InnerMTU)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stack.Close()
+	for _, tc := range []struct {
+		sig        os.Signal
+		supervised bool
+		configured time.Duration
+		want       time.Duration
+	}{
+		{os.Interrupt, true, time.Minute, replaceDrain},
+		{os.Interrupt, true, time.Millisecond, time.Millisecond},
+		{os.Interrupt, false, time.Minute, time.Minute},
+		{syscall.SIGTERM, true, time.Minute, time.Minute},
+	} {
+		term := make(chan os.Signal, 1)
+		term <- tc.sig
+		loop := tunnelLoop{log: slog.New(slog.DiscardHandler), stack: stack, term: term,
+			quickInt: tc.supervised, cfg: &config.Config{DrainTimeout: tc.configured}}
+		if code, _ := loop.run(); code != exitOK || loop.drainTimeout() != tc.want {
+			t.Errorf("%v supervised=%t: exit %d, drain %s, want %s", tc.sig, tc.supervised, code, loop.drainTimeout(), tc.want)
+		}
+	}
+}
+
+// Every tunnel event is reported at once.
+func TestEventsArePublished(t *testing.T) {
+	_, stack, err := netstack.CreateNetTUN(nil, masque.InnerMTU)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stack.Close()
+	events := make(chan connect.Event)
+	term := make(chan os.Signal, 1)
+	n := 0
+	loop := tunnelLoop{log: slog.New(slog.DiscardHandler), stack: stack, setupMS: new(atomic.Uint64),
+		events: events, term: term, publish: func() { n++ }}
+	go func() {
+		events <- connect.Event{State: connect.StateConnecting}
+		events <- connect.Event{State: connect.StateDown}
+		term <- syscall.SIGTERM
+	}()
+	if loop.run(); n != 2 {
+		t.Fatalf("published %d times", n)
+	}
+}

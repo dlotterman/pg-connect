@@ -9,7 +9,10 @@
  *   hup_out=PATH                  append "hup" and the settings for each later configuration
  *   deaf=1                        never read fd 4 after the first configuration
  *   golden=PATH                   hex file for the "golden" action
- * The start counter lives in "<control>.count".
+ * The start counter lives in "<control>.count". In SQL mode, with no policy file,
+ * ca-file names the control file; policy-text is logged with "|" for each newline.
+ * "keygen --key-file -" prints a random "<seed hex> <public hex>" line, or fails when
+ * the file keygen.fail exists next to this executable.
  *
  * Actions (separated by ';'):
  *   S | R                    send the 1-byte datagram
@@ -46,7 +49,7 @@ static uint64_t seq;
 static char control_path[4096];
 static char hup_out[4096];
 
-static void on_term(int s) { (void) s; got_term = 1; }
+static void on_term(int s) { got_term = s; }
 
 static uint64_t now_ms(void)
 {
@@ -181,7 +184,13 @@ static void write_settings(FILE *f)
 {
     const char *name, *value;
     size_t pos = 0;
-    while (next_setting(&pos, &name, &value)) fprintf(f, "SET %s=%s\n", name, value);
+    while (next_setting(&pos, &name, &value))
+    {
+        const char *c;
+        fprintf(f, "SET %s=", name);
+        for (c = value; *c; c++) fputc(*c == '\n' ? '|' : *c, f);
+        fputc('\n', f);
+    }
 }
 
 static void log_hups(void)
@@ -201,7 +210,7 @@ static void loop(void)
         log_hups();
         if (got_term && !ignore_term)
         {
-            if (hup_out[0]) { char p[4200]; FILE *f; snprintf(p, sizeof(p), "%s.term", hup_out); f = fopen(p, "a"); if (f) { fputs("term\n", f); fclose(f); } }
+            if (hup_out[0]) { char p[4200]; FILE *f; snprintf(p, sizeof(p), "%s.term", hup_out); f = fopen(p, "a"); if (f) { fputs(got_term == SIGINT ? "int\n" : "term\n", f); fclose(f); } }
             _exit(0);
         }
         got_term = 0;
@@ -307,7 +316,7 @@ static int known_setting(const char *name)
 {
     static const char *names[] = { "authority", "endpoint", "server-name", "vpc", "ca-file", "key-file", "grant-file",
         "policy", "backend", "listen-port", "http", "max-connections", "max-pending",
-        "max-connections-per-peer", "setup-timeout-ms", "drain-timeout-ms", "keepalive-ms", "oauth-issuer", "oauth-audience", "oauth-identity-claim", "oauth-ca-file", "oauth-socket", NULL };
+        "max-connections-per-peer", "setup-timeout-ms", "drain-timeout-ms", "keepalive-ms", "oauth-issuer", "oauth-audience", "oauth-identity-claim", "oauth-ca-file", "oauth-socket", "key", "policy-text", NULL };
     int i;
     for (i = 0; names[i]; i++) if (!strcmp(names[i], name)) return 1;
     return 0;
@@ -320,14 +329,36 @@ static int socket_type(int fd)
     return getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &len) == 0 ? type : -1;
 }
 
+/* Like the helper's keygen --key-file -: the key goes to stdout only. */
+static int keygen(const char *self)
+{
+    unsigned char b[64];
+    char fail[4200];
+    const char *slash = strrchr(self, '/');
+    FILE *r;
+    int i;
+
+    snprintf(fail, sizeof(fail), "%.*skeygen.fail", slash ? (int) (slash - self + 1) : 0, self);
+    if (access(fail, F_OK) == 0) { fputs("keygen failed on purpose\n", stderr); return 1; }
+    r = fopen("/dev/urandom", "r");
+    if (!r || fread(b, 1, sizeof(b), r) != sizeof(b)) return 1;
+    fclose(r);
+    for (i = 0; i < 64; i++) printf("%s%02x", i == 32 ? " " : "", b[i]);
+    printf("\n");
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
-    int i;
+    int i, credentials = 0;
+    const char *ca = NULL, *text = NULL;
     size_t pos = 0;
     const char *policy = NULL, *key = NULL, *grant = NULL, *authority = NULL, *vpc = NULL, *http = NULL, *name, *value;
     char script[4096], argv_out[4096], golden[4096], *a, *save = NULL;
     struct sigaction sa;
 
+    if (argc == 4 && !strcmp(argv[1], "keygen") && !strcmp(argv[2], "--key-file") && !strcmp(argv[3], "-"))
+        return keygen(argv[0]);
     /* Launch contract: wrong arguments are exit 2 without touching fd 3. */
     if (argc != 6 || strcmp(argv[1], "pgc-supervised-v2") != 0 || strcmp(argv[2], "--status-fd") != 0 ||
         strcmp(argv[3], "3") != 0 || strcmp(argv[4], "--config-fd") != 0 || strcmp(argv[5], "4") != 0) return 2;
@@ -340,15 +371,21 @@ int main(int argc, char **argv)
     {
         if (!known_setting(name) || value[0] == '\0') return 2;
         if (!strcmp(name, "policy")) policy = value;
-        else if (!strcmp(name, "key-file")) key = value;
-        else if (!strcmp(name, "grant-file")) grant = value;
+        else if (!strcmp(name, "key-file")) key = value, credentials++;
+        else if (!strcmp(name, "grant-file")) grant = value, credentials++;
+        else if (!strcmp(name, "key")) { if (strlen(value) != 64 || strspn(value, "0123456789abcdef") != 64) return 2; credentials++; }
+        else if (!strcmp(name, "policy-text")) text = value;
+        else if (!strcmp(name, "ca-file")) ca = value;
         else if (!strcmp(name, "authority")) authority = value;
         else if (!strcmp(name, "vpc")) vpc = value;
         else if (!strcmp(name, "http")) http = value;
         else if (!strcmp(name, "listen-port") || !strncmp(name, "max-", 4) || !strcmp(name + strlen(name) - 3, "-ms"))
             if (atol(value) <= 0) return 2;
     }
-    if (!authority || !vpc || !policy || (!key == !grant)) return 2;
+    (void) key; (void) grant;
+    if (!authority || !vpc || !policy == !text || credentials != 1) return 2;
+    if (!policy) policy = ca;           /* SQL mode: the control file */
+    if (!policy) return 2;
     if (http && strcmp(http, "auto") && strcmp(http, "h3") && strcmp(http, "h2")) return 2;
 
     snprintf(control_path, sizeof(control_path), "%s", policy);
@@ -357,7 +394,7 @@ int main(int argc, char **argv)
     if (argv_out[0]) write_facts(argv_out, argc, argv);
 
     memset(&sa, 0, sizeof(sa));
-    sa.sa_handler = on_term; sigaction(SIGTERM, &sa, NULL);
+    sa.sa_handler = on_term; sigaction(SIGTERM, &sa, NULL); sigaction(SIGINT, &sa, NULL);
 
     for (a = strtok_r(script, ";", &save); a; a = strtok_r(NULL, ";", &save))
     {

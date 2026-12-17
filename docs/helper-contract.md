@@ -17,6 +17,9 @@ The supervisor launches the helper with exactly these arguments.
 <helper_path> pgc-supervised-v2 --status-fd 3 --config-fd 4
 ```
 
+An empty `pg_connect.helper_path` means `pg-connect-helper` in the directory of
+the `postgres` executable, where `make install` puts it.
+
 ### Before exec
 
 - The configuration is queued before `fork`; the child makes no PostgreSQL calls.
@@ -52,6 +55,8 @@ descriptor numbers is on the command line, where other users can read it.
 - On a configuration reload, the worker sends a new message if only settings marked
   **live** below changed, or if nothing changed. The helper reads the policy file
   again and applies the message whole, or logs an error and keeps everything as it was.
+- When the setup comes from SQL (section 6), a committed change does the same. The
+  worker sends nothing if the message is unchanged.
 - If any other setting changed, the worker stops the helper and starts a new one.
 - The worker never blocks on fd 4. If the queue is full, the helper has stopped
   reading, and the worker replaces it.
@@ -69,10 +74,12 @@ descriptor numbers is on the command line, where other users can read it.
 | `server-name` | `pg_connect.server_name` | `''` | | TLS name to verify; empty means the authority's host |
 | `vpc` | `pg_connect.vpc` | (required) | | `namespace/name` |
 | `ca-file` | `pg_connect.ca_file` | `''` | | Absolute path; empty means system roots |
-| `key-file` | `pg_connect.key_file` | `''` | | Ed25519 seed; signs `dck1`. Exactly one of key/grant |
+| `key-file` | `pg_connect.key_file` | `''` | | Ed25519 seed; signs `dck1`. Exactly one of `key-file`, `grant-file` and `key` |
 | `grant-file` | `pg_connect.grant_file` | `''` | | Bearer grant JSON, re-read on every attempt |
-| `policy` | `pg_connect.policy_file` | (required) | Yes | Absolute path |
-| `backend` | `pg_connect.backend_address` | `127.0.0.1:5432` | | IPv4 loopback host:port |
+| `key` | (SQL setup) | `''` | | The Ed25519 seed itself, as 64 lowercase hex digits. Supervised mode only |
+| `policy` | `pg_connect.policy_file` | (required) | Yes | Absolute path. Exactly one of `policy` and `policy-text` |
+| `policy-text` | (SQL setup) | `''` | Yes | The policy itself, in the policy file format. Supervised mode only |
+| `backend` | `pg_connect.backend_address` | `127.0.0.1:<port>` | | IPv4 loopback host:port; the default uses the server's `port` |
 | `listen-port` | `pg_connect.listen_port` | `5432` | | On the gVPC address |
 | `http` | `pg_connect.http` | `auto` | | `auto` \| `h3` \| `h2` |
 | `max-connections` | `pg_connect.max_connections` | 64 | Yes | Global open sessions |
@@ -96,7 +103,7 @@ The worker and helper validate inputs at different times.
 
 | Stage | Checks | Failure |
 | --- | --- | --- |
-| Library initialization | Raw PostgreSQL settings, plus required combinations when enabled | PostgreSQL startup fails |
+| Library initialization | Raw PostgreSQL settings, plus required combinations when enabled and set up in `postgresql.conf` | PostgreSQL startup fails |
 | Worker before each fork | Executable checks above. Data files must have absolute paths, be regular files owned by the server user, and be smaller than 64 KiB. Keys and grants require mode `0600`. | Log `start_refused` and retry |
 | Helper before `S` | Open each data file with `O_NOFOLLOW`, check the descriptor, and validate the contents. Refuse group- or world-writable policies and CA bundles. | Exit 2 for invalid inputs |
 
@@ -123,8 +130,8 @@ datagram on `EAGAIN`).
 | Datagram | When |
 | --- | --- |
 | `S` (1 byte) | Once, after validating the configuration and before starting the tunnel |
-| `R` (1 byte) | Once, the first time the listener is bound on an assigned address |
-| `PGCS0001` stats (232 bytes) | At publisher startup after `S`, once per second, and at shutdown |
+| `R` (1 byte) | Once, the first time the listener is bound on an assigned address, after a stats packet that shows it |
+| `PGCS0001` stats (232 bytes) | At publisher startup after `S`, once per second, when the tunnel state or address changes, and at shutdown |
 
 **Stats packet:** the 8-byte ASCII header `PGCS0001`, then 28 little-endian
 `u64` words. The C side parses byte by byte; never cast the wire to a struct.
@@ -186,7 +193,13 @@ uses `waitid(WNOWAIT)` to check that the child is alive before accepting
 | --- | --- | --- |
 | SIGHUP | Read the configuration files, then use [fd 4](#configuration-channel-fd-4) | Ignored. (`run` reads the policy file again.) |
 | SIGTERM | Send TERM, wait 2 s more than the highest `drain_timeout_ms` sent to this helper, then KILL | Close the listener, let sessions finish up to `drain_timeout_ms`, close the rest, exit 0 |
-| SIGINT | Restart the helper (new generation) | n/a |
+| SIGINT | Restart the helper (new generation) | As SIGTERM, but drain for at most 1 second. Supervised mode only |
+
+The worker sends SIGINT when another helper takes over at once: on SIGINT to the
+worker, when changed settings need a new helper, and when the queue on fd 4 is
+full. It then waits 2 s more than the shorter of 1 second and the highest
+`drain_timeout_ms`. Stopping the tunnel, with `pg_connect_stop()` or at server
+shutdown, sends SIGTERM.
 
 After draining, the helper shares up to 1.5 seconds of cleanup time across
 the tunnel, outstanding handshakes, and optional OAuth server. Closing the
@@ -201,7 +214,7 @@ attempts a final status update before exiting.
 | 1 | Setup failure (netstack, runtime) | Restart with backoff |
 | 2 | Bad configuration or launch contract | Restart with backoff, log at WARNING |
 | 3 | Credential revoked (refused twice) | Restart with backoff |
-| 4 | Session replaced by another client | **Park** and wait for operator action. Log `event=parked reason=session_replaced` at WARNING. Resume on `pg_reload_conf()` (`event=unparked`), SIGINT to the worker, or a server restart |
+| 4 | Session replaced by another client | **Park** and wait for operator action. Log `event=parked reason=session_replaced` at WARNING. Resume on `pg_reload_conf()` (`event=unparked`), `pg_connect_start()`, SIGINT to the worker, or a server restart |
 | 5 | Own netstack died | Restart with backoff |
 | 6 | SDK client ended unexpectedly | Restart with backoff |
 
@@ -267,21 +280,44 @@ before closing the device.
 
 ## 6. SQL functions
 
-`CREATE EXTENSION pg_connect` installs three functions in one database. The
+`CREATE EXTENSION pg_connect` installs the functions in one database. The
 cluster starts the worker when the library is preloaded and
-`pg_connect.enabled` is on.
+`pg_connect.enabled` is on, which is the default.
 
 - `pg_connect_version()` returns the loaded module's version as text.
 - `pg_connect_ready()` returns true after the current helper sends `S` then
   `R`. It records startup readiness. Check fresh statistics for current health.
 - `pg_connect_stats()` returns one row. The
-  [SQL install script](../sql/pg_connect--0.1.2.sql) defines the column order
+  [SQL install script](../sql/pg_connect--0.2.0.sql) defines the column order
   and types. Unsigned counters use `numeric` and `sessions_open` uses `bigint`.
+- `pg_connect_status()` returns the mode (`files` or `sql`), what the worker is
+  doing, and why.
 
 Before the first valid sample of a generation, every field except
 `stale = true` is NULL. After three seconds without a fresh sample, `stale`
 becomes true and the last values remain visible. Counters reset with each
-generation. The install script revokes public access to readiness and stats.
+generation. The install script revokes public access to every function but `pg_connect_version()`.
+
+### SQL setup
+
+If none of `pg_connect.authority`, `vpc`, `key_file`, `grant_file` and
+`policy_file` is set, the setup comes from SQL. The worker connects to the
+database that `pg_connect.database` names, `postgres` by default, and reads two
+tables of the extension, `pgconnect.settings` and `pgconnect.peers`. It sends the
+gateway as `authority` and `vpc`, the device key as `key`, and the peers as
+`policy-text`. All other settings still come from `postgresql.conf`.
+
+- Only the functions write the tables. Row-level security without a policy hides
+  the rows from every role but a superuser, including `pg_read_all_data`. Writes are
+  invisible to logical decoding, the key columns keep no statistics, and
+  `pg_dump` doesn't dump extension tables.
+- The helper makes the key: `pg_connect_public_key()` runs `pg-connect-helper
+  keygen --key-file -`, which prints `<seed hex> <public key hex>` and stores nothing.
+  The key reaches the server through a pipe. No function returns it.
+- A change takes effect when its transaction commits. A commit callback wakes the
+  worker, which reads the tables with the newest snapshot and never waits for a
+  lock. `PREPARE TRANSACTION` is refused after a change.
+- `DROP EXTENSION` stops the tunnel.
 
 ## 7. OAuth verification
 

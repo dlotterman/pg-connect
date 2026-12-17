@@ -9,6 +9,7 @@
 #include "fmgr.h"
 #include "funcapi.h"
 #include "access/htup_details.h"
+#include "access/xact.h"
 #include "catalog/pg_type_d.h"
 #include "lib/stringinfo.h"
 #include "utils/array.h"
@@ -17,6 +18,7 @@
 #include "libpq/pqsignal.h"
 #include "miscadmin.h"
 #include "postmaster/bgworker.h"
+#include "postmaster/postmaster.h"
 #include "storage/ipc.h"
 #include "storage/latch.h"
 #include "storage/shmem.h"
@@ -35,6 +37,7 @@
 #include <time.h>
 #include "parent_death.h"
 #include "pg_connect_oauth.h"
+#include "pg_connect.h"
 #if defined(__linux__)
 #include <sys/xattr.h>
 #endif
@@ -47,14 +50,15 @@
 #define PGCS_WORDS 28
 #define STALE_MS 3000
 /* The package version; test/ci/check_versions.py keeps it equal to pg_connect.control. */
-#define PG_CONNECT_VERSION "0.1.2"
+#define PG_CONNECT_VERSION "0.2.0"
 
 PG_MODULE_MAGIC;
 PGDLLEXPORT void _PG_init(void);
 PGDLLEXPORT void pg_connect_main(Datum arg);
 
 /* GUCs. Strings default to "" and are validated by validate_config(). */
-static bool enabled = false;
+static bool enabled = true;
+char *pgc_database = NULL;
 static char *helper_path = NULL;
 static char *authority = NULL;
 static char *endpoint = NULL;
@@ -96,6 +100,14 @@ typedef struct StatusSnapshot
     uint64 fields[PGCS_WORDS];
     int64 generation;           /* also the last epoch handed out */
     TimestampTz observed;
+    /* What the supervisor is doing, for pg_connect_status(). */
+    char mode[8];
+    char phase[16];
+    char detail[256];
+    /* SQL setup changes and pg_connect_start() calls since server start. */
+    uint64 changes;
+    uint64 starts;
+    Latch *latch;               /* the supervisor's, while it runs */
 } StatusSnapshot;
 static StatusSnapshot *snapshot = NULL;
 static shmem_request_hook_type previous_request_hook = NULL;
@@ -158,6 +170,82 @@ pg_connect_ready(PG_FUNCTION_ARGS)
     PG_RETURN_BOOL(ready);
 }
 
+bool
+pgc_preloaded(void)
+{
+    return snapshot != NULL;
+}
+
+void
+pgc_wake_supervisor(bool start)
+{
+    Latch *latch;
+
+    if (snapshot == NULL)
+        return;
+    SpinLockAcquire(&snapshot->mutex);
+    snapshot->changes++;
+    if (start)
+        snapshot->starts++;
+    latch = snapshot->latch;
+    SpinLockRelease(&snapshot->mutex);
+    if (latch != NULL)
+        SetLatch(latch);
+}
+
+static void
+set_phase(const char *mode, const char *phase, const char *detail)
+{
+    if (snapshot == NULL)
+        return;
+    SpinLockAcquire(&snapshot->mutex);
+    strlcpy(snapshot->mode, mode, sizeof(snapshot->mode));
+    strlcpy(snapshot->phase, phase, sizeof(snapshot->phase));
+    strlcpy(snapshot->detail, detail ? detail : "", sizeof(snapshot->detail));
+    SpinLockRelease(&snapshot->mutex);
+}
+
+PG_FUNCTION_INFO_V1(pg_connect_status);
+Datum
+pg_connect_status(PG_FUNCTION_ARGS)
+{
+    TupleDesc desc;
+    Datum values[3];
+    bool nulls[3] = {false, false, false};
+    char mode[8], phase[16], detail[256];
+    bool ready = false;
+
+    if (get_call_result_type(fcinfo, NULL, &desc) != TYPEFUNC_COMPOSITE)
+        elog(ERROR, "pg_connect_status requires a composite result");
+    if (snapshot == NULL)
+    {
+        nulls[0] = true;
+        values[1] = CStringGetTextDatum("not_loaded");
+        values[2] = CStringGetTextDatum("Add pg_connect to shared_preload_libraries, and restart PostgreSQL.");
+        PG_RETURN_DATUM(HeapTupleGetDatum(heap_form_tuple(BlessTupleDesc(desc), values, nulls)));
+    }
+    SpinLockAcquire(&snapshot->mutex);
+    memcpy(mode, snapshot->mode, sizeof(mode));
+    memcpy(phase, snapshot->phase, sizeof(phase));
+    memcpy(detail, snapshot->detail, sizeof(detail));
+    ready = snapshot->ready;
+    SpinLockRelease(&snapshot->mutex);
+    if (phase[0] == '\0')
+    {
+        nulls[0] = true;
+        strlcpy(phase, "not_running", sizeof(phase));
+        strlcpy(detail, "The supervisor isn't running: pg_connect.enabled is off, or the server is a standby.", sizeof(detail));
+    }
+    else if (strcmp(phase, "running") == 0)
+        strlcpy(phase, ready ? "ready" : "starting", sizeof(phase));
+    if (!nulls[0])
+        values[0] = CStringGetTextDatum(mode);
+    values[1] = CStringGetTextDatum(phase);
+    values[2] = CStringGetTextDatum(detail);
+    nulls[2] = detail[0] == '\0';
+    PG_RETURN_DATUM(HeapTupleGetDatum(heap_form_tuple(BlessTupleDesc(desc), values, nulls)));
+}
+
 static uint64
 monotonic_ms_or_zero(void)
 {
@@ -213,7 +301,7 @@ pg_connect_stats(PG_FUNCTION_ARGS)
     uint64 now;
     bool fresh;
     int i;
-    /* Columns follow sql/pg_connect--0.1.2.sql; word numbers are contract section 2. */
+    /* Columns follow sql/pg_connect--0.2.0.sql; word numbers are contract section 2. */
     static const int numeric_columns[][2] = {
         {3, 0}, {6, 4}, {7, 5}, {8, 6}, {9, 7}, {10, 8}, {11, 9},
         {15, 14}, {16, 15}, {17, 16}, {18, 17}, {19, 18}, {20, 19}, {21, 20},
@@ -314,6 +402,8 @@ validate_address(const char *v)
     const char *port;
     unsigned int n = 0;
 
+    if (v[0] == '\0')
+        return NULL;
     if (!parse_ipv4(v, &p, true) || *p++ != ':')
         goto invalid;
     port = p;
@@ -326,7 +416,7 @@ validate_address(const char *v)
     if (p != port && *p == '\0' && n >= 1)
         return NULL;
 invalid:
-    return "Use a dotted-decimal IPv4 loopback address and port from 1 through 65535 (for example 127.0.0.1:5432).";
+    return "Use a dotted-decimal IPv4 loopback address and port from 1 through 65535 (for example 127.0.0.1:5432), or an empty value for 127.0.0.1 and the server's port.";
 }
 
 /* authority/endpoint/vpc are passed as argv values: refuse control bytes and blanks. */
@@ -350,6 +440,18 @@ validate_vpc(const char *v)
     if (v[0] == '\0' || (slash != NULL && slash != v && slash[1] != '\0' && strchr(slash + 1, '/') == NULL))
         return NULL;
     return "Use namespace/name, or an empty value when unconfigured.";
+}
+
+const char *
+pgc_validate_authority(const char *value)
+{
+    return validate_token(value);
+}
+
+const char *
+pgc_validate_vpc(const char *value)
+{
+    return validate_vpc(value);
 }
 
 /* The issuer must be an https URL (exact `iss` match in the helper); no blanks, query or fragment. */
@@ -495,20 +597,50 @@ validate_oauth_config(void)
     return NULL;
 }
 
+/*
+ * The tunnel is set up in postgresql.conf (files mode) if any of these is set, and
+ * otherwise with the SQL functions (sql mode).
+ */
+static bool
+files_mode(void)
+{
+    return authority[0] != '\0' || vpc[0] != '\0' || key_file[0] != '\0' || grant_file[0] != '\0' || policy_file[0] != '\0';
+}
+
+static const char *
+current_mode(void)
+{
+    return files_mode() ? "files" : "sql";
+}
+
+/* pg_connect.helper_path, or the helper installed next to the postgres executable. */
+const char *
+pgc_helper_path(void)
+{
+    static char path[MAXPGPATH];
+
+    if (helper_path != NULL && helper_path[0] != '\0')
+        return helper_path;
+    strlcpy(path, my_exec_path, sizeof(path));
+    get_parent_directory(path);
+    join_path_components(path, path, "pg-connect-helper");
+    return path;
+}
+
 /* Cross-field checks; NULL when the configuration is usable. */
 static const char *
 validate_config(void)
 {
-    if (helper_path[0] != '/')
-        return "pg_connect.helper_path must be an absolute path when pg_connect.enabled is on";
+    if (!files_mode())
+        return validate_oauth_config();
     if (authority[0] == '\0')
-        return "pg_connect.authority must be set when pg_connect.enabled is on";
+        return "pg_connect.authority must be set when the tunnel is set up in postgresql.conf";
     if (vpc[0] == '\0')
-        return "pg_connect.vpc must be set (namespace/name) when pg_connect.enabled is on";
+        return "pg_connect.vpc must be set (namespace/name) when the tunnel is set up in postgresql.conf";
     if (policy_file[0] != '/')
-        return "pg_connect.policy_file must be an absolute path when pg_connect.enabled is on";
+        return "pg_connect.policy_file must be an absolute path when the tunnel is set up in postgresql.conf";
     if ((key_file[0] != '\0') == (grant_file[0] != '\0'))
-        return "exactly one of pg_connect.key_file and pg_connect.grant_file must be set when pg_connect.enabled is on";
+        return "exactly one of pg_connect.key_file and pg_connect.grant_file must be set when the tunnel is set up in postgresql.conf";
     return validate_oauth_config();
 }
 
@@ -523,6 +655,7 @@ static bool helper_entered = false;
  * would take the session back and flap forever, so the supervisor parks until
  * pg_reload_conf(), a SIGINT to the worker, or a server restart. */
 static bool parked = false;
+static bool restart_now = false;     /* start a helper now, with a fresh backoff */
 static bool helper_ready = false;
 static int helper_status = -1;
 static int64 generation = 0;
@@ -541,6 +674,10 @@ static int config_fixed = 0;
 static int drain_limit_ms = 0;
 static int sessions_limit = 0;
 static uint64 last_sequence, last_sample_ms;
+
+/* The SQL setup (sql mode), as the supervisor last read it. */
+static PgcSqlConfig sql_setup;
+static MemoryContext sql_context = NULL;
 
 /* A failed clock must not leave the supervisor waiting on a deadline forever. */
 static int64
@@ -750,19 +887,24 @@ close_helper_config(void)
     helper_config = -1;
 }
 
-/* TERM, wait drain_limit_ms + 2 s (contract section 3), then KILL; always reap. */
+/*
+ * TERM, wait drain_limit_ms + 2 s (contract section 3), then KILL; always reap. When
+ * another helper takes over at once, INT asks for a drain of at most REPLACE_DRAIN_MS.
+ */
+#define REPLACE_DRAIN_MS 1000
 static void
-stop_helper(int code, Datum arg)
+stop_helper_with(bool replace)
 {
     clear_helper_status();
     if (helper > 0)
     {
         int status = 0;
         pid_t result = 0;
-        int64 deadline = monotonic_ms_or_fatal() + (int64) drain_limit_ms + 2000;
-        elog(LOG, "pg_connect lifecycle event=helper_stopping generation=%lld pid=%d timeout_ms=%lld",
-             (long long) generation, (int) helper, (long long) (drain_limit_ms + 2000));
-        kill(helper, SIGTERM);
+        int allowance = (replace ? Min(drain_limit_ms, REPLACE_DRAIN_MS) : drain_limit_ms) + 2000;
+        int64 deadline = monotonic_ms_or_fatal() + (int64) allowance;
+        elog(LOG, "pg_connect lifecycle event=helper_stopping generation=%lld pid=%d signal=%s timeout_ms=%d",
+             (long long) generation, (int) helper, replace ? "INT" : "TERM", allowance);
+        kill(helper, replace ? SIGINT : SIGTERM);
         for (;;)
         {
             result = waitpid(helper, &status, WNOHANG);
@@ -795,6 +937,19 @@ stop_helper(int code, Datum arg)
     close_helper_config();
 }
 
+static void
+supervisor_exit(int code, Datum arg)
+{
+    stop_helper_with(false);
+    if (snapshot != NULL)
+    {
+        SpinLockAcquire(&snapshot->mutex);
+        snapshot->latch = NULL;
+        snapshot->phase[0] = '\0';
+        SpinLockRelease(&snapshot->mutex);
+    }
+}
+
 /* Files the helper opens: absolute, regular, owned by us, < 64 KiB, optionally 0600. */
 static bool
 check_data_file(const char *event, const char *name, const char *path, bool private_mode)
@@ -806,46 +961,71 @@ check_data_file(const char *event, const char *name, const char *path, bool priv
     {
         elog(LOG, "pg_connect lifecycle event=%s generation=%lld reason=bad_file file=%s; the file must be an absolute regular file (no symlink) owned by the postgres OS user, under 64 KiB%s",
              event, (long long) generation, name, private_mode ? ", mode 0600" : "");
+        if (strcmp(event, "start_refused") == 0)
+            set_phase(current_mode(), "refused", psprintf("pg_connect.%s is not usable; see the server log", name));
         return false;
     }
     return true;
 }
 
-static bool
-check_helper_executable(void)
+/* NULL, or why the helper must not run; *reason is the log word. */
+static const char *
+helper_problem(const char **reason)
 {
+    const char *path = pgc_helper_path();
     struct stat st;
-    if (helper_path[0] != '/' || stat(helper_path, &st) != 0 ||
+
+    if (path[0] != '/' || stat(path, &st) != 0 ||
         !S_ISREG(st.st_mode) || (st.st_mode & 0022) != 0 ||
-        (st.st_uid != 0 && st.st_uid != geteuid()) || access(helper_path, X_OK) != 0)
+        (st.st_uid != 0 && st.st_uid != geteuid()) || access(path, X_OK) != 0)
     {
-        elog(LOG, "pg_connect lifecycle event=start_refused generation=%lld reason=bad_helper; helper must be an absolute, administrator-owned executable without group/world write permission", (long long) generation);
-        return false;
+        *reason = "bad_helper";
+        return "helper must be an absolute, administrator-owned executable without group/world write permission";
     }
     /* Credential-changing execs can clear the death signal on both OSes. */
     if ((st.st_mode & (S_ISUID | S_ISGID)) != 0)
     {
-        elog(LOG, "pg_connect lifecycle event=start_refused generation=%lld reason=helper_setid; helper must not have set-ID bits", (long long) generation);
-        return false;
+        *reason = "helper_setid";
+        return "helper must not have set-ID bits";
     }
     /* Linux executable capabilities can also change credentials at exec. */
 #if defined(__linux__)
     errno = 0;
-    if (getxattr(helper_path, "security.capability", NULL, 0) >= 0 ||
+    if (getxattr(path, "security.capability", NULL, 0) >= 0 ||
         (errno != ENODATA && errno != ENOTSUP))
     {
-        elog(LOG, "pg_connect lifecycle event=start_refused generation=%lld reason=helper_capabilities; helper must have no file capabilities and readable capability metadata", (long long) generation);
-        return false;
+        *reason = "helper_capabilities";
+        return "helper must have no file capabilities and readable capability metadata";
     }
 #endif
-    return true;
+    return NULL;
+}
+
+const char *
+pgc_helper_problem(void)
+{
+    const char *reason;
+    return helper_problem(&reason);
+}
+
+static bool
+check_helper_executable(void)
+{
+    const char *reason;
+    const char *problem = helper_problem(&reason);
+
+    if (problem == NULL)
+        return true;
+    elog(LOG, "pg_connect lifecycle event=start_refused generation=%lld reason=%s; %s", (long long) generation, reason, problem);
+    set_phase(current_mode(), "refused", psprintf("%s: %s", pgc_helper_path(), problem));
+    return false;
 }
 
 /* Every file the current settings name, before a helper that needs them starts. */
 static bool
 check_data_files(const char *event)
 {
-    return check_data_file(event, "policy_file", policy_file, false) &&
+    return (!files_mode() || check_data_file(event, "policy_file", policy_file, false)) &&
         (ca_file[0] == '\0' || check_data_file(event, "ca_file", ca_file, false)) &&
         (key_file[0] == '\0' || check_data_file(event, "key_file", key_file, true)) &&
         (grant_file[0] == '\0' || check_data_file(event, "grant_file", grant_file, true)) &&
@@ -878,17 +1058,30 @@ static int
 build_config(StringInfo message)
 {
     int fixed;
+    bool files = files_mode();
 
     resetStringInfo(message);
     appendBinaryStringInfo(message, CONFIG_HEADER, strlen(CONFIG_HEADER));
-    put_setting(message, "authority", authority);
+    put_setting(message, "authority", files ? authority : sql_setup.authority);
     put_setting(message, "endpoint", endpoint);
     put_setting(message, "server-name", server_name);
-    put_setting(message, "vpc", vpc);
+    put_setting(message, "vpc", files ? vpc : sql_setup.vpc);
     put_setting(message, "ca-file", ca_file);
-    put_setting(message, "key-file", key_file);
-    put_setting(message, "grant-file", grant_file);
-    put_setting(message, "backend", backend_address);
+    if (files)
+    {
+        put_setting(message, "key-file", key_file);
+        put_setting(message, "grant-file", grant_file);
+    }
+    else
+        put_setting(message, "key", sql_setup.private_key);
+    if (backend_address[0] != '\0')
+        put_setting(message, "backend", backend_address);
+    else
+    {
+        char address[32];
+        snprintf(address, sizeof(address), "127.0.0.1:%d", PostPortNumber);
+        put_setting(message, "backend", address);
+    }
     put_number(message, "listen-port", listen_port);
     put_setting(message, "http", http_mode == 1 ? "h3" : http_mode == 2 ? "h2" : "auto");
     if (oauth_issuer[0] != '\0')
@@ -906,7 +1099,10 @@ build_config(StringInfo message)
         put_setting(message, "oauth-socket", path);
     }
     fixed = message->len;
-    put_setting(message, "policy", policy_file);
+    if (files)
+        put_setting(message, "policy", policy_file);
+    else
+        put_setting(message, "policy-text", sql_setup.policy);
     put_number(message, "max-connections", max_connections);
     put_number(message, "max-pending", max_pending);
     put_number(message, "max-connections-per-peer", max_connections_per_peer);
@@ -955,6 +1151,12 @@ reconfigure_helper(void)
     initStringInfo(&next);
     fixed = build_config(&next);
     same = fixed == config_fixed && memcmp(next.data, config_sent.data, fixed) == 0;
+    /* In files mode the helper reads the policy file again; in SQL mode nothing changed. */
+    if (same && !files_mode() && next.len == config_sent.len && memcmp(next.data, config_sent.data, next.len) == 0)
+    {
+        pfree(next.data);
+        return;
+    }
     if (same)
     {
         resetStringInfo(&config_sent);
@@ -967,7 +1169,7 @@ reconfigure_helper(void)
             return;
         elog(LOG, "pg_connect lifecycle event=reload_restart generation=%lld pid=%d; the new settings need a new helper, all tunnels disconnected",
              (long long) generation, (int) helper);
-        stop_helper(0, (Datum) 0);
+        stop_helper_with(true);
     }
     else if (send_config(helper_config))
         elog(LOG, "pg_connect lifecycle event=reload_forwarded generation=%lld pid=%d", (long long) generation, (int) helper);
@@ -975,7 +1177,7 @@ reconfigure_helper(void)
     {
         /* A full queue: the helper no longer reads its settings. */
         elog(WARNING, "pg_connect could not send settings to the helper, restarting it: %m");
-        stop_helper(0, (Datum) 0);
+        stop_helper_with(true);
     }
     /* Otherwise the helper is gone. The main loop reaps it and starts another. */
 }
@@ -1004,7 +1206,8 @@ start_helper(void)
     pid_t child;
     int channel[2], config[2];
     sigset_t blocked, oldmask;
-    const char *const argv[] = {helper_path, LAUNCH_NAME, "--status-fd", "3", "--config-fd", "4", NULL};
+    const char *path = pgc_helper_path();
+    const char *const argv[] = {path, LAUNCH_NAME, "--status-fd", "3", "--config-fd", "4", NULL};
     const char *problem;
     int64 epoch;
 
@@ -1024,6 +1227,7 @@ start_helper(void)
     if ((problem = validate_config()) != NULL)
     {
         elog(LOG, "pg_connect lifecycle event=start_refused generation=%lld reason=bad_config: %s", (long long) generation, problem);
+        set_phase(current_mode(), "refused", problem);
         return;
     }
     if (!check_helper_executable() || !check_data_files("start_refused"))
@@ -1094,7 +1298,7 @@ start_helper(void)
             _exit(126);
         sigemptyset(&empty);
         sigprocmask(SIG_SETMASK, &empty, NULL);
-        execv(helper_path, (char *const *) argv);
+        execv(path, (char *const *) argv);
         _exit(127);
     }
     close(channel[1]);
@@ -1102,6 +1306,7 @@ start_helper(void)
     helper_status = channel[0];
     helper_config = config[0];
     helper = child;
+    set_phase(current_mode(), "running", NULL);
     elog(LOG, "pg_connect lifecycle event=child_forked generation=%lld pid=%d", (long long) generation, (int) helper);
     return;
 
@@ -1110,6 +1315,111 @@ fail:
     close(channel[1]);
     close(config[0]);
     close(config[1]);
+}
+
+/* ---- SQL setup (sql mode) --------------------------------------------- */
+
+/* NULL when a helper should run; otherwise the phase, with *detail saying why. */
+static const char *
+idle_reason(const char **detail)
+{
+    *detail = NULL;
+    if (files_mode())
+        return NULL;
+    if (!sql_setup.installed)
+    {
+        *detail = psprintf("Run CREATE EXTENSION pg_connect in database \"%s\".", pgc_database);
+        return "not_installed";
+    }
+    if (sql_setup.private_key[0] == '\0')
+    {
+        *detail = "Run pg_connect_public_key(), and register the key with Datum Connect.";
+        return "not_configured";
+    }
+    if (sql_setup.authority[0] == '\0' || sql_setup.vpc[0] == '\0')
+    {
+        *detail = "Run pg_connect_configure() with the values from registration.";
+        return "not_configured";
+    }
+    if (!sql_setup.started)
+    {
+        *detail = "Run pg_connect_start().";
+        return "stopped";
+    }
+    return NULL;
+}
+
+/*
+ * Read the SQL setup. Returns true when sql_setup changed; false when a table is
+ * locked (try again) or reading failed (logged; the helper keeps running).
+ */
+static bool
+read_sql_setup(bool *retry)
+{
+    MemoryContext next = AllocSetContextCreate(TopMemoryContext, "pg_connect setup", ALLOCSET_SMALL_SIZES);
+    MemoryContext previous = MemoryContextSwitchTo(next);
+    PgcSqlConfig read;
+    volatile bool ok = false;
+
+    *retry = false;
+    PG_TRY();
+    {
+        ok = pgc_sql_read(&read);
+        *retry = !ok;
+    }
+    PG_CATCH();
+    {
+        MemoryContextSwitchTo(previous);
+        EmitErrorReport();
+        FlushErrorState();
+        AbortCurrentTransaction();
+        set_phase("sql", helper > 0 ? "running" : "refused", "Could not read the setup; see the server log.");
+    }
+    PG_END_TRY();
+    MemoryContextSwitchTo(previous);
+    if (!ok)
+    {
+        MemoryContextDelete(next);
+        return false;
+    }
+    if (sql_context != NULL)
+        MemoryContextDelete(sql_context);
+    sql_context = next;
+    sql_setup = read;
+    return true;
+}
+
+/*
+ * Make the helper match the settings: stop it, send it the new ones, or let the main
+ * loop start one. unpark lets a parked supervisor start again.
+ */
+static void
+apply_settings(bool unpark)
+{
+    const char *detail;
+    const char *idle = idle_reason(&detail);
+
+    if (idle != NULL)
+    {
+        if (helper > 0)
+        {
+            elog(LOG, "pg_connect lifecycle event=tunnel_stopping generation=%lld reason=%s", (long long) generation, idle);
+            stop_helper_with(false);
+        }
+        parked = false;
+        set_phase("sql", idle, detail);
+        return;
+    }
+    if (helper > 0)
+        reconfigure_helper();
+    if (helper < 0 && (unpark || !parked))
+    {
+        /* Parked, waiting to retry, or just stopped: start with the new settings now. */
+        if (parked)
+            elog(LOG, "pg_connect lifecycle event=unparked");
+        parked = false;
+        restart_now = true;
+    }
 }
 
 /* ---- Registration ------------------------------------------------------ */
@@ -1147,8 +1457,10 @@ _PG_init(void)
     reject_invalid_setting("pg_connect.oauth_socket", SETTING_STRING, 0, 0, 0, NULL, validate_oauth_socket);
     reject_invalid_setting("pg_connect.oauth_timeout_ms", SETTING_INT, PGC_OAUTH_TIMEOUT_MIN_MS, PGC_OAUTH_TIMEOUT_MAX_MS, GUC_UNIT_MS, NULL, NULL);
     DefineCustomBoolVariable("pg_connect.enabled", "Run the pg-connect helper under a supervisor.",
-                             NULL, &enabled, false, PGC_POSTMASTER, GUC_SUPERUSER_ONLY, NULL, NULL, NULL);
-    DefineCustomStringVariable("pg_connect.helper_path", "Absolute administrator-installed pg-connect-helper executable.",
+                             NULL, &enabled, true, PGC_POSTMASTER, GUC_SUPERUSER_ONLY, NULL, NULL, NULL);
+    DefineCustomStringVariable("pg_connect.database", "Database whose pg_connect tables hold the SQL setup.",
+                               NULL, &pgc_database, "postgres", PGC_POSTMASTER, GUC_SUPERUSER_ONLY, NULL, NULL, NULL);
+    DefineCustomStringVariable("pg_connect.helper_path", "Absolute administrator-installed pg-connect-helper executable; empty means pg-connect-helper next to postgres.",
                                NULL, &helper_path, "", PGC_POSTMASTER, GUC_SUPERUSER_ONLY, check_path, NULL, NULL);
     DefineCustomStringVariable("pg_connect.authority", "Provider :authority (host[:port]) of the Datum Connect gateway.",
                                NULL, &authority, "", PGC_SIGHUP, GUC_SUPERUSER_ONLY, check_token, NULL, NULL);
@@ -1166,8 +1478,8 @@ _PG_init(void)
                                NULL, &grant_file, "", PGC_SIGHUP, GUC_SUPERUSER_ONLY, check_path, NULL, NULL);
     DefineCustomStringVariable("pg_connect.policy_file", "Absolute administrator-owned admission policy file.",
                                NULL, &policy_file, "", PGC_SIGHUP, GUC_SUPERUSER_ONLY, check_path, NULL, NULL);
-    DefineCustomStringVariable("pg_connect.backend_address", "Local PostgreSQL TCP target (IPv4 loopback host:port).",
-                               NULL, &backend_address, "127.0.0.1:5432", PGC_SIGHUP, GUC_SUPERUSER_ONLY, check_address, NULL, NULL);
+    DefineCustomStringVariable("pg_connect.backend_address", "Local PostgreSQL TCP target (IPv4 loopback host:port); empty means 127.0.0.1 and the server's port.",
+                               NULL, &backend_address, "", PGC_SIGHUP, GUC_SUPERUSER_ONLY, check_address, NULL, NULL);
     DefineCustomIntVariable("pg_connect.listen_port", "TCP port the helper listens on at the gVPC address.",
                             NULL, &listen_port, 5432, 1, 65535, PGC_SIGHUP, GUC_SUPERUSER_ONLY, NULL, NULL, NULL);
     DefineCustomEnumVariable("pg_connect.http", "Tunnel HTTP version policy: auto, h3 or h2.",
@@ -1203,6 +1515,7 @@ _PG_init(void)
     shmem_request_hook = snapshot_request;
     previous_startup_hook = shmem_startup_hook;
     shmem_startup_hook = snapshot_startup;
+    pgc_sql_init();
     if (!enabled)
         return;
     /* A misconfiguration is refused at server start rather than retried forever. */
@@ -1210,7 +1523,8 @@ _PG_init(void)
         ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE), errmsg("%s", problem)));
 
     memset(&worker, 0, sizeof(worker));
-    worker.bgw_flags = BGWORKER_SHMEM_ACCESS;
+    /* It connects to pg_connect.database when the setup is in SQL. */
+    worker.bgw_flags = BGWORKER_SHMEM_ACCESS | BGWORKER_BACKEND_DATABASE_CONNECTION;
     worker.bgw_start_time = BgWorkerStart_RecoveryFinished;
     worker.bgw_restart_time = 1;
     snprintf(worker.bgw_name, BGW_MAXLEN, "pg_connect supervisor");
@@ -1227,6 +1541,10 @@ pg_connect_main(Datum arg)
     uint32 supervisor_wait_event = PG_WAIT_EXTENSION;
     int64 next_start = 0;
     int64 started = 0;
+    bool connected = false;
+    bool sql_dirty = true;
+    bool unpark = false;
+    uint64 seen_changes = 0, seen_starts = 0;
     /* Register in the worker, after PostgreSQL shared-memory initialization.
      * PG15/16 have no public custom wait-event API. */
 #if PG_VERSION_NUM >= 170000
@@ -1234,6 +1552,8 @@ pg_connect_main(Datum arg)
 #endif
     MemoryContextSwitchTo(TopMemoryContext);
     initStringInfo(&config_sent);
+    memset(&sql_setup, 0, sizeof(sql_setup));
+    sql_setup.authority = sql_setup.vpc = sql_setup.private_key = sql_setup.policy = "";
     publish_readiness(false);
     pqsignal(SIGTERM, handle_signal);
     pqsignal(SIGINT, handle_signal);
@@ -1244,34 +1564,90 @@ pg_connect_main(Datum arg)
 #else
     pqsignal(SIGCHLD, SIG_DFL);
 #endif
-    before_shmem_exit(stop_helper, (Datum) 0);
+    before_shmem_exit(supervisor_exit, (Datum) 0);
+    if (snapshot != NULL)
+    {
+        SpinLockAcquire(&snapshot->mutex);
+        snapshot->latch = MyLatch;
+        seen_changes = snapshot->changes;
+        seen_starts = snapshot->starts;
+        SpinLockRelease(&snapshot->mutex);
+    }
+    set_phase(current_mode(), "running", NULL);
     BackgroundWorkerUnblockSignals();
     elog(LOG, "pg_connect started pid=%d", MyProcPid);
     while (!stopping)
     {
         int status;
+        bool changed = false;
+
         ResetLatch(MyLatch);
+        if (connected)
+            CHECK_FOR_INTERRUPTS();
         if (reload_requested)
         {
             reload_requested = false;
             ProcessConfigFile(PGC_SIGHUP);
-            if (helper > 0)
-                reconfigure_helper();
-            if (helper < 0)
+            changed = unpark = true;
+        }
+        if (!files_mode())
+        {
+            uint64 changes = seen_changes, starts = seen_starts;
+
+            if (!connected)
             {
-                /* Parked, waiting to retry, or just stopped: start with the new settings now. */
-                if (parked)
-                    elog(LOG, "pg_connect lifecycle event=unparked cause=reload");
-                parked = false;
-                next_start = 0;
-                delay = 1;
+                /* Once connected, the worker stays connected, even if files mode returns. */
+                BackgroundWorkerInitializeConnection(pgc_database, NULL, 0);
+                connected = true;
+                elog(LOG, "pg_connect reads its setup from database \"%s\"", pgc_database);
             }
+            if (snapshot != NULL)
+            {
+                SpinLockAcquire(&snapshot->mutex);
+                changes = snapshot->changes;
+                starts = snapshot->starts;
+                SpinLockRelease(&snapshot->mutex);
+            }
+            if (changes != seen_changes)
+                sql_dirty = true;
+            if (starts != seen_starts)
+                unpark = true;
+            seen_changes = changes;
+            seen_starts = starts;
+            if (sql_dirty)
+            {
+                bool retry;
+                if (read_sql_setup(&retry))
+                    changed = true;
+                sql_dirty = retry;
+            }
+        }
+        else if (changed && sql_context != NULL)
+        {
+            /* Back to files mode: forget the SQL setup, and read it again on return. */
+            MemoryContextDelete(sql_context);
+            sql_context = NULL;
+            memset(&sql_setup, 0, sizeof(sql_setup));
+            sql_setup.authority = sql_setup.vpc = sql_setup.private_key = sql_setup.policy = "";
+            sql_dirty = true;
+        }
+        /* A pg_connect_start() unparks when its change has been read. */
+        if (changed)
+        {
+            apply_settings(unpark);
+            unpark = false;
+        }
+        if (restart_now)
+        {
+            restart_now = false;
+            next_start = 0;
+            delay = 1;
         }
         if (restart_requested)
         {
             restart_requested = false;
             elog(LOG, "pg_connect administrator requested helper restart; all tunnels disconnected");
-            stop_helper(0, (Datum) 0);
+            stop_helper_with(true);
             parked = false;
             next_start = 0;
             delay = 1;
@@ -1295,15 +1671,22 @@ pg_connect_main(Datum arg)
                 if (WIFEXITED(status) && WEXITSTATUS(status) == 4)
                 {
                     parked = true;
+                    set_phase(current_mode(), "parked", files_mode() ?
+                              "Another client took over the session. Stop it, then run pg_reload_conf()." :
+                              "Another client took over the session. Stop it, then run pg_connect_start().");
                     ereport(WARNING,
                             (errmsg("pg_connect lifecycle event=parked reason=session_replaced generation=%lld", (long long) generation),
                              errdetail("Another client connected with the same credential and took over the session."),
-                             errhint("Stop the other client, then run pg_reload_conf() or restart the server to resume.")));
+                             files_mode() ? errhint("Stop the other client, then run pg_reload_conf() or restart the server to resume.") :
+                             errhint("Stop the other client, then run pg_connect_start() or restart the server to resume.")));
                     continue;
                 }
                 if (monotonic_ms_or_fatal() - started >= 60000)
                     delay = 1;
                 next_start = monotonic_ms_or_fatal() + (int64) delay * 1000;
+                set_phase(current_mode(), "retrying", WIFEXITED(status) ?
+                          psprintf("The helper exited with code %d (%s); see the server log.", WEXITSTATUS(status), exit_meaning(WEXITSTATUS(status))) :
+                          "The helper stopped; see the server log.");
                 elog(LOG, "pg_connect retry in %u seconds", delay);
                 delay = Min(delay * 2, 30);
             }
@@ -1318,15 +1701,23 @@ pg_connect_main(Datum arg)
                 next_start = monotonic_ms_or_fatal() + (int64) delay * 1000;
             }
         }
-        if (!stopping && !parked && helper < 0 && monotonic_ms_or_fatal() >= next_start)
+        if (!stopping && !parked && helper < 0 && (files_mode() || !sql_dirty) && monotonic_ms_or_fatal() >= next_start)
         {
-            start_helper();
-            started = monotonic_ms_or_fatal();
-            if (helper < 0)
+            const char *detail;
+            const char *idle = idle_reason(&detail);
+
+            if (idle != NULL)
+                set_phase("sql", idle, detail);
+            else
             {
-                next_start = started + (int64) delay * 1000;
-                elog(LOG, "pg_connect retry in %u seconds", delay);
-                delay = Min(delay * 2, 30);
+                start_helper();
+                started = monotonic_ms_or_fatal();
+                if (helper < 0)
+                {
+                    next_start = started + (int64) delay * 1000;
+                    elog(LOG, "pg_connect retry in %u seconds", delay);
+                    delay = Min(delay * 2, 30);
+                }
             }
         }
         WaitLatch(MyLatch, WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH,

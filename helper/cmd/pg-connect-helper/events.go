@@ -25,6 +25,10 @@ type tunnelLoop struct {
 	limiter *admission.Limiter
 	setupMS *atomic.Uint64
 	cfg     *config.Config // the configuration in use
+	publish func()         // sends a status packet now; may be nil in tests
+
+	quickInt bool // SIGINT limits the drain to replaceDrain
+	quick    bool
 
 	term, hup <-chan os.Signal
 	updates   <-chan *config.Config // from the worker; nil in `run`
@@ -40,7 +44,8 @@ func (l *tunnelLoop) run() (code int, runEnded bool) {
 	var connecting time.Time
 	for {
 		select {
-		case <-l.term:
+		case sig := <-l.term:
+			l.quick = l.quickInt && sig == os.Interrupt
 			return exitOK, false
 		case <-l.hup:
 			l.reconfigure(l.cfg)
@@ -71,10 +76,15 @@ func (l *tunnelLoop) run() (code int, runEnded bool) {
 				if code := apply(l.log, l.mgr, l.stack, ev.Network); code != exitOK {
 					return code, false
 				}
-				if !ready {
-					ready = true
-					l.status.Ready()
-				}
+			}
+			// Report the change now. Before R, so that whoever sees the helper
+			// ready also sees its address.
+			if l.publish != nil {
+				l.publish()
+			}
+			if !ready && (ev.State == connect.StateUp || ev.State == connect.StateFallback) {
+				ready = true
+				l.status.Ready()
 			}
 		}
 	}

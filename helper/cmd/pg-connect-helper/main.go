@@ -35,8 +35,9 @@ const usage = `usage:
   pg-connect-helper oauth-serve --oauth-issuer URL --oauth-audience AUD --oauth-socket PATH
         [--oauth-identity-claim email|sub] [--oauth-ca-file FILE] [--log-level info]
                                            (the OAuth verifier alone, no tunnel)
-  pg-connect-helper keygen --key-file FILE
-                                           (create the device key and print its public half)
+  pg-connect-helper keygen --key-file FILE|-
+                                           (create the device key and print its public half;
+                                            with -, print the private key first and store nothing)
   pg-connect-helper register --project P --name NAME --key-file FILE [--public-key HEX]
         (--credentials-file FILE | --token-file FILE|-) [--api-url URL]
         [--gateway G [--create-gateway]] [--network default] [--namespace default]

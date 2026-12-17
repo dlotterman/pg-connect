@@ -33,6 +33,8 @@ type Config struct {
 	KeyFile    string
 	GrantFile  string
 	Policy     string
+	Key        string // hex seed, instead of KeyFile; only from the worker
+	PolicyText string // the policy itself, instead of Policy; only from the worker
 	Backend    netip.AddrPort
 	ListenPort uint16
 	HTTP       string
@@ -107,7 +109,7 @@ func build(pairs []pair, supervised bool) (*Config, error) {
 			return nil, fmt.Errorf("--%s: %w", p.name, err)
 		}
 	}
-	for _, req := range []string{"authority", "vpc", "policy"} {
+	for _, req := range []string{"authority", "vpc"} {
 		if !seen[req] {
 			return nil, fmt.Errorf("--%s is required", req)
 		}
@@ -115,7 +117,10 @@ func build(pairs []pair, supervised bool) (*Config, error) {
 	if err := c.checkOAuth(seen); err != nil {
 		return nil, err
 	}
-	if seen["key-file"] == seen["grant-file"] {
+	if seen["policy"] == seen["policy-text"] {
+		return nil, errors.New("--policy is required")
+	}
+	if n := btoi(seen["key-file"]) + btoi(seen["grant-file"]) + btoi(seen["key"]); n != 1 {
 		return nil, errors.New("exactly one of --key-file and --grant-file is required")
 	}
 	return &c, nil
@@ -144,6 +149,18 @@ func (c *Config) set(name, v string, supervised bool) error {
 	case "key-file":
 		c.KeyFile = v
 		return abs(v)
+	case "key", "policy-text":
+		// Settings that hold content. They never go on a command line.
+		if !supervised {
+			return errors.New("unknown flag")
+		}
+		if name == "policy-text" {
+			c.PolicyText = v
+			return nil
+		}
+		c.Key = v
+		_, err := parseSeed([]byte(v))
+		return err
 	case "grant-file":
 		c.GrantFile = v
 		return abs(v)
@@ -214,6 +231,13 @@ func (c *Config) set(name, v string, supervised bool) error {
 		return errors.New("unknown flag")
 	}
 	return nil
+}
+
+func btoi(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
 }
 
 func abs(p string) error {
@@ -301,8 +325,13 @@ func msInto(dst *time.Duration, v string, lo, hi int) error {
 	return err
 }
 
-// ReadPolicy reads the policy file under the file rules.
-func (c *Config) ReadPolicy() ([]byte, error) { return ReadFile(c.Policy, false) }
+// ReadPolicy returns the policy text, or reads the policy file under the file rules.
+func (c *Config) ReadPolicy() ([]byte, error) {
+	if c.PolicyText != "" {
+		return []byte(c.PolicyText), nil
+	}
+	return ReadFile(c.Policy, false)
+}
 
 // RootCAs reads the CA file, or returns nil (system roots) when none is set.
 func (c *Config) RootCAs() (*x509.CertPool, error) {
@@ -320,17 +349,30 @@ func (c *Config) RootCAs() (*x509.CertPool, error) {
 	return pool, nil
 }
 
-// SigningKey reads the Ed25519 seed (64 hex characters, or 32 raw bytes).
+// SigningKey takes the Ed25519 seed from the configuration or the key file.
 func (c *Config) SigningKey() (ed25519.PrivateKey, error) {
+	if c.Key != "" {
+		return parseSeed([]byte(c.Key))
+	}
 	b, err := ReadFile(c.KeyFile, true)
 	if err != nil {
 		return nil, err
 	}
+	key, err := parseSeed(b)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", c.KeyFile, err)
+	}
+	return key, nil
+}
+
+// parseSeed accepts 64 hex characters or 32 raw bytes. Its error never quotes them.
+func parseSeed(b []byte) (ed25519.PrivateKey, error) {
 	seed := b
 	if len(b) != ed25519.SeedSize {
+		var err error
 		seed, err = hex.DecodeString(strings.TrimSpace(string(b)))
 		if err != nil || len(seed) != ed25519.SeedSize {
-			return nil, fmt.Errorf("%s: want 32 raw bytes or 64 hex characters", c.KeyFile)
+			return nil, errors.New("want 32 raw bytes or 64 hex characters")
 		}
 	}
 	return ed25519.NewKeyFromSeed(seed), nil

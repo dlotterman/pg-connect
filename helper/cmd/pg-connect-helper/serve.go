@@ -43,12 +43,9 @@ func serve(args []string, supervised bool) int {
 	} else {
 		signal.Notify(hup, syscall.SIGHUP)
 	}
-	termSigs := []os.Signal{syscall.SIGTERM}
-	if !supervised {
-		termSigs = append(termSigs, os.Interrupt) // SIGINT is the supervisor's, not ours
-	}
+	// SIGINT under the worker means: another helper is about to take over.
 	term := make(chan os.Signal, 4)
-	signal.Notify(term, termSigs...)
+	signal.Notify(term, syscall.SIGTERM, os.Interrupt)
 
 	var cfg *config.Config
 	var cfgCh *config.Channel
@@ -154,7 +151,7 @@ func serve(args []string, supervised bool) int {
 
 	loop := tunnelLoop{
 		log: log, mgr: mgr, limiter: limiter, stack: tnet, status: ch, setupMS: &setupMS,
-		term: term, hup: hup, cfg: cfg,
+		term: term, hup: hup, cfg: cfg, quickInt: supervised, publish: pub.Publish,
 		devFailed: devFailed, runErr: runErr, events: client.Events(),
 	}
 	if cfgCh != nil {
