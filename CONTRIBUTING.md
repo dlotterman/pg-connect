@@ -1,13 +1,13 @@
 # Contributing
 
-Thanks for helping. This is an experimental project, so keep changes small and
-say plainly what you tested.
+Thank you for contributing. pg-connect is experimental, so keep changes small and
+state what you tested.
 
 ## Build
 
-You need PostgreSQL server headers (15 or newer), a C compiler, Make, and Go
-1.27.4 or newer. See [installation](docs/install.md) for the details. To build
-and stage an install into a throwaway directory:
+You need PostgreSQL server headers (15 or later), a C compiler, Make, and Go
+1.27.4 or later. For details, see [Installation](docs/install.md#prerequisites). To
+build and stage an install in a temporary directory:
 
 ```sh
 make PG_CONFIG=/usr/lib/postgresql/18/bin/pg_config with_llvm=no
@@ -35,7 +35,7 @@ project you own.
 - For Go, use the [Google Go Style Guide](https://google.github.io/styleguide/go/guide)
   and [Go Code Review Comments](https://go.dev/wiki/CodeReviewComments).
   Give each goroutine a clear exit path. When changing a connection limit,
-  trace what happens on dial failure, policy reload and shutdown.
+  trace what happens on dial failure, policy reload, and shutdown.
 - Run `gofmt` on the helper source directories only. From `helper/`, use
   `gofmt -w cmd internal test` to avoid rewriting downloaded code.
 - For C, follow the surrounding code and the
@@ -45,10 +45,15 @@ project you own.
 
 ## Write documentation
 
-- Cut anything the reader does not need.
-- Explain the current task first: prerequisites before steps, optional next steps after.
-- Use short sentences and short paragraphs.
-- Put commands near the task they perform; link to detail rather than repeat it.
+Follow the [Google developer documentation style guide](https://developers.google.com/style).
+These points matter most here:
+
+- Put the current task first: prerequisites before steps, optional next steps after.
+- Address the reader as "you", in the active voice and present tense.
+- Use American spelling, serial commas, and sentence case in headings.
+- Use short sentences and short paragraphs. Cut anything the reader doesn't need.
+- Put commands near the task they perform. Link to detail rather than repeat it.
+- State what was tested, with the version and date. Don't promise more than that.
 
 ## License
 

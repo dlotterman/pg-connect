@@ -28,6 +28,7 @@ a separate, earlier check.
 | Path | What lives there |
 | --- | --- |
 | `src/`, `sql/`, `pg_connect.control`, `Makefile` | The extension (PGXS). `make` also builds the helper when Go is installed. |
+| `Containerfile`, `.dockerignore` | The official PostgreSQL image with pg-connect installed. The ignore file is an allowlist: add new build inputs to it. |
 | `helper/` | The Go helper. `go.mod` uses public modules; `go.harness.mod` adds a patched connect-go for test builds only. |
 | `test/` | Regression, supervisor, end-to-end and live tests. See `test/README.md`. |
 | `scripts/release/` | Release tarballs (`build.sh`) and their install smoke test (`smoke.sh`). |
@@ -78,7 +79,10 @@ offline once the module cache is filled. The heavier suites are listed in
 
 ## Rules for documentation
 
-- Follow [CONTRIBUTING.md](CONTRIBUTING.md#write-documentation): task first,
-  short sentences, commands next to the task.
+- Follow [CONTRIBUTING.md](CONTRIBUTING.md#write-documentation) and the Google
+  developer documentation style guide: task first, short sentences, commands next
+  to the task.
+- `docs/container.md` and `test/container/run.sh` describe the same steps. Change
+  them together.
 - Lasting findings from live runs go in `docs/research/`, not in user guides.
   Record facts, not names: no project, organization, gateway or person.

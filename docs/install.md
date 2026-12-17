@@ -2,42 +2,44 @@
 
 [Documentation](README.md) · [Project overview](../README.md)
 
-This guide builds pg-connect from source, installs it into a PostgreSQL
-server, enables the worker and checks that it is ready. To get the Datum side
-working too, follow [first connection](first-connection.md).
+This guide shows you how to build pg-connect from source, install it into a
+PostgreSQL server, turn on the worker, and check that it's ready. To set up the
+Datum side, follow [First connection](first-connection.md). To run PostgreSQL in a
+container, see [Run in a container](container.md) instead.
 
 ## Prerequisites
 
 On the build machine:
 
-- PostgreSQL 15 or newer, with its server headers and PGXS (for example
+- PostgreSQL 15 or later, with its server headers and PGXS (for example,
   Debian's `postgresql-server-dev-18`).
 - A C compiler and Make.
-- Go 1.27.4 or newer, for the helper. The first build downloads its Go modules.
-- For PostgreSQL 18 or newer: the Kerberos headers (`libkrb5-dev` or
+- Go 1.27.4 or later, for the helper. The first build downloads its Go modules.
+- For PostgreSQL 18 or later, the Kerberos headers (`libkrb5-dev` or
   `krb5-devel`). The OAuth validator module needs them. `PG_OAUTH=no` skips
   that module.
 
 On the database server:
 
 - Linux. The helper connects to PostgreSQL from `127.0.1.x` source addresses,
-  which Linux routes to loopback without any setup. Other platforms are not
-  tested.
-- A system CA bundle (for example the `ca-certificates` package). The helper
+  which Linux routes to loopback by default. Other platforms aren't tested.
+- A system CA bundle (for example, the `ca-certificates` package). The helper
   checks the Connect gateway's public TLS certificate against it.
 - Outbound UDP 443 (HTTP/3) or TCP 443 (HTTP/2) to the Connect gateway. The
   tests reached the gateway directly, without an HTTP proxy.
 - A Datum network with IPv6 addresses. The helper supports only IPv6 device
   addresses.
 
-The supervisor is tested on PostgreSQL 15 to 19. The whole path is tested on
-PostgreSQL 18.
+The worker is tested on PostgreSQL 15 to 19. The full path over Datum Connect is
+tested on PostgreSQL 18.
 
 ## Install a release
 
-Release tarballs for PostgreSQL 15 to 19 on Linux amd64 hold the built extension
-and helper. See [releases](releases.md), then continue with
-[enabling the worker](#enable-the-worker). To build from source instead, read on.
+Release tarballs contain the built extension and helper for PostgreSQL 15 to 19 on
+Linux amd64. Published tarballs are on the
+[GitHub releases page](https://github.com/dlotterman/pg-connect/releases). To use
+one, follow [Install from a tarball](releases.md#install-from-a-tarball), and then
+[turn on the worker](#enable-the-worker).
 
 ## Build and install
 
@@ -67,7 +69,7 @@ sudo make PG_CONFIG=/usr/lib/postgresql/18/bin/pg_config with_llvm=no HELPER_BUI
     HELPER=/path/to/pg-connect-helper install
 ```
 
-To look at the files before a real install, stage them into an empty
+To inspect the files before you install them, stage them in an empty
 directory:
 
 ```sh
@@ -84,16 +86,10 @@ The install puts these files in the directories that `pg_config` reports:
 | `pg_config --sharedir` + `/extension` | `pg_connect.control` and the `pg_connect--*.sql` install and upgrade scripts |
 | `pg_config --bindir` | `pg-connect-helper` |
 
-Check the installed helper version before restarting the cluster.
-
-```sh
-/usr/lib/postgresql/18/bin/pg-connect-helper --version
-```
-
 The helper must be owned by root or the PostgreSQL OS user, and not group- or
 world-writable. It must have no setuid or setgid bit and no file capabilities.
-`sudo make install` into the system prefix gives you that. The worker checks
-it before every start.
+`sudo make install` into the system prefix meets these requirements. The worker
+checks them before every start.
 
 ## Upgrade from 0.1.0 or 0.1.1
 
@@ -112,8 +108,9 @@ grants. The worker still uses the cluster settings in `postgresql.conf`.
 
 ## Enable the worker
 
-Creating the extension does not start anything. The worker belongs to the
-cluster and starts from `postgresql.conf`:
+The worker belongs to the cluster and starts from `postgresql.conf`.
+`CREATE EXTENSION` only adds SQL functions to a database and doesn't start the
+worker.
 
 ```mermaid
 flowchart LR
@@ -123,8 +120,8 @@ flowchart LR
 ```
 
 You need a device key, the Connect `authority` and `vpc`, and a policy file.
-`pg-connect-helper register` makes the first three
-([first connection](first-connection.md#2-register-the-database)). Then set:
+`pg-connect-helper register` [creates the first three](first-connection.md#2-register-the-database).
+Then add these settings:
 
 ```conf
 shared_preload_libraries = 'pg_connect'   # append to any existing list
@@ -167,7 +164,8 @@ SELECT stale, state, transport, listener_bound, address FROM pg_connect_stats();
 - `pg_connect_ready()` is true once the current helper has its address and
   serves it. For current tunnel health, check that `stale` is false,
   `listener_bound` is true and `state` is `up` or `fallback`.
-- Grant a monitoring role access to the two restricted functions.
+
+To let a monitoring role call the two restricted functions, grant it access:
 
 ```sql
 GRANT EXECUTE ON FUNCTION pg_connect_ready() TO monitoring;
@@ -194,19 +192,19 @@ log. [Operations](operations.md) explains them.
    sudo make PG_CONFIG=/usr/lib/postgresql/18/bin/pg_config with_llvm=no uninstall
    ```
 
-4. Remove the Connect objects that `register` made, if you no longer need the
-   device:
+4. If you no longer need the device, remove the Connect objects that `register`
+   created:
 
    ```sh
    datumctl delete connectnetworkbindings.connect.datumapis.com db1 -n default --project my-project
    datumctl delete connectors.connect.datumapis.com db1 -n default --project my-project
    ```
 
-5. Delete the key file, the policy file and the conf file you included.
+5. Delete the key file, the policy file, and the settings file that you included.
 
 `make clean` removes build output, including `helper/bin/pg-connect-helper`.
 
-## Next steps
+## What's next
 
-- [First connection](first-connection.md): register, admit a peer, connect.
-- [Authentication](authentication.md): `pg_hba.conf` rules per peer.
+- [First connection](first-connection.md): register the database, admit a peer, and connect.
+- [Authentication](authentication.md): write `pg_hba.conf` rules for each peer.

@@ -10,8 +10,8 @@ A peer passes two separate checks:
 2. **Login.** PostgreSQL authenticates the user as usual, with
    `pg_hba.conf` matching on that loopback address.
 
-Admission never replaces login. This guide covers the login side: passwords
-with SCRAM, and login with a Datum identity over OAuth.
+Admission never replaces login. This guide covers login: passwords with SCRAM, and
+a Datum identity over OAuth.
 
 ## Passwords with SCRAM, per peer
 
@@ -73,7 +73,7 @@ the issuer, audience and expiry. It returns the identity: the `email` claim, or
 
 ### Requirements
 
-- PostgreSQL 18 or newer, with `pg_connect_oauth.so` installed. `make` builds it
+- PostgreSQL 18 or later, with `pg_connect_oauth.so` installed. `make` builds it
   on 18+ ([installation](install.md#prerequisites)).
 - `pg_connect.enabled = on`. The worker starts the helper, and the helper does
   the checking. Login works whether or not the tunnel is up.
@@ -121,25 +121,25 @@ name. Create the roles with `CREATE ROLE alice LOGIN;`; they need no password.
 
 ### Clients
 
-The client needs libpq 18 or newer and a Datum access token. The lab test used
+The client needs libpq 18 or later and a Datum access token. The lab test used
 a small libpq program that hands a token to libpq through the
 `PQAUTHDATA_OAUTH_BEARER_TOKEN` hook ([test/oauth/client.c](../test/oauth/client.c)).
 The token came from `datumctl auth get-token`, written to a file with mode 0600
 and never printed.
 
 `psql` can also run the OAuth device flow itself if its libpq was built with
-OAuth support (Debian ships that as `libpq-oauth`). That path was not tested
+OAuth support (Debian ships that as `libpq-oauth`). That path hasn't been tested
 with Datum.
 
-### What happens on failure
+### Failure handling
 
-The validator fails closed and never hangs a login:
+The validator fails closed within a fixed timeout:
 
-- If the helper is missing, slow or answers badly, the login is refused within
+- If the helper is missing, slow, or sends a malformed reply, the login is refused within
   `oauth_timeout_ms`. The server log says `pg_connect_oauth: ... (failing closed)`.
 - A token the helper rejects is logged as
   `token rejected by the helper for role "alice": reason=<reason>`, for example
-  `bad_signature`, `audience_mismatch` or `expired`.
+  `bad_signature`, `audience_mismatch`, or `expired`.
 - An accepted token logs `oauth: accepted jti=<8 hex digits>`, a hash prefix of
   the token id. Tokens are never logged.
 

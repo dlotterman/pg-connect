@@ -7,6 +7,7 @@
 #   network, so it cannot join a gVPC).
 #   scripts/release/smoke.sh [release-output/<version>]
 set -euo pipefail
+# Searches of "podman logs" avoid grep -q: with pipefail, a broken pipe would hide a match.
 repo=$(cd "$(dirname "$0")/../.." && pwd)
 version=$(sed -n "s/^default_version = '\(.*\)'$/\1/p" "$repo/pg_connect.control")
 dir=${1:-$repo/release-output/$version}
@@ -15,7 +16,7 @@ fails=0
 for t in "$dir"/pg-connect-"$version"-pg*-linux-amd64.tar.gz; do
   n=$(basename "$t" | sed -E 's/.*-pg([0-9]+)-linux.*/\1/')
   c=pgc-release-smoke-pg$n
-  podman rm -f "$c" >/dev/null 2>&1 || true
+  podman rm -f -v "$c" >/dev/null 2>&1 || true
   podman run -d --name "$c" --network=none -e POSTGRES_PASSWORD=smoke -v "$t:/pkg.tar.gz:ro" docker.io/library/postgres:"$n" >/dev/null
   if podman exec -e N="$n" -e V="$version" "$c" bash -ec '
     for i in $(seq 120); do pg_isready -q -h 127.0.0.1 -U postgres && break; sleep 0.5; done; pg_isready -h 127.0.0.1 -U postgres
@@ -55,12 +56,12 @@ CONF
     want "select extversion from pg_extension where extname = '"'"'pg_connect'"'"'" "$V"
     want "select pg_connect_ready()" f
     want "show shared_preload_libraries" pg_connect
-  ' && for i in $(seq 40); do podman logs "$c" 2>&1 | grep -q "pg-connect-helper starting\" version=$version" && break; sleep 0.5; done \
-    && podman logs "$c" 2>&1 | grep -q "pg-connect-helper starting\" version=$version"; then
+  ' && for i in $(seq 40); do podman logs "$c" 2>&1 | grep "pg-connect-helper starting\" version=$version" >/dev/null && break; sleep 0.5; done \
+    && podman logs "$c" 2>&1 | grep "pg-connect-helper starting\" version=$version" >/dev/null; then
     echo "PASS  PostgreSQL $n: $(basename "$t")"
   else
     echo "FAIL  PostgreSQL $n: $(basename "$t")"; podman logs "$c" 2>&1 | tail -15; fails=$((fails+1))
   fi
-  podman rm -f -t 0 "$c" >/dev/null
+  podman rm -f -v -t 0 "$c" >/dev/null
 done
 exit $((fails > 0))

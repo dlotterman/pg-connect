@@ -2,27 +2,30 @@
 
 # pg-connect
 
-A PostgreSQL extension that puts a PostgreSQL server on a Datum gVPC through Datum Connect.
+pg-connect connects a PostgreSQL server to a private Datum network, with no
+sidecar to run.
 
-**[Documentation](docs/README.md)**
+**[Documentation](docs/README.md)** · **[Run it in a container](docs/container.md)** · **[Changelog](CHANGELOG.md)**
 
 ## Overview
 
-pg-connect makes a PostgreSQL server a device on a [Datum](https://www.datum.net/)
-gVPC. Datum Compute workloads and other joined devices reach it at a private
-IPv6 address with their normal PostgreSQL client. You run no sidecar process,
-and you need no TUN device and no root.
+pg-connect is a PostgreSQL extension that makes your database server a device on
+a [Datum](https://www.datum.net/) gVPC, a private network. Datum Compute workloads
+and other devices on the network reach the database at a private IPv6 address,
+using the PostgreSQL clients they already have. The database needs no public
+address and no inbound firewall rule.
 
-- **PostgreSQL-managed lifecycle.** A background worker starts, watches and stops the helper.
-- **Joins the gVPC in userspace.** The helper connects to Datum Connect (MASQUE CONNECT-IP) and runs its own TCP/IP stack on the device's address.
-- **Admission by source prefix.** Each matching policy rule selects the loopback address PostgreSQL sees. Use distinct addresses when `pg_hba.conf` must distinguish peers.
-- **SQL visibility.** Readiness and tunnel statistics come from SQL functions.
-
-**Status:** experimental. The supervisor is tested on PostgreSQL 15 to 19. End
-to end, it was tested on PostgreSQL 18 on Linux against Datum Connect in
-production on 2026-12-16. Login with a Datum identity (OAuth) needs PostgreSQL
-18 or newer, and is for labs only until Datum offers a per-database audience.
-pg-connect is not production ready and has no high availability.
+- **Managed by PostgreSQL.** A background worker starts, monitors, and stops the
+  tunnel with the server. There is no separate service to deploy.
+- **Unprivileged.** The tunnel and its TCP/IP stack run in userspace, as the
+  PostgreSQL OS user. They need no root access, TUN device, or kernel routes.
+- **Access control by network address.** A policy file decides which source
+  prefixes can connect, and maps each one to a loopback address that
+  `pg_hba.conf` can match.
+- **Standard PostgreSQL security.** TLS runs end to end between the client and
+  PostgreSQL, which still handles login and permissions.
+- **Observable from SQL.** SQL functions report readiness, tunnel health, and
+  traffic.
 
 ```mermaid
 flowchart LR
@@ -34,21 +37,46 @@ flowchart LR
   end
 ```
 
+## Project status
+
+pg-connect is experimental and isn't ready for production use. It has no
+high-availability support.
+
+| Area | Tested with |
+| --- | --- |
+| Extension and worker | PostgreSQL 15 to 19 on Linux amd64 |
+| Full path over Datum Connect | PostgreSQL 18 on Linux, against the production service on 2026-12-16 |
+| Container image | Builds and starts on PostgreSQL 15 to 19; full path on PostgreSQL 18 with a local test provider |
+| Login with a Datum identity (OAuth) | PostgreSQL 18, for labs only until Datum offers a [per-database audience](docs/authentication.md#datum-identity-login-with-oauth-postgresql-18-lab-only) |
+
 ## Quick start
 
-You need PostgreSQL 15 or newer with its server headers, a C compiler, Make,
-Go 1.27.4 or newer, and a Datum project with Connect enabled.
-[Installation](docs/install.md) has the details.
+These steps install pg-connect on an existing PostgreSQL 18 server. To start from
+the official PostgreSQL container image instead, see
+[Run in a container](docs/container.md).
 
-Build and install the extension and the helper:
+### Before you begin
+
+You need the following:
+
+- PostgreSQL 15 or later with its server headers, and [TLS turned on](docs/first-connection.md#3-give-postgresql-a-tls-certificate).
+- A C compiler, Make, and Go 1.27.4 or later.
+- A Datum project with Connect enabled, and a
+  [Connect gateway](docs/first-connection.md#1-what-you-need-in-datum) for its network.
+- `datumctl`, logged in to the project as the PostgreSQL OS user.
+
+For the full list, see [Installation](docs/install.md#prerequisites).
+
+### 1. Build and install
 
 ```sh
 make PG_CONFIG=/usr/lib/postgresql/18/bin/pg_config with_llvm=no
 sudo make PG_CONFIG=/usr/lib/postgresql/18/bin/pg_config with_llvm=no install
 ```
 
-Register the database as a Connect device. Run this once, as the PostgreSQL OS
-user, with `datumctl` on the `PATH` and logged in to the project:
+### 2. Register the database
+
+As the PostgreSQL OS user, run `register` once:
 
 ```sh
 /usr/lib/postgresql/18/bin/pg-connect-helper register --project my-project --name db1 \
@@ -56,31 +84,34 @@ user, with `datumctl` on the `PATH` and logged in to the project:
     --conf-out /etc/postgresql/pg-connect.conf --dns-name db1
 ```
 
-It creates the device key, publishes `db1.datum.internal` in the network's
-private DNS, writes `key_file`, `authority` and `vpc` to the conf
-file, and prints the device's address and the network's routes. The project's
-network needs a Connect gateway; [first connection](docs/first-connection.md#1-what-you-need-in-datum)
-explains how to create one.
+The command creates the device key, writes the connection settings to
+`pg-connect.conf`, and publishes `db1.datum.internal` in the network's private
+DNS. It then prints the device's address and the network's routes.
 
-Admit peers in a policy file, one `<prefix> <loopback source>` per line. The
-rule below admits the whole network. Every workload on it then shares one
-`pg_hba.conf` identity, `127.0.1.17`, and one allowance of
-`max_connections_per_peer` (8) sessions. Narrow it once you know your peers'
-prefixes ([which addresses peers use](docs/first-connection.md#4-admit-peers-in-the-policy-file)).
+### 3. Admit peers
+
+Each line of the policy file maps a source prefix to a loopback address. To admit
+the whole network, use the first route that `register` printed:
 
 ```sh
 echo 'fd12:3456:789a::/48 127.0.1.17' | sudo -u postgres tee /etc/postgresql/pg-connect.policy
 ```
 
-In `pg_hba.conf`, require TLS for that source and reject other addresses in
-`127.0.1.0/24`. Put these lines before any broader rule that could match.
+In `pg_hba.conf`, before any broader rule, require TLS and a password for that
+address:
 
 ```conf
 hostssl all all 127.0.1.17/32 scram-sha-256
 host    all all 127.0.1.0/24  reject
 ```
 
-Enable the cluster worker in `postgresql.conf` and restart PostgreSQL.
+Peers that match the same policy line share one `pg_hba.conf` identity and one
+limit of 8 sessions (`max_connections_per_peer`). After you know your peers'
+addresses, [narrow the policy](docs/first-connection.md#4-admit-peers-in-the-policy-file).
+
+### 4. Turn on the worker
+
+Add these settings to `postgresql.conf`, and then restart PostgreSQL:
 
 ```conf
 shared_preload_libraries = 'pg_connect'   # append to any existing list
@@ -90,61 +121,41 @@ pg_connect.helper_path = '/usr/lib/postgresql/18/bin/pg-connect-helper'
 pg_connect.policy_file = '/etc/postgresql/pg-connect.policy'
 ```
 
-As a database superuser, install the SQL functions in the database you use
-for monitoring.
+### 5. Check the tunnel
+
+The worker starts from `postgresql.conf`. The extension adds the SQL functions
+that report on it. As a superuser, create the extension in the database that you
+use for monitoring:
 
 ```sql
 CREATE EXTENSION pg_connect;
-SELECT pg_connect_ready();  -- t once the helper is on the gVPC
-```
-
-`pg_connect_ready()` reports startup and stays true while the helper
-reconnects. To check the tunnel right now, use:
-
-```sql
 SELECT coalesce(pg_connect_ready() AND NOT stale AND listener_bound
                 AND state IN ('up', 'fallback'), false) AS tunnel_healthy
 FROM pg_connect_stats();
 ```
 
-That is the server's own view. An authenticated `SELECT 1` from a peer proves
-reachability end to end.
+When `tunnel_healthy` is `t`, the database is on the network. If it stays `f`,
+see [Troubleshooting](docs/first-connection.md#9-troubleshooting).
 
-`CREATE EXTENSION` only adds the SQL functions. The settings start the worker.
-PostgreSQL must already have TLS set up (`ssl = on`).
+### 6. Connect
 
-## Connect from a Datum workload
-
-A workload on the same network connects with any PostgreSQL client, by the
-name `register` published:
+From a workload on the same network, use any PostgreSQL client:
 
 ```sh
 psql "host=db1.datum.internal dbname=app user=app sslmode=verify-full sslrootcert=ca.crt"
 ```
 
-The server certificate must name `db1.datum.internal`. Without `--dns-name`,
-use the device address instead, either in the certificate or with `hostaddr`.
-[First connection](docs/first-connection.md) shows a complete Compute
-workload, and how to connect from another machine.
+The server certificate must name `db1.datum.internal`.
+[First connection](docs/first-connection.md) covers certificates, a complete
+Compute workload, and connecting from another machine.
 
-## See it from SQL
+## Monitor from SQL
 
-`pg_connect_stats()` shows what the helper is doing. This sample is a real one,
-with some columns left out. It comes from the local end-to-end test
-(`test/e2e/run.sh`, PostgreSQL 18, against a local test provider rather than
-Datum Connect), on 2026-12-16:
-
-```sql
-SELECT generation, observed_at, stale, state, transport, address,
-       sessions_open, sessions_accepted, refused_no_policy,
-       bytes_peer_to_backend, bytes_backend_to_peer,
-       policy_generation, setup_latency_ms
-FROM pg_connect_stats();
-```
+`pg_connect_stats()` returns one row that describes the running helper. This
+abridged sample is from the local end-to-end test on PostgreSQL 18:
 
 ```text
 -[ RECORD 1 ]---------+------------------------------
-generation            | 13505890000
 observed_at           | 2026-12-16 20:08:36.290929+00
 stale                 | f
 state                 | up
@@ -155,55 +166,58 @@ sessions_accepted     | 3
 refused_no_policy     | 1
 bytes_peer_to_backend | 6061
 bytes_backend_to_peer | 4310
-policy_generation     | 2
 setup_latency_ms      | 113
 ```
 
-The tunnel is up over HTTP/3 on the device address. Three sessions were
-accepted and one peer with no policy rule was refused. `sessions_accepted`
-counts connections, not logins: one of the three was then rejected by
-`pg_hba.conf`. The policy was reloaded once. [Operations](docs/operations.md)
+The tunnel is up over HTTP/3. The helper accepted three connections and refused
+one peer that matched no policy rule. [Operations](docs/operations.md#check-the-server)
 describes every column.
 
 ## How it works
 
-The helper joins the gVPC through Datum Connect and runs a userspace TCP/IP
-stack on the device's IPv6 address. When a peer opens a connection, the helper
-checks the peer's source address against the policy file before it answers.
-For an admitted peer, it connects to PostgreSQL on loopback from the source
-address that the policy names.
+The worker launches a helper process, which joins the gVPC through Datum Connect
+and runs a userspace TCP/IP stack on the device's IPv6 address. When a peer
+connects, the helper checks its source address against the policy before it
+answers. For an admitted peer, the helper opens a loopback connection to
+PostgreSQL from the address that the policy names.
 
-Admission and login are separate checks. PostgreSQL still does TLS, login and
-permissions. See [architecture](docs/architecture.md).
+Admission and login are separate checks: the helper decides who can reach
+PostgreSQL, and PostgreSQL decides who can log in.
+[Architecture](docs/architecture.md) describes the design and its trust
+boundaries.
 
 ## Documentation
 
-| Guide | What it covers |
+| Guide | Contents |
 | --- | --- |
-| [Installation](docs/install.md) | Build, install, enable, check readiness, uninstall |
-| [First connection](docs/first-connection.md) | From a Datum project to a working `psql`, from a workload or another machine |
-| [Configuration](docs/configuration.md) | Every setting, `register`, and what happens when the helper or a peer goes away |
-| [Authentication](docs/authentication.md) | `pg_hba.conf` per peer, SCRAM, and Datum identity login (lab only) |
-| [Operations](docs/operations.md) | Readiness, statistics, exit codes, policy reload, key rotation, revocation |
-| [Architecture](docs/architecture.md) | Processes, data path, credentials and trust boundaries |
+| [Installation](docs/install.md) | Build, install, upgrade, and uninstall |
+| [Run in a container](docs/container.md) | Build an image from the official PostgreSQL image, and run it |
+| [First connection](docs/first-connection.md) | Go from a Datum project to a working `psql` session |
+| [Configuration](docs/configuration.md) | Every setting and `register` option |
+| [Authentication](docs/authentication.md) | Set login rules for each peer, with SCRAM or a Datum identity |
+| [Operations](docs/operations.md) | Monitor, change the policy, rotate keys, and cut off a peer |
+| [Architecture](docs/architecture.md) | Processes, data path, credentials, and trust boundaries |
 
-The [documentation index](docs/README.md) lists everything, including the
-helper contract and the [research notes](docs/research/README.md).
+The [documentation index](docs/README.md) also lists the helper contract and the
+research notes.
 
 ## Contributing
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) and the [test guide](test/README.md).
+Contributions are welcome. Start with [CONTRIBUTING.md](CONTRIBUTING.md) and the
+[test guide](test/README.md).
 
 ## License
 
-[Unlicense](LICENSE), with these exceptions, which keep their own terms:
+pg-connect is released under the [Unlicense](LICENSE). The following parts keep
+their own terms:
 
 - `helper/internal/netstack/tun.go` is adapted from wireguard-go (MIT,
   [`LICENSE.wireguard-go`](helper/internal/netstack/LICENSE.wireguard-go)).
-- `helper/patches/` changes connect-go's test provider (Apache-2.0); it is
-  applied to test builds only.
+- `helper/patches/` modifies connect-go's test provider (Apache-2.0) and applies
+  to test builds only.
 - The Datum and PostgreSQL marks in the header art belong to their owners
   ([artwork sources](docs/assets/README.md)).
 
-The Go modules the helper uses keep their licenses (Apache-2.0, MIT and
-BSD-3-Clause). Release tarballs carry their texts in `THIRD_PARTY_LICENSES`.
+The Go modules that the helper links keep their own licenses (Apache-2.0, MIT, and
+BSD-3-Clause). Release tarballs and container images include the license texts in
+`THIRD_PARTY_LICENSES`.

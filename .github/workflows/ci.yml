@@ -89,3 +89,18 @@ jobs:
         with:
           name: e2e
           path: test/e2e/work
+      - name: The same test in the image that the Containerfile builds
+        run: |
+          podman build -q -f Containerfile -t localhost/pgc-container-pg18 .
+          IMG=localhost/pgc-container-pg18 test/e2e/run.sh
+
+  container:
+    name: container image on PostgreSQL 15 to 19
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build the Containerfile and follow docs/container.md
+        run: test/container/run.sh 15 16 17 18 19

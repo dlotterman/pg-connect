@@ -2,7 +2,7 @@
 
 The PostgreSQL [worker](../src/pg_connect.c) starts and supervises the
 [Go helper](../helper/cmd/pg-connect-helper/serve.go). Both sides must agree
-on the launch word `pgc-supervised-v1`, the exit codes and the status packet
+on the launch word `pgc-supervised-v1`, the exit codes, and the status packet
 `PGCS0001`. These identifiers are independent of the package version.
 
 For a startup failure, check [launch](#1-launch) and [exit codes](#4-exit-codes).
@@ -34,7 +34,7 @@ The supervisor launches the helper with this argument list.
 - The worker passes `pgc-supervised-v1` as the first argument. An unknown
   launch word causes exit 2 without a write to fd 3. The other supported
   [modes](../helper/README.md#choose-a-mode) run outside the supervisor.
-- An unknown flag, missing value or invalid value: exit 2.
+- An unknown flag, missing value, or invalid value: exit 2.
 - fd 3 must be a `SOCK_DGRAM` socket; the helper sets `FD_CLOEXEC` on it.
 
 ### Flags
@@ -73,10 +73,10 @@ The worker and helper validate inputs at different times.
 | Stage | Checks | Failure |
 | --- | --- | --- |
 | Library initialization | Raw PostgreSQL settings, plus required combinations when enabled | PostgreSQL startup fails |
-| Worker before each fork | Executable checks above. Data files must have absolute paths, be regular files owned by the server user and be smaller than 64 KiB. Keys and grants require mode `0600`. | Log `start_refused` and retry |
-| Helper before `S` | Open each data file with `O_NOFOLLOW`, check the descriptor and validate the contents. Refuse group- or world-writable policies and CA bundles. | Exit 2 for invalid inputs |
+| Worker before each fork | Executable checks above. Data files must have absolute paths, be regular files owned by the server user, and be smaller than 64 KiB. Keys and grants require mode `0600`. | Log `start_refused` and retry |
+| Helper before `S` | Open each data file with `O_NOFOLLOW`, check the descriptor, and validate the contents. Refuse group- or world-writable policies and CA bundles. | Exit 2 for invalid inputs |
 
-Data files include the key or grant, policy and both CA bundles. The helper
+Data files include the key or grant, policy, and both CA bundles. The helper
 accepts up to and including 64 KiB when run directly. The worker's stricter
 limit applies to supervised startup. Both reject a symlink in the final
 path component.
@@ -159,7 +159,7 @@ uses `waitid(WNOWAIT)` to check that the child is alive before accepting
 | SIGINT | Restart the helper (new generation) | n/a |
 
 After draining, the helper shares up to 1.5 seconds of cleanup time across
-the tunnel, outstanding handshakes and optional OAuth server. Closing the
+the tunnel, outstanding handshakes, and optional OAuth server. Closing the
 device interrupts pending handshakes and blocked packet writes. The helper
 attempts a final status update before exiting.
 
@@ -175,7 +175,7 @@ attempts a final status update before exiting.
 | 5 | Own netstack died | Restart with backoff |
 | 6 | SDK client ended unexpectedly | Restart with backoff |
 
-**Restart delay.** Wait 1, 2, 4, 8, 16 and then 30 seconds. Reset the delay
+**Restart delay.** Wait 1, 2, 4, 8, 16, and then 30 seconds. Reset the delay
 after the helper stays alive for 60 seconds.
 
 **Session replacement.** Two helpers using the same credential can repeatedly
@@ -327,7 +327,7 @@ One request per connection, one line of JSON each way (`\n`-terminated, UTF-8):
   missing_identity_claim email_not_verified bad_request request_too_large busy
   internal_error`.
 
-### 7.4 Failure behaviour (validator)
+### 7.4 Failure behavior (validator)
 
 The validator fails closed. One deadline,
 `pg_connect.oauth_timeout_ms` (default 2000, 50..60000), covers connect, send
