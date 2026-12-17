@@ -23,6 +23,20 @@ first. Then run the format, vet, and race checks from the repository root.
 helper/scripts/test.sh
 ```
 
+## What CI runs
+
+On each pull request and each push to `main`, GitHub Actions runs the quick checks,
+the helper tests, and the supervisor, container, and end-to-end tests on PostgreSQL 19
+only. Before you merge a change to the extension, the `Containerfile`, or the
+supported versions, test the other major versions too. Either run the scripts on this
+page locally, or start the full matrix on GitHub:
+
+```sh
+gh workflow run ci.yml --ref BRANCH -f all_majors=true
+```
+
+Release tags always build and install-test the tarballs for PostgreSQL 15 to 19.
+
 ## PostgreSQL regression test
 
 PostgreSQL compares `pgxs/sql/package.sql` with `pgxs/expected/package.out`.
@@ -48,8 +62,8 @@ It builds the images `localhost/pgc-sup-pg<N>` on first use. See
 
 ## End to end, local
 
-These run the real extension supervising the real helper in PostgreSQL 18,
-against a local test provider (connect-go's `masquetest`, patched). No Datum
+These run the real extension supervising the real helper in PostgreSQL 18
+(for `e2e/run.sh`, set `PG_MAJOR` to choose another major version), against a local test provider (connect-go's `masquetest`, patched). No Datum
 account is needed. Build first with `helper/fetch-deps.sh && helper/scripts/build.sh`.
 
 | Script | What it checks |
@@ -101,12 +115,12 @@ test/container/run.sh 15 16 17 18 19   # every supported major version
 
 The test builds the [Containerfile](../Containerfile) and follows
 [Run in a container](../docs/container.md), up to the start of the helper. It
-leaves the images `localhost/pgc-container-pg<N>`. To test the tunnel in the
-PostgreSQL 18 image, build the helper and harness, and then run the end-to-end
-suite against it:
+leaves the images `localhost/pgc-container-pg<N>`. To test the tunnel in one of
+these images, build the helper and harness, and then run the end-to-end suite
+against it:
 
 ```sh
-IMG=localhost/pgc-container-pg18 test/e2e/run.sh
+PG_MAJOR=19 IMG=localhost/pgc-container-pg19 test/e2e/run.sh
 ```
 
 ## Release tarballs

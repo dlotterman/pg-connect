@@ -2,7 +2,8 @@ name: Release
 
 # Push a tag v<version> to build, test, and attest the tarballs, and to draft a GitHub
 # release that holds them. A person publishes the draft. See docs/releases.md.
-# Pull requests that change the release files, and manual runs, only build and test.
+# Pull requests that change the release files, and manual runs, only build and test. Pull
+# requests cover PostgreSQL 19 only; tags and manual runs cover every major version.
 on:
   push:
     tags: ["v*"]
@@ -36,7 +37,7 @@ jobs:
             exit 1
           fi
           scripts/release/notes.sh "$version"
-      - run: scripts/release/build.sh
+      - run: scripts/release/build.sh ${{ github.event_name == 'pull_request' && '19' || '' }}
       - name: Install each tarball into a clean PostgreSQL image
         run: |
           scripts/release/smoke.sh
