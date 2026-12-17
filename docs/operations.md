@@ -2,10 +2,9 @@
 
 [Documentation](README.md) · [Project overview](../README.md)
 
-This guide covers checking a running server, what the supervisor does when the
-helper exits, changing the policy, rotating the key, cutting off a peer, and
-the Connect behaviour you may run into. Keep keys, tokens and passwords out of
-incident notes.
+This guide shows you how to check a running server, interpret logs and exit codes,
+change the policy, rotate the key, and cut off a peer. It also lists known Connect
+behavior. Keep keys, tokens, and passwords out of incident notes.
 
 ## Check the server
 
@@ -96,8 +95,9 @@ The backoff is 1, 2, 4, 8, 16, then 30 seconds, reset after 60 seconds alive.
 
 **Parking.** After exit 4 the worker logs
 `lifecycle event=parked reason=session_replaced` at WARNING and does not
-restart. `pg_connect_ready()` stays false. Restarting would take the session
-back, and the two clients would take it from each other forever. To resume:
+restart the helper. `pg_connect_ready()` stays false. If the worker restarted the
+helper, the two clients would take the session from each other indefinitely. To
+resume:
 
 1. Find and stop the other client that uses this key. Each key may have only
    one session.
@@ -111,8 +111,8 @@ tunnelled sessions:
 sudo kill -INT "$(pgrep -f 'pg_connect supervisor')"
 ```
 
-Do not kill the worker itself with SIGKILL. The postmaster treats that as a
-crash and restarts the whole cluster.
+Don't send SIGKILL to the worker. The postmaster treats that as a crash and
+restarts the whole cluster.
 
 ## Change the policy
 
@@ -167,9 +167,9 @@ Connector, so plan a short outage.
    `hostaddr`.
 5. Delete the old key file.
 
-This sequence was not tested as a whole. Its parts were: on 2026-12-16,
-`register` recreated a deleted Connector (with the same key), and the binding
-kept its address.
+The full sequence hasn't been tested with a new key. In a test on 2026-12-16 with
+the same key, `register` recreated a deleted Connector and the binding kept its
+address.
 
 To move to a new device instead, register with a new `--name`. That gives a new
 address, and you can switch clients over before you delete the old device.
@@ -204,9 +204,9 @@ tunnel, exits with code 3, and is restarted every 30 seconds while Connect
 refuses the key. When the Connector is back, the next start succeeds without
 any action. In one test that took one backoff step.
 
-## Known Connect behaviour
+## Known Connect behavior
 
-Seen in production on 2026-12-16. Causes are not known.
+These observations are from production on 2026-12-16. The causes aren't known.
 
 - **A new binding can get no status for many minutes.** `register` logs this
   after 90 seconds and keeps waiting until `--timeout`. Deleting and recreating
@@ -225,4 +225,4 @@ Seen in production on 2026-12-16. Causes are not known.
   do (`<instance>.instances.datum.internal`). `register --dns-name` publishes
   one for the database. Record changes resolved within seconds in tests.
 
-[What we learned running against Datum Connect](research/connect-findings.md) has the measurements.
+For the measurements, see [Findings from Datum Connect](research/connect-findings.md).

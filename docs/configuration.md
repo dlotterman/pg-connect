@@ -1,7 +1,10 @@
-# pg_connect configuration
+# Configuration
 
-Set these values in `postgresql.conf` and restart PostgreSQL. Append
-`pg_connect` to any existing list in `shared_preload_libraries`. Only a
+[Documentation](README.md) · [Project overview](../README.md)
+
+This page is the reference for the `pg_connect.*` settings and the `register`
+command. Set the values in `postgresql.conf`, and then restart PostgreSQL. If
+`shared_preload_libraries` already has a list, append `pg_connect` to it. Only a
 superuser can change these settings.
 
 ```conf
@@ -14,7 +17,7 @@ pg_connect.key_file = '/var/lib/postgresql/pg-connect.key'   # or grant_file
 pg_connect.policy_file = '/etc/postgresql/pg-connect.policy'
 ```
 
-## Getting `authority`, `vpc` and the key: `pg-connect-helper register`
+## Getting `authority`, `vpc`, and the key: `pg-connect-helper register`
 
 Run this as the PostgreSQL OS user with `datumctl` logged in to the project.
 Choose separate paths for the private key and the configuration file. The
@@ -26,7 +29,7 @@ pg-connect-helper register --project my-project --name db1 \
     --conf-out /etc/postgresql/pg-connect.conf
 ```
 
-Registration proceeds in six steps.
+Registration does the following:
 
 1. Load the device key or create an Ed25519 seed in a mode `0600` file.
 2. Select the network's only `managed-network-v1` gateway. Use
@@ -42,12 +45,12 @@ Registration proceeds in six steps.
    `db1.datum.internal` in the network's private zone. The record set is
    `pg-connect-<name>` with a 30-second TTL. Registration refuses a name
    another record set already publishes.
-6. Write `key_file`, `authority` and `vpc` to `--conf-out` by atomic rename,
+6. Write `key_file`, `authority`, and `vpc` to `--conf-out` by atomic rename,
    or print them to stdout if you omit the flag. Include the file from
    `postgresql.conf`. The `Ready` line on stderr gives the device address.
 
 The default timeout for registration is 5 minutes. If a new gateway needs
-more time, try `--timeout 15m`. After 90 seconds without binding status the
+more time, try `--timeout 15m`. After 90 seconds without binding status, the
 helper logs a warning and keeps waiting. Use `--datumctl PATH` to select a
 specific CLI binary.
 
@@ -95,44 +98,51 @@ accept PostgreSQL units (`3s`). On shutdown the supervisor sends SIGTERM and wai
 
 ## When the helper exits
 
-While PostgreSQL is running, the worker retries after 1, 2, 4, 8, 16 and
-then 30 seconds. After 60 seconds of helper uptime the delay resets to 1 second.
+While PostgreSQL is running, the worker retries after 1, 2, 4, 8, 16, and then
+every 30 seconds. After 60 seconds of helper uptime, the delay resets to 1 second.
 
 Exit 4 means another client took the session with the same credential.
 The supervisor then **parks** and logs
 `lifecycle event=parked reason=session_replaced` at WARNING.
 `pg_connect_ready()` stays false. Stop the other client, then run
 `SELECT pg_reload_conf()` (logs `event=unparked`), send SIGINT to the
-`pg_connect supervisor` process, or restart the server. Restarting
-automatically would take the session back and the two would flap forever.
+`pg_connect supervisor` process, or restart the server. The worker doesn't restart
+the helper automatically, because the two clients would then take the session from
+each other indefinitely.
 
 ### When a peer disappears
 
-When a client is revoked, or its host or tunnel dies, the server's own tunnel stays
-up, so the helper gets no signal except silence. It detects a vanished peer with
-TCP keepalive on each tunnel connection: probes start after `keepalive_ms` of
-idleness, every `keepalive_ms`, and 3 unanswered probes end the connection. The same
-bound, 4 × `keepalive_ms`, applies as a TCP user timeout to data the peer stops
-acknowledging, so a busy session (a backend streaming rows) ends as quickly as an
-idle one. Without it, the user timeout would be the full retransmission backoff.
-With the default of 5 s, the backend of a vanished peer ends at most about 20 s
-after the peer's last packet. Connect itself took between 4 and 57 s to cut off a
-revoked client (measured 2026-12-16), so that usually dominates.
+When a client is revoked, or its host or tunnel fails, the server's own tunnel stays
+up and the helper receives no notification. It detects the missing peer with two
+timers on each tunnel connection:
 
-Also set `client_connection_check_interval = 1000` on the server, so that a backend
-that is busy in a query notices the closed connection, and have clients use
-`keepalives_idle=3 keepalives_interval=2 keepalives_count=3 tcp_user_timeout=10000`.
+- **Idle sessions: TCP keepalive.** Probes start after `keepalive_ms` of inactivity
+  and repeat every `keepalive_ms`. Three unanswered probes end the connection.
+- **Busy sessions: TCP user timeout.** If the peer stops acknowledging data for
+  4 × `keepalive_ms`, the connection ends.
+
+With the default of 5 seconds, the backend of a missing peer ends at most about 20
+seconds after the peer's last packet. Connect took between 4 and 57 seconds to cut
+off a revoked client (measured 2026-12-16), so the total time usually depends on
+Connect.
+
+Also configure both ends to detect a lost connection:
+
+- On the server, set `client_connection_check_interval = 1000`, so that a backend
+  that is busy in a query notices the closed connection.
+- On clients, set
+  `keepalives_idle=3 keepalives_interval=2 keepalives_count=3 tcp_user_timeout=10000`.
 
 ## Checks at every helper start
 
 Before forking, the worker checks the executable and the files below.
-If a check fails, it logs `event=start_refused`, skips the launch and retries
+If a check fails, it logs `event=start_refused`, skips the launch, and retries
 with the [usual backoff](#when-the-helper-exits).
 
 - `helper_path` must point to an executable regular file owned by root or
   the server user. It must have no group or world write permission, setuid
   or setgid bit, or Linux file capabilities.
-- The policy, key, grant and CA files (including `oauth_ca_file`) must be
+- The policy, key, grant, and CA files (including `oauth_ca_file`) must be
   regular files owned by the server user and smaller than 64 KiB. The last
   path component cannot be a symlink. Keys and grants require mode `0600`.
 
@@ -140,17 +150,18 @@ After launch, the helper opens and validates the files. It also rejects
 group- or world-writable policy and CA files. A startup validation error
 here gives `helper_exit` with code 2. PostgreSQL stays running in both cases.
 
-## SQL
+## SQL functions
 
 `pg_connect_ready()` is true once the current helper generation sent `S` then `R`.
-`pg_connect_stats()` returns one row of the latest validated statistics; every column
-except `stale` is NULL without a current-generation sample. `stale` is true when no
-packet arrived for more than 3 s (the last values stay visible). Both functions are
-revoked from PUBLIC. Dropping the extension does not stop the worker.
+`pg_connect_stats()` returns one row with the latest valid statistics. Until the
+current generation sends a sample, every column except `stale` is NULL. `stale` is
+true when no packet has arrived for more than 3 seconds, and the last values stay
+visible. Only superusers can call both functions until you grant access. Dropping
+the extension doesn't stop the worker.
 
 ## Datum identity login (PostgreSQL 18+)
 
-`make` builds a second module, `pg_connect_oauth.so`, when `pg_config --version` is 18 or newer
+`make` builds a second module, `pg_connect_oauth.so`, when `pg_config --version` is 18 or later
 (it needs `libkrb5-dev` / `krb5-devel` because `libpq/oauth.h` includes `gssapi.h`; `make PG_OAUTH=no`
 skips it, and 15-17 never build it). It is an OAuth *validator*: it hands the bearer token to the
 helper, which verifies it (JWKS, signature, issuer, audience, expiry) and returns the identity. The
@@ -177,7 +188,7 @@ datum  alice@example.com  alice
 - **The audience must be dedicated to this database.** Datum's `datumctl` tokens carry `datumctl`'s own client
   id in `aud`. Do **not** put that value in `oauth_audience` in production: any `datumctl` token (which also
   controls its owner's Datum account) could then log in. Treat such a setup as a lab only.
-- The audience is required with an issuer; `oauth_audience`, `oauth_identity_claim` and `oauth_ca_file`
+- The audience is required with an issuer; `oauth_audience`, `oauth_identity_claim`, and `oauth_ca_file`
   without an issuer stop the server. They take effect only with `pg_connect.enabled = on` (the supervisor
   starts the helper's verifier; it works whether or not the tunnel is up). `oauth_socket` and
   `oauth_timeout_ms` are also read by the validator when `pg_connect` is not preloaded (plain placeholders).
@@ -186,11 +197,11 @@ datum  alice@example.com  alice
   start with a message naming `pg_connect.oauth_socket`; set a short absolute path. The helper creates the
   socket with mode 0600 and answers only its own uid; the validator sends a token only to a listener of the
   server's own uid.
-- **Fail closed, never hang.** If the helper is missing, refusing, slow or sends a malformed reply, the login
+- **Fail closed, never hang.** If the helper is missing, refusing, slow, or sends a malformed reply, the login
   is refused within `oauth_timeout_ms` and the log shows `pg_connect_oauth: ... (failing closed)`. Rejections
   log `token rejected by the helper for role "r": reason=<reason>`; tokens are never logged.
-- The helper fetches the issuer's discovery document and JWKS over the **host** network, honouring `HTTPS_PROXY`
-  and `NO_PROXY` of the helper's environment (nothing is configured by pg_connect). `oauth_ca_file` replaces
+- The helper fetches the issuer's discovery document and JWKS over the **host** network. It uses `HTTPS_PROXY`
+  and `NO_PROXY` from its environment, which pg_connect doesn't set. `oauth_ca_file` replaces
   the system roots for that TLS (test or private issuers).
 - Only RS256 and ES256 JWTs are accepted. `email` identities with `email_verified: false` are refused.
 - Not available: OAuth counters in `pg_connect_stats()` (the `PGCS0001` packet is unchanged); the helper logs

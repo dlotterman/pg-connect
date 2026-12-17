@@ -1,34 +1,39 @@
 # Releases
 
-pg-connect ships as one tarball per PostgreSQL major, for Linux amd64. Each
-holds the extension built for that major and the same static helper binary.
-Releases are not signed yet; check the SHA-256 sums.
+[Documentation](README.md) · [Project overview](../README.md)
+
+Each release has one tarball per PostgreSQL major version, for Linux amd64. A
+tarball contains the extension built for that version and the static helper binary,
+which is the same in every tarball. Published tarballs are on the
+[GitHub releases page](https://github.com/dlotterman/pg-connect/releases). They
+aren't signed, so verify the SHA-256 checksums.
 
 ## What a tarball holds
 
 `pg-connect-<version>-pg<N>-linux-amd64.tar.gz`:
 
-| Path | What |
+| Path | Contents |
 | --- | --- |
 | `bin/pg-connect-helper` | The helper: a static Go binary, no libc dependency |
 | `lib/pg_connect.so` | The extension module |
-| `lib/pg_connect_oauth.so` | The OAuth validator module (PostgreSQL 18 and newer only) |
+| `lib/pg_connect_oauth.so` | The OAuth validator module (PostgreSQL 18 and later only) |
 | `extension/` | `pg_connect.control` and SQL scripts for installation and upgrades |
 | `INSTALL` | Where to copy the files |
 | `MANIFEST` | Version, commit, PostgreSQL and toolchain versions, and the SHA-256 of every file |
 | `LICENSE` | The Unlicense |
 | `THIRD_PARTY_LICENSES` | The license texts of the Go runtime and the Go modules linked into the helper (Apache-2.0, MIT, BSD-3-Clause), generated from the binary's build information |
 
-The modules are built against the PGDG packages on Debian 13 (glibc 2.41). They
-need that glibc or newer. On other systems, build from source
-([installation](install.md)).
+The modules are built against the PGDG packages on Debian 13 and need glibc 2.41 or
+later. On other systems, [build from source](install.md).
 
 ## Install from a tarball
 
+Replace the version and PostgreSQL major version with your own:
+
 ```sh
 sha256sum -c SHA256SUMS --ignore-missing
-tar -xzf pg-connect-0.1.0-pg18-linux-amd64.tar.gz
-cd pg-connect-0.1.0-pg18-linux-amd64
+tar -xzf pg-connect-0.1.2-pg18-linux-amd64.tar.gz
+cd pg-connect-0.1.2-pg18-linux-amd64
 PG_CONFIG=/usr/lib/postgresql/18/bin/pg_config
 sudo install -m 0755 bin/pg-connect-helper "$($PG_CONFIG --bindir)/"
 sudo install -m 0755 lib/*.so "$($PG_CONFIG --pkglibdir)/"
@@ -53,10 +58,9 @@ ignores them. For a local build, set `ALLOW_DIRTY=1`. The manifest records
 `dirty=yes` if the tree has changes. The tarball includes only the SQL scripts
 that PGXS installs from the Makefile's `DATA` list.
 
-The script checks that the versions agree, builds the
-helper once in the pinned Go container, and builds the extension in the
-`localhost/pgc-sup-pg<N>` image for each major. Output goes to
-`release-output/<version>/` with a `SHA256SUMS` file.
+The script checks that the versions agree, builds the helper once in the pinned Go
+container, and builds the extension in the `localhost/pgc-sup-pg<N>` image for each
+major version. Output goes to `release-output/<version>/` with a `SHA256SUMS` file.
 
 `smoke.sh` installs each tarball into the official `postgres:N` image, which has
 no compiler or headers. It checks that the modules load, `CREATE EXTENSION`

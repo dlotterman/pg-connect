@@ -3,15 +3,17 @@
 # PostgreSQL 18, against the test-only masquetest harness. Local only; no Datum provider.
 #   prerequisites: helper/scripts/build.sh (helper/bin), image localhost/pgc-sup-pg18
 #   (test/supervisor/run_matrix.sh builds it). Output: test/e2e/work/e2e.out (gitignored).
+# IMG selects another image. If it already holds pg-connect, as images built from the
+# Containerfile do, the test uses the installed extension and helper.
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 W="$ROOT/test/e2e/work"; mkdir -p "$W"; rm -f "$W"/info "$W"/grant.json "$W"/provider-ca.pem
 exec > >(tee "$W/e2e.out") 2>&1
-PG=pgc-e2e-pg HARNESS=pgc-e2e-harness IMG=localhost/pgc-sup-pg18:oauth GOIMG=docker.io/library/golang:1.27-bookworm
+PG=pgc-e2e-pg HARNESS=pgc-e2e-harness IMG=${IMG:-localhost/pgc-sup-pg18:oauth} GOIMG=docker.io/library/golang:1.27-bookworm
 export PGPASSWORD=e2e
 fails=0
 check() { if eval "$2"; then echo "PASS  $1"; else echo "FAIL  $1"; fails=$((fails+1)); fi; }
-down() { podman rm -f -t 5 $PG >/dev/null 2>&1 || true; podman rm -f -t 0 $HARNESS >/dev/null 2>&1 || true; }
+down() { podman rm -f -v -t 5 $PG >/dev/null 2>&1 || true; podman rm -f -v -t 0 $HARNESS >/dev/null 2>&1 || true; }
 trap down EXIT
 sql() { podman exec $PG psql -X -qAt -U postgres -c "$1"; }
 plog() { podman logs $PG > "$W/pg.log" 2>&1 || true; cat "$W/pg.log"; }
@@ -29,14 +31,14 @@ for i in $(seq 100); do [ -s "$W/info" ] && break; sleep 0.1; done
 AUTH=$(sed -n 's/^authority=//p' "$W/info"); VPC=$(sed -n 's/^vpc=//p' "$W/info")
 printf 'fd20:0:ff:a::/64 127.0.1.17\nfd20:0:ff:b::/64 127.0.1.18\n' > "$W/policy"
 
-echo "== start PostgreSQL 18, build and install pg_connect and the helper"
+echo "== start PostgreSQL 18 ($IMG) with pg_connect and the helper"
 podman run -d --name $PG --network container:$HARNESS -e POSTGRES_PASSWORD=e2e -v "$ROOT:/repo:ro" $IMG >/dev/null
 for i in $(seq 60); do podman exec $PG pg_isready -q -U postgres 2>/dev/null && break; sleep 0.5; done; sleep 1
 podman exec -u root $PG bash -ec '
-  rm -rf /build && mkdir /build && cp -r /repo/Makefile /repo/pg_connect.control /repo/src /repo/sql /build/
-  cd /build && make -s -j1 with_llvm=no >/dev/null && make -s with_llvm=no install >/dev/null
-  install -d -o root -m 0755 /usr/local/lib/pg-connect
-  install -o root -m 0755 /repo/helper/bin/pg-connect-helper /usr/local/lib/pg-connect/pg-connect-helper
+  if [ ! -e /usr/lib/postgresql/18/bin/pg-connect-helper ]; then
+    rm -rf /build && mkdir /build && cp -r /repo/Makefile /repo/pg_connect.control /repo/src /repo/sql /build/
+    cd /build && make -s -j1 with_llvm=no HELPER=/repo/helper/bin/pg-connect-helper install >/dev/null
+  fi
   d=/var/lib/postgresql/certs; mkdir -p $d; cd $d
   openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 2 -subj "/CN=e2e CA" -keyout ca.key -out ca.crt 2>/dev/null
   openssl req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -subj "/CN=db.test" -keyout server.key -out server.csr 2>/dev/null
@@ -54,7 +56,7 @@ hostssl all all 127.0.1.17/32  scram-sha-256
 host    all all 0.0.0.0/0      reject
 HBA'
 sql "alter system set shared_preload_libraries = 'pg_connect'"
-for kv in "enabled=on" "helper_path='/usr/local/lib/pg-connect/pg-connect-helper'" "authority='$AUTH'" "vpc='$VPC'" \
+for kv in "enabled=on" "helper_path='/usr/lib/postgresql/18/bin/pg-connect-helper'" "authority='$AUTH'" "vpc='$VPC'" \
   "ca_file='/var/lib/postgresql/pgc/provider-ca.pem'" "grant_file='/var/lib/postgresql/pgc/grant.json'" \
   "policy_file='/var/lib/postgresql/pgc/policy'" "drain_timeout_ms=3000"; do sql "alter system set pg_connect.$kv"; done
 sql "alter system set ssl=on"; sql "alter system set ssl_cert_file='/var/lib/postgresql/certs/server.crt'"
@@ -113,11 +115,13 @@ podman exec $HARNESS /bin-h/pgc-harness ctl end-session >/dev/null; sleep 4
 check "same generation, reconnects +1, state up" '[ "$(gen)" = "$g2" ] && [ "$(sql "select reconnects from pg_connect_stats()")" -gt "$r0" ] && [ "$(sql "select state from pg_connect_stats()")" = up ]'
 
 echo; echo "== 7. server shutdown drains and reaps the helper"
-podman exec -u postgres $PG pg_ctl stop -m fast -D /var/lib/postgresql/data >/dev/null 2>&1 || true
-sleep 3
-plog | grep -E "helper_stopping|helper_exit|helper reaped" | tail -3
+podman stop -t 20 $PG >/dev/null
+# Only the lines after the last shutdown request: an earlier helper restart also exits 0.
 plog >/dev/null
-check "helper exited 0 (clean stop) and was reaped" 'grep -q "helper_exit .*exit_code=0" "$W/pg.log" && grep -q "helper reaped on shutdown" "$W/pg.log"'
+sed -n "$(grep -n "received fast shutdown request" "$W/pg.log" | tail -1 | cut -d: -f1),\$p" "$W/pg.log" > "$W/shutdown.log"
+grep -E "helper_stopping|helper_exit|helper reaped|database system is shut down" "$W/shutdown.log" || true
+check "helper exited 0 (clean stop) and was reaped" 'grep -q "helper_exit .*exit_code=0" "$W/shutdown.log" && grep -q "helper reaped on shutdown" "$W/shutdown.log"'
+check "PostgreSQL shut down cleanly" 'grep -q "database system is shut down" "$W/shutdown.log"'
 
 echo; echo "== secrets: no grant token in the PostgreSQL log"
 tok=$(python3 -I -c "import json,sys;print(json.load(open(sys.argv[1]))['credential'])" "$W/grant.json")

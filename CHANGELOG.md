@@ -14,54 +14,60 @@ and the helper are versioned separately.
 
 ## [Unreleased]
 
-### Fixed
-
-- The helper returns packet buffers to the TCP/IP stack for reuse and closes
-  both sides of a session if a TCP half-close fails.
-- Helper shutdown now shares one cleanup deadline across outstanding
-  handshakes, the tunnel and the optional OAuth server.
-- Release builds now detect untracked files that Git does not ignore. Tarballs
-  include only the SQL scripts installed by PGXS, even with `ALLOW_DIRTY=1`.
-- Release builds require the OAuth module on PostgreSQL 18 and later.
-  The install smoke test fails if a shared library is missing.
-
-- `register` refuses a `--conf-out` that is, or links to, the key file, before
-  it creates anything. It writes the conf file atomically, so a failed write
-  keeps the old file and a symlink is replaced, not followed.
-- `register` waits until the binding's status covers its current spec (and
-  names the requested connector, gateway and network) before using it. A
-  `Ready` left over from before a gateway move is no longer taken.
-- `register --dns-name` compares existing record names without regard to case
-  or a trailing dot, and fails when the record set list cannot be read, instead
-  of publishing a second record for the same name.
-- A session kept by a policy reload now counts against the rule its peer
-  matches after the reload, so narrowing or merging rules no longer lets a peer
-  exceed `max_connections_per_peer`.
-- `make install` without Go on the `PATH` (as under `sudo`) installs the helper
-  that an earlier `make` built, instead of skipping it.
-- `test/supervisor/run_matrix.sh` exits non-zero when a PostgreSQL major fails,
-  serially and in parallel, so CI no longer passes over failed tests.
-  `helper/scripts/test.sh` stops at the first failing format or vet check.
-
 ### Added
 
-- Optional TCP allocation and PostgreSQL benchmarks cover connection setup,
-  query latency, bulk transfers and a slow reader alongside another peer.
+- A `Containerfile` that builds pg-connect into the official PostgreSQL image,
+  for PostgreSQL 15 to 19, and a [guide](docs/container.md) to running it. CI
+  builds the image and runs the end-to-end test against it.
+- Optional TCP allocation and PostgreSQL benchmarks cover connection setup, query
+  latency, bulk transfers, and a slow reader alongside another peer.
 
 ### Changed
 
-- Prepare 0.1.2 with clearer registration and connection accounting code.
-  The SQL API, launch protocol and status packet are unchanged.
-- Separate tunnel event handling from helper startup and shutdown. The C
-  clock functions now say in their names how they handle a failed read.
-- Document the separate startup checks in PostgreSQL and the helper, and
-  update the contributor guides for the current test suites.
-
-- The "cut off a peer" runbook covers broader rules that still match the peer,
-  and how to confirm the cut-off. The quick start admits one exact loopback
-  source, explains what the network-wide rule shares, and shows a query for
-  current tunnel health.
+- The version is now 0.1.2. The SQL API, launch protocol, and status packet are
+  unchanged.
+- The README and guides follow the Google developer documentation style guide. The
+  README states what was tested in one table.
+- The quick start admits one exact loopback source, explains what the
+  network-wide rule shares, and shows a query for current tunnel health.
+- The "Cut off a peer" runbook covers broader rules that still match the peer, and
+  how to confirm the cut-off.
+- The configuration reference describes the separate startup checks in PostgreSQL
+  and the helper.
+- Tunnel event handling is separate from helper startup and shutdown, and the
+  registration and connection accounting code is clearer. The C clock functions
+  state in their names how they handle a failed read.
 - CI runs the local end-to-end test on PostgreSQL 18.
+
+### Fixed
+
+- The helper returns packet buffers to the TCP/IP stack for reuse, and closes both
+  sides of a session if a TCP half-close fails.
+- Helper shutdown shares one cleanup deadline across outstanding handshakes, the
+  tunnel, and the optional OAuth server.
+- A session kept by a policy reload counts against the rule that its peer matches
+  after the reload, so narrowing or merging rules no longer lets a peer exceed
+  `max_connections_per_peer`.
+- `register` refuses a `--conf-out` that is, or links to, the key file, before it
+  creates anything. It writes the conf file atomically, so a failed write keeps the
+  old file, and a symlink is replaced, not followed.
+- `register` waits until the binding's status covers its current spec (and names
+  the requested connector, gateway, and network) before using it. It no longer
+  accepts a `Ready` condition left over from before a gateway move.
+- `register --dns-name` compares existing record names without regard to case or a
+  trailing dot. It fails when it can't read the record set list, instead of
+  publishing a second record for the same name.
+- `make install` without Go on the `PATH` (as under `sudo`) installs the helper
+  that an earlier `make` built, instead of skipping it.
+- Release builds detect untracked files that Git doesn't ignore. Tarballs include
+  only the SQL scripts installed by PGXS, even with `ALLOW_DIRTY=1`.
+- Release builds require the OAuth module on PostgreSQL 18 and later. The install
+  smoke test fails if a shared library is missing.
+- The end-to-end test stops the server before it checks for a clean shutdown. On
+  PostgreSQL 18 it used the wrong data directory and passed without stopping it.
+- `test/supervisor/run_matrix.sh` exits non-zero when a PostgreSQL major version
+  fails, serially and in parallel, so CI no longer passes over failed tests.
+  `helper/scripts/test.sh` stops at the first failing format or vet check.
 
 ## [0.1.0] - 2026-12-16
 

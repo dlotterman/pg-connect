@@ -1,0 +1,18 @@
+# Build context for the Containerfile. Podman and Docker both read this file.
+# Everything is excluded unless listed, so local keys, test output and caches
+# never enter a build.
+*
+!LICENSE
+!Makefile
+!pg_connect.control
+!sql
+!src
+!helper/go.mod
+!helper/go.sum
+!helper/cmd
+!helper/internal
+!helper/scripts/third-party-licenses.sh
+# Objects from a local build may target another PostgreSQL major version.
+**/*.o
+**/*.bc
+**/*.so

@@ -1,4 +1,4 @@
-# What we learned running against Datum Connect
+# Findings from Datum Connect
 
 [Research notes](README.md) · [Documentation](../README.md)
 
@@ -11,7 +11,7 @@ self-serve MASQUE path in production in December 2026:
 
 Connect is young and changing. Treat each number as a single observation, not
 a guarantee. Addresses use the example network `fd12:3456:789a::/48`. A
-statement marked *inferred* is our reading, not something we saw directly.
+statement marked *inferred* is an interpretation, not a direct observation.
 
 ## Enrollment
 

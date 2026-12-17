@@ -4,7 +4,7 @@
 
 pg-connect makes a PostgreSQL server a device on a Datum gVPC. Peers on the
 network open ordinary TCP connections to the device's IPv6 address, port 5432.
-The PostgreSQL protocol, TLS and login are unchanged.
+The PostgreSQL protocol, TLS, and login are unchanged.
 
 ```mermaid
 flowchart LR
@@ -41,7 +41,8 @@ The worker restarts the helper after every exit, with a backoff of 1, 2, 4, 8,
 16, then 30 seconds, reset after 60 seconds alive. Each start is a new
 generation with fresh counters. The one exception is exit 4: another client
 took the session with the same key. The worker then parks instead of
-restarting, so the two do not take the session from each other forever.
+restarting, so that the two clients don't take the session from each other
+indefinitely.
 [Operations](operations.md#exit-codes-and-what-the-supervisor-does) lists the
 exit codes.
 
@@ -81,7 +82,7 @@ The full interface is in the [helper contract](helper-contract.md).
    peer handshake and copies data in both directions.
 
 A peer refused at the initial policy or limit check never reaches PostgreSQL.
-PostgreSQL sees the rule’s loopback source in `inet_client_addr()`. Peers
+PostgreSQL sees the rule's loopback source in `inet_client_addr()`. Peers
 that share this address also match the same source address in `pg_hba.conf`.
 
 The helper detects a peer that vanishes by TCP keepalive and a TCP user timeout,
@@ -130,7 +131,8 @@ and server restarts in the live tests.
 - IPv4 device addresses. The helper exits if Connect assigns one.
 - High availability. Two servers with the same key take the session from each
   other; one parks. A standby is not a Connect device.
-- Private DNS names for Connect devices. Clients use the address.
+- Automatic private DNS names. Connect doesn't name devices, so use
+  `register --dns-name` to publish one.
 - Session migration. A helper restart resets its tunnelled sessions, so a lost
   reply to `COMMIT` can leave the outcome unknown to the client.
 - A different limit for each policy rule (`max_connections_per_peer` applies
@@ -139,4 +141,4 @@ and server restarts in the live tests.
 - Platforms other than Linux, and managed PostgreSQL services that do not allow
   `shared_preload_libraries` and a helper binary.
 
-[Research notes](research/README.md) record why the design looks this way.
+For the reasons behind the design, see the [design notes](research/design-notes.md).

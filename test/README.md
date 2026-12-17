@@ -2,22 +2,22 @@
 
 [Contributing](../CONTRIBUTING.md) · [Documentation](../docs/README.md)
 
-The local integration suites use disposable rootless Podman containers
-with fresh keys and databases. Never point a fixture at an existing database. Keep generated output
-in the ignored `work/` directories or `test-results/`, and write findings up in
+The local integration suites use disposable rootless Podman containers with fresh
+keys and databases. Never point a fixture at an existing database. Keep generated
+output in the ignored `work/` directories or `test-results/`, and write findings up in
 [docs/research](../docs/research/README.md).
 
 ## Quick checks
 
 ```sh
-python3 test/ci/check_versions.py     # control file, module, helper and changelog agree
+python3 test/ci/check_versions.py     # control file, module, helper, and changelog agree
 python3 test/ci/check_links.py        # relative links and anchors in the Markdown files resolve
 test/ci/check_release_inputs.sh      # release builds reject untracked SQL files
 ```
 
 `helper/scripts/test.sh` runs offline in `docker.io/library/golang:1.27-bookworm`.
 On a fresh checkout, [prepare the helper dependencies](../helper/README.md#build-and-test)
-first. Then run the format, vet and race checks from the repository root.
+first. Then run the format, vet, and race checks from the repository root.
 
 ```sh
 helper/scripts/test.sh
@@ -36,7 +36,7 @@ make installcheck
 
 `supervisor/` tests the background worker against a fake helper that follows
 [the helper contract](../docs/helper-contract.md): startup checks, restarts and
-backoff, parking, shutdown, the status channel and the SQL functions.
+backoff, parking, shutdown, the status channel, and the SQL functions.
 
 ```sh
 test/supervisor/run_matrix.sh -o /tmp/pgc-out          # 15 16 17 18 19, about 6 minutes each
@@ -81,7 +81,7 @@ for comparison. Both paths use certificate verification and SCRAM channel
 binding. Results appear in `test/e2e/work/e2e.out`.
 
 - Compare 100 warm `SELECT 1` queries and 20 new connections per path.
-  New connection time includes starting psql, TLS, login and one query.
+  New connection time includes starting psql, TLS, login, and one query.
 - Compare 8 MiB `COPY FROM` and `COPY TO` transfers. The latter includes
   ordering and formatting the rows. Check the round trip with SHA-256.
 - Stop reading a large result on one peer, confirm PostgreSQL is waiting
@@ -91,6 +91,23 @@ binding. Results appear in `test/e2e/work/e2e.out`.
 
 Timing varies with the host. Compare repeated runs under the same load.
 Only correctness checks and timeouts can fail the suite.
+
+## Container image
+
+```sh
+test/container/run.sh                  # PostgreSQL 18
+test/container/run.sh 15 16 17 18 19   # every supported major version
+```
+
+The test builds the [Containerfile](../Containerfile) and follows
+[Run in a container](../docs/container.md), up to the start of the helper. It
+leaves the images `localhost/pgc-container-pg<N>`. To test the tunnel in the
+PostgreSQL 18 image, build the helper and harness, and then run the end-to-end
+suite against it:
+
+```sh
+IMG=localhost/pgc-container-pg18 test/e2e/run.sh
+```
 
 ## Release tarballs
 
@@ -112,7 +129,7 @@ needs `datumctl` logged in, a project you own (`PROJECT=...`), and Datum's
 | Script | What it does |
 | --- | --- |
 | `live/run.sh` | A server and a client join, psql with `verify-full`, admission, h3 and h2, 8 MiB each way |
-| `live/torture.sh` | Restart, takeover, revocation and transport cases (`CASES=abcdefghk`) |
+| `live/torture.sh` | Restart, takeover, revocation, and transport cases (`CASES=abcdefghk`) |
 | `live/demo.sh` | A Datum Compute workload writes into the database over the gVPC |
 
 Results from past runs are in [docs/research](../docs/research/README.md).
