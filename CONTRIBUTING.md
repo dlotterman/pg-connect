@@ -26,7 +26,7 @@ project you own.
 - `CREATE EXTENSION` only installs SQL functions. The worker and helper belong to the cluster and start from `postgresql.conf`. Don't blur the two.
 - Never commit private keys, tokens, passwords, certificates, database volumes, or build output.
 - Keep claims about platforms and production use within what you actually tested.
-- Open an issue before adding a runtime setting (a `pg_connect.*` setting or helper flag).
+- Open a pull request to propose a change. An issue is optional.
 - Treat the launch word `pgc-supervised-v1` and the status format `PGCS0001` as contracts; see [the helper contract](docs/helper-contract.md).
 - Write up experiments briefly in [`docs/research/`](docs/research/README.md): what you did and what happened.
 

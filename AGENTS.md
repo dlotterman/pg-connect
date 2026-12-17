@@ -64,7 +64,6 @@ offline once the module cache is filled. The heavier suites are listed in
   the contract together.
 - Keep test-only code out of the production binary: `scripts/build.sh` fails if
   `masquetest`, test hooks or the dck1 verifier are linked in.
-- Open an issue before adding a runtime setting (`pg_connect.*` or a helper flag).
 - Bump the version in all places `test/ci/check_versions.py` checks, and add a
   CHANGELOG entry.
 - Keep support claims within what was tested: PostgreSQL major, platform, and
