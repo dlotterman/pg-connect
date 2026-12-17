@@ -19,12 +19,13 @@ pg_connect.policy_file = '/etc/postgresql/pg-connect.policy'
 
 ## Getting `authority`, `vpc`, and the key: `pg-connect-helper register`
 
-Run this as the PostgreSQL OS user with `datumctl` logged in to the project.
-Choose separate paths for the private key and the configuration file. The
+Run this as the PostgreSQL OS user. It needs a
+[Datum credential](#datum-credentials) and no other program. Choose separate paths for the private key and the configuration file. The
 user needs write access to both directories.
 
 ```sh
 pg-connect-helper register --project my-project --name db1 \
+    --credentials-file /var/lib/postgresql/datum.json \
     --key-file /var/lib/postgresql/pg-connect.key \
     --conf-out /etc/postgresql/pg-connect.conf
 ```
@@ -51,11 +52,82 @@ Registration does the following:
 
 The default timeout for registration is 5 minutes. If a new gateway needs
 more time, try `--timeout 15m`. After 90 seconds without binding status, the
-helper logs a warning and keeps waiting. Use `--datumctl PATH` to select a
-specific CLI binary.
+helper logs a warning and keeps waiting.
 
 Only registration needs Datum API access. Repeat it if the gateway or
 binding placement changes. Include `--dns-name` again to update the record.
+
+### Datum credentials
+
+`register` and `unregister` need exactly one of the following:
+
+| Option | Credential |
+| --- | --- |
+| `--credentials-file FILE` | A Datum service account file, which you create in the Datum portal. The helper exchanges it for access tokens as needed. |
+| `--token-file FILE` | A file that holds one access token. Use `--token-file -` to read the token from standard input. |
+
+Files need an absolute path, mode `0600`, and the same owner as the user who runs
+the command. The credential must be allowed to manage Connect objects in the
+project, and DNS records if you use `--dns-name`. `unregister` always checks for a
+DNS record, so it needs access to both.
+
+An access token isn't renewed. If it can expire before a new gateway is ready, use
+a service account file. If you already use `datumctl`, you can pass its token:
+
+```sh
+datumctl auth get-token | pg-connect-helper register --token-file - ...
+```
+
+`--api-url` overrides the API address. The default is the address in the service
+account file, or `https://api.datum.net`. The commands use the standard
+`HTTPS_PROXY` and `NO_PROXY` variables.
+
+Both credentials were tested against the Datum API on 2026-12-17. An access token
+covered the full cycle: `register`, the tunnel, and `unregister`. The service
+account test covered login only, with an account that had no roles.
+
+### Register from another machine
+
+To keep Datum credentials off the database server, create the key there and
+register its public half elsewhere:
+
+1. On the database server, as the PostgreSQL OS user, create the key. The command
+   prints the public key:
+
+   ```sh
+   pg-connect-helper keygen --key-file /var/lib/postgresql/pg-connect.key
+   ```
+
+2. On another Linux machine, register that public key. `--key-file` is still the
+   path on the database server:
+
+   ```sh
+   pg-connect-helper register --project my-project --name db1 \
+       --credentials-file "$HOME/datum.json" \
+       --public-key PUBLIC_KEY \
+       --key-file /var/lib/postgresql/pg-connect.key \
+       --conf-out pg-connect.conf
+   ```
+
+   Replace `PUBLIC_KEY` with the value from the previous step.
+
+3. Copy `pg-connect.conf` to the database server. It holds no secrets.
+
+The private key never leaves the database server.
+
+### Remove a device: `pg-connect-helper unregister`
+
+`unregister` deletes the DNS record, the binding, and the Connector that
+`register` created, and waits until they are gone. The device loses access to the
+network:
+
+```sh
+pg-connect-helper unregister --project my-project --name db1 \
+    --credentials-file /var/lib/postgresql/datum.json
+```
+
+If any of these objects wasn't created by pg-connect, the command deletes nothing.
+It keeps the gateway, which other devices can use, and the local key file.
 
 ## Server settings
 

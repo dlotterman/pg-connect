@@ -196,9 +196,11 @@ log. [Operations](operations.md) explains them.
    created:
 
    ```sh
-   datumctl delete connectnetworkbindings.connect.datumapis.com db1 -n default --project my-project
-   datumctl delete connectors.connect.datumapis.com db1 -n default --project my-project
+   pg-connect-helper unregister --project my-project --name db1 \
+       --credentials-file /var/lib/postgresql/datum.json
    ```
+
+   Run this before you uninstall the helper, or from another machine that has it.
 
 5. Delete the key file, the policy file, and the settings file that you included.
 

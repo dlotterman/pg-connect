@@ -17,7 +17,8 @@ sidecar process to run and no TUN device or root. It has two parts:
   with connect-go (MASQUE CONNECT-IP), runs a userspace TCP/IP stack (gVisor)
   on the device's address, admits peers by source prefix, and opens a loopback
   connection to PostgreSQL from a per-peer address that `pg_hba.conf` matches.
-  It also has `register` (one-time enrollment through `datumctl`) and
+  It also has `keygen`, `register` and `unregister` (one-time enrollment with
+  the Datum API, `helper/internal/datumapi`) and
   `oauth-serve` modes.
 
 PostgreSQL still does TLS, login and permissions. Admission by source prefix is

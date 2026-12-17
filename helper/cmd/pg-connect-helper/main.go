@@ -32,10 +32,17 @@ const usage = `usage:
   pg-connect-helper oauth-serve --oauth-issuer URL --oauth-audience AUD --oauth-socket PATH
         [--oauth-identity-claim email|sub] [--oauth-ca-file FILE] [--log-level info]
                                            (the OAuth verifier alone, no tunnel)
-  pg-connect-helper register --project P --name NAME --key-file FILE [--gateway G [--create-gateway]]
-        [--network default] [--namespace default] [--conf-out FILE] [--dns-name NAME] [--timeout 5m] [--datumctl datumctl]
-                                           (one-time enrollment through datumctl: key, Connector,
+  pg-connect-helper keygen --key-file FILE
+                                           (create the device key and print its public half)
+  pg-connect-helper register --project P --name NAME --key-file FILE [--public-key HEX]
+        (--credentials-file FILE | --token-file FILE|-) [--api-url URL]
+        [--gateway G [--create-gateway]] [--network default] [--namespace default]
+        [--conf-out FILE] [--dns-name NAME] [--timeout 5m]
+                                           (one-time enrollment with the Datum API: key, Connector,
                                             binding; prints the pg_connect settings)
+  pg-connect-helper unregister --project P --name NAME (--credentials-file FILE | --token-file FILE|-)
+        [--api-url URL] [--namespace default] [--timeout 2m]
+                                           (delete the Connector, binding and DNS name that register made)
 `
 
 func run(args []string) int {
@@ -55,6 +62,10 @@ func run(args []string) int {
 		return serve(args[2:], false)
 	case "oauth-serve":
 		return serveOAuth(args[2:])
+	case "keygen":
+		return keygen(args[2:], os.Stdout, os.Stderr)
+	case "unregister":
+		return unregister(args[2:], os.Stdin, os.Stderr)
 	case "register":
 		return register(args[2:], os.Stdout, os.Stderr)
 	}

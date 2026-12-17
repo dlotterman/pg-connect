@@ -65,7 +65,7 @@ func key(res, name string) string { return res + "/" + name }
 
 func (f *fakeAPI) put(res, name string, o map[string]any) { f.objs[key(res, name)] = o }
 
-func (f *fakeAPI) get(_ context.Context, res, name string) ([]byte, bool, error) {
+func (f *fakeAPI) Get(_ context.Context, res, name string) ([]byte, bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	o, ok := f.objs[key(res, name)]
@@ -105,7 +105,7 @@ const readyStatus = `{"observedGeneration": 1, "location": "us-central-1",
  "networkPlan": {"expectedPrefix": "fd12:3456:789a::5:0:0/96", "destinationPrefixes": ["fd12:3456:789a::/48", "fd53::53/128"], "mtu": 1280},
  "transport": {"type": "masque.connect.datum.net/v1", "authority": "gw-1.masque.datumconnect.net", "vpcSelector": "ns-1/default-us-central-1"}}`
 
-func (f *fakeAPI) list(_ context.Context, res string) ([]byte, error) {
+func (f *fakeAPI) List(_ context.Context, res string) ([]byte, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	var items []any
@@ -117,16 +117,18 @@ func (f *fakeAPI) list(_ context.Context, res string) ([]byte, error) {
 	return json.Marshal(map[string]any{"items": items})
 }
 
-func (f *fakeAPI) apply(_ context.Context, m []byte) error {
+func (f *fakeAPI) Apply(_ context.Context, res, name string, m []byte) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	var o map[string]any
 	if err := json.Unmarshal(m, &o); err != nil {
 		return err
 	}
-	res := map[string]string{"Connector": enroll.ConnectorRes, "ConnectNetworkBinding": enroll.BindingRes,
+	wantRes := map[string]string{"Connector": enroll.ConnectorRes, "ConnectNetworkBinding": enroll.BindingRes,
 		"ConnectGateway": enroll.GatewayRes, "DNSRecordSet": enroll.RecordSetRes}[o["kind"].(string)]
-	name := o["metadata"].(map[string]any)["name"].(string)
+	if wantName := o["metadata"].(map[string]any)["name"].(string); res != wantRes || name != wantName {
+		return fmt.Errorf("apply to %s/%s of a manifest for %s/%s", res, name, wantRes, wantName)
+	}
 	f.applies = append(f.applies, key(res, name))
 	gen := int64(1)
 	if cur, ok := f.objs[key(res, name)]; ok { // apply keeps status; a spec change bumps the generation
@@ -143,7 +145,7 @@ func (f *fakeAPI) apply(_ context.Context, m []byte) error {
 
 func mustJSONString(v any) string { b, _ := json.Marshal(v); return string(b) }
 
-func (f *fakeAPI) delete(_ context.Context, res, name string) error {
+func (f *fakeAPI) Delete(_ context.Context, res, name string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.deletes = append(f.deletes, key(res, name))
@@ -174,7 +176,7 @@ func TestRegisterFresh(t *testing.T) {
 	f.bindingReadyAfter = 3
 	r, log := newReg(f)
 	kf := filepath.Join(t.TempDir(), "key")
-	s, err := r.run(ctx(t), "db1", kf, "", "default", false)
+	s, err := r.run(ctx(t), "db1", kf, nil, "", "default", false)
 	if err != nil {
 		t.Fatalf("%v\n%s", err, log)
 	}
@@ -201,7 +203,7 @@ func TestRegisterFresh(t *testing.T) {
 	// A second run is idempotent: same key, nothing recreated, same settings.
 	f.applies = nil
 	r2, _ := newReg(f)
-	s2, err := r2.run(ctx(t), "db1", kf, "gw", "default", false)
+	s2, err := r2.run(ctx(t), "db1", kf, nil, "gw", "default", false)
 	if err != nil || s2.Address != s.Address || s2.Authority != s.Authority {
 		t.Fatalf("rerun: %+v %v", s2, err)
 	}
@@ -215,7 +217,7 @@ func TestRegisterRefusesForeignConnector(t *testing.T) {
 	f.put(enroll.GatewayRes, "gw", gw("gw", "default"))
 	f.put(enroll.ConnectorRes, "db1", map[string]any{"spec": map[string]any{"publicKey": strings.Repeat("ab", 32)}})
 	r, _ := newReg(f)
-	_, err := r.run(ctx(t), "db1", filepath.Join(t.TempDir(), "key"), "", "default", false)
+	_, err := r.run(ctx(t), "db1", filepath.Join(t.TempDir(), "key"), nil, "", "default", false)
 	if err == nil || !strings.Contains(err.Error(), "different public key") {
 		t.Fatalf("err %v", err)
 	}
@@ -232,7 +234,7 @@ func TestRegisterRecreatesStaleBinding(t *testing.T) {
 		"status": map[string]any{"observedGeneration": 1, "conditions": []any{map[string]any{"type": "Ready", "status": "False", "reason": "ConnectorNotFound"}}},
 	})
 	r, log := newReg(f)
-	s, err := r.run(ctx(t), "db1", filepath.Join(t.TempDir(), "key"), "gw", "default", false)
+	s, err := r.run(ctx(t), "db1", filepath.Join(t.TempDir(), "key"), nil, "gw", "default", false)
 	if err != nil {
 		t.Fatalf("%v\n%s", err, log)
 	}
@@ -245,22 +247,22 @@ func TestRegisterGatewayChoice(t *testing.T) {
 	f := newFake()
 	r, _ := newReg(f)
 	kf := filepath.Join(t.TempDir(), "key")
-	if _, err := r.run(ctx(t), "db1", kf, "", "default", false); err == nil || !strings.Contains(err.Error(), "no managed-network-v1 gateway") {
+	if _, err := r.run(ctx(t), "db1", kf, nil, "", "default", false); err == nil || !strings.Contains(err.Error(), "no managed-network-v1 gateway") {
 		t.Fatalf("no gateway: %v", err)
 	}
 	f.put(enroll.GatewayRes, "a", gw("a", "default"))
 	f.put(enroll.GatewayRes, "b", gw("b", "default"))
 	f.put(enroll.GatewayRes, "c", gw("c", "other"))
-	if _, err := r.run(ctx(t), "db1", kf, "", "default", false); err == nil || !strings.Contains(err.Error(), "several gateways") {
+	if _, err := r.run(ctx(t), "db1", kf, nil, "", "default", false); err == nil || !strings.Contains(err.Error(), "several gateways") {
 		t.Fatalf("two gateways: %v", err)
 	}
-	if _, err := r.run(ctx(t), "db1", kf, "c", "default", false); err == nil || !strings.Contains(err.Error(), "serves network") {
+	if _, err := r.run(ctx(t), "db1", kf, nil, "c", "default", false); err == nil || !strings.Contains(err.Error(), "serves network") {
 		t.Fatalf("wrong network: %v", err)
 	}
-	if _, err := r.run(ctx(t), "db1", kf, "new", "default", false); err == nil || !strings.Contains(err.Error(), "--create-gateway") {
+	if _, err := r.run(ctx(t), "db1", kf, nil, "new", "default", false); err == nil || !strings.Contains(err.Error(), "--create-gateway") {
 		t.Fatalf("missing gateway: %v", err)
 	}
-	if _, err := r.run(ctx(t), "db1", kf, "new", "default", true); err != nil {
+	if _, err := r.run(ctx(t), "db1", kf, nil, "new", "default", true); err != nil {
 		t.Fatalf("create gateway: %v", err)
 	}
 	if _, ok := f.objs[key(enroll.GatewayRes, "new")]; !ok {
@@ -275,7 +277,7 @@ func TestRegisterReportsUnreconciledBinding(t *testing.T) {
 	r, log := newReg(f)
 	c, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer cancel()
-	_, err := r.run(c, "db1", filepath.Join(t.TempDir(), "key"), "", "default", false)
+	_, err := r.run(c, "db1", filepath.Join(t.TempDir(), "key"), nil, "", "default", false)
 	if err == nil || !strings.Contains(err.Error(), "timed out waiting for binding db1") {
 		t.Fatalf("err %v", err)
 	}
@@ -372,12 +374,12 @@ func TestRegisterWaitsForStatusOfTheCurrentSpec(t *testing.T) {
 	}
 	r, log := newReg(f)
 	kf := filepath.Join(t.TempDir(), "key")
-	s, err := r.run(ctx(t), "db1", kf, "old", "default", false)
+	s, err := r.run(ctx(t), "db1", kf, nil, "old", "default", false)
 	if err != nil || s.Authority != "gw-old.masque.datumconnect.net" {
 		t.Fatalf("first: %+v %v\n%s", s, err, log)
 	}
 	f.staleGets = 3
-	s, err = r.run(ctx(t), "db1", kf, "new", "default", false)
+	s, err = r.run(ctx(t), "db1", kf, nil, "new", "default", false)
 	if err != nil {
 		t.Fatalf("%v\n%s", err, log)
 	}
@@ -392,7 +394,7 @@ func TestRegisterWaitsForStatusOfTheCurrentSpec(t *testing.T) {
 	f.staleGets = 1 << 30
 	c, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	defer cancel()
-	if _, err := r.run(c, "db1", kf, "old", "default", false); err == nil || !strings.Contains(err.Error(), "timed out") {
+	if _, err := r.run(c, "db1", kf, nil, "old", "default", false); err == nil || !strings.Contains(err.Error(), "timed out") {
 		t.Fatalf("stale status accepted: %v", err)
 	}
 }
@@ -464,10 +466,10 @@ func TestConfOutNeverTouchesTheKey(t *testing.T) {
 			t.Fatalf("temp file left: %s", e.Name())
 		}
 	}
-	// register refuses before creating anything (the datumctl named here does not exist).
+	// register refuses before creating anything (no credential is given either).
 	var out, errb bytes.Buffer
 	nk := filepath.Join(d, "new.key")
-	if rc := register([]string{"--project", "p", "--name", "n", "--key-file", nk, "--conf-out", nk, "--datumctl", "/nonexistent"}, &out, &errb); rc != exitConfig {
+	if rc := register([]string{"--project", "p", "--name", "n", "--key-file", nk, "--conf-out", nk}, &out, &errb); rc != exitConfig {
 		t.Fatalf("rc %d: %s", rc, errb.String())
 	}
 	if _, err := os.Stat(nk); err == nil {
@@ -506,9 +508,120 @@ func TestPublishNameConflictForms(t *testing.T) {
 
 type badListAPI struct{ *fakeAPI }
 
-func (b *badListAPI) list(c context.Context, res string) ([]byte, error) {
+func (b *badListAPI) List(c context.Context, res string) ([]byte, error) {
 	if res == enroll.RecordSetRes {
 		return []byte(`{"items": "not a list"}`), nil
 	}
-	return b.fakeAPI.list(c, res)
+	return b.fakeAPI.List(c, res)
+}
+
+// A public key from keygen enrolls the device, and register neither reads nor
+// creates the key file, which is on another machine.
+func TestRegisterWithPublicKey(t *testing.T) {
+	kf := filepath.Join(t.TempDir(), "key")
+	var out, errb bytes.Buffer
+	if rc := keygen([]string{"--key-file", kf}, &out, &errb); rc != exitOK {
+		t.Fatalf("keygen: rc %d: %s", rc, errb.String())
+	}
+	hexKey := strings.TrimSpace(out.String())
+	pub, err := enroll.ParsePublicKey(hexKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	if rc := keygen([]string{"--key-file", kf}, &out, &errb); rc != exitOK || strings.TrimSpace(out.String()) != hexKey {
+		t.Fatalf("second keygen: rc %d, key changed", rc)
+	}
+	seed, _ := os.ReadFile(kf)
+	if strings.Contains(out.String()+errb.String(), strings.TrimSpace(string(seed))) {
+		t.Fatal("keygen printed the private key")
+	}
+	f := newFake()
+	f.put(enroll.GatewayRes, "gw", gw("gw", "default"))
+	r, _ := newReg(f)
+	elsewhere := filepath.Join(t.TempDir(), "absent")
+	if _, err := r.run(ctx(t), "db1", elsewhere, pub, "", "default", false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(elsewhere); err == nil {
+		t.Fatal("register created a key file")
+	}
+	if got := f.objs[key(enroll.ConnectorRes, "db1")]["spec"].(map[string]any)["publicKey"]; got != hexKey {
+		t.Fatalf("registered %v", got)
+	}
+}
+
+func TestDatumCredentialFlags(t *testing.T) {
+	d := t.TempDir()
+	file := func(name, text string, mode os.FileMode) string {
+		p := filepath.Join(d, name)
+		if err := os.WriteFile(p, []byte(text), mode); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	good := file("token", "abc.def\n", 0o600)
+	open := file("open", "abc.def\n", 0o644)
+	for _, c := range []struct{ cred, token, stdin, want string }{
+		{"", "", "", "give one Datum credential"},
+		{good, good, "", "give one Datum credential"},
+		{"", open, "", "want 0600"},
+		{good, "", "", "--credentials-file: not a JSON"},
+		{"", "-", "\n", "is empty"},
+		{"", "-", "SECRET a", "holds a space"},
+		{"", "-", "abc\n", ""},
+		{"", good, "", ""},
+	} {
+		_, err := (&datumLogin{credFile: c.cred, tokenFile: c.token}).client("p", "default", strings.NewReader(c.stdin))
+		if c.want == "" && err != nil || c.want != "" && (err == nil || !strings.Contains(err.Error(), c.want)) {
+			t.Errorf("%+v: %v", c, err)
+		}
+		if err != nil && strings.Contains(err.Error(), "SECRET") {
+			t.Errorf("error shows the token: %v", err)
+		}
+	}
+	// A refused credential or public key leaves no key file behind.
+	nk := filepath.Join(d, "new.key")
+	for _, extra := range [][]string{nil, {"--token-file", good, "--public-key", "xyz"}} {
+		var out, errb bytes.Buffer
+		if rc := register(append([]string{"--project", "p", "--name", "n", "--key-file", nk}, extra...), &out, &errb); rc != exitConfig {
+			t.Errorf("%v: rc %d: %s", extra, rc, errb.String())
+		}
+		if _, err := os.Lstat(nk); err == nil {
+			t.Errorf("%v: key created", extra)
+		}
+	}
+}
+
+func TestUnregister(t *testing.T) {
+	setup := func() *fakeAPI {
+		f := newFake()
+		f.put(enroll.GatewayRes, "gw", gw("gw", "default"))
+		r, _ := newReg(f)
+		if _, err := r.run(ctx(t), "db1", filepath.Join(t.TempDir(), "key"), nil, "", "default", false); err != nil {
+			t.Fatal(err)
+		}
+		return f
+	}
+	f := setup()
+	r, _ := newReg(f)
+	if err := r.remove(ctx(t), "db1"); err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{key(enroll.BindingRes, "db1"), key(enroll.ConnectorRes, "db1")}; fmt.Sprint(f.deletes) != fmt.Sprint(want) {
+		t.Fatalf("deleted %v", f.deletes)
+	}
+	if _, ok := f.objs[key(enroll.GatewayRes, "gw")]; !ok {
+		t.Fatal("the gateway was deleted")
+	}
+	if err := r.remove(ctx(t), "db1"); err != nil { // nothing left: not an error
+		t.Fatal(err)
+	}
+	// One object that is not ours stops it before any deletion.
+	f = setup()
+	delete(f.objs[key(enroll.ConnectorRes, "db1")]["metadata"].(map[string]any), "labels")
+	r, _ = newReg(f)
+	if err := r.remove(ctx(t), "db1"); err == nil || !strings.Contains(err.Error(), "not made by pg-connect") || len(f.deletes) != 0 {
+		t.Fatalf("%v, deleted %v", err, f.deletes)
+	}
 }

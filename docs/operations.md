@@ -145,22 +145,24 @@ Other `pg_connect.*` settings need a server restart.
 means replacing the Connector. The old key stops working when you delete its
 Connector, so plan a short outage.
 
-1. Delete the device's Connector:
+1. Remove the device. This deletes its Connector, binding, and DNS record:
 
    ```sh
-   datumctl delete connectors.connect.datumapis.com db1 -n default --project my-project
+   pg-connect-helper unregister --project my-project --name db1 \
+       --credentials-file /var/lib/postgresql/datum.json
    ```
 
-2. As the PostgreSQL OS user, register again with a new key file:
+2. As the PostgreSQL OS user, register again with a new key file. If the device had
+   a DNS name, include `--dns-name`:
 
    ```sh
    pg-connect-helper register --project my-project --name db1 \
+       --credentials-file /var/lib/postgresql/datum.json \
        --key-file /var/lib/postgresql/pg-connect-2.key \
        --conf-out /etc/postgresql/pg-connect.conf
    ```
 
-   `register` creates the new Connector. If the old binding is stuck at
-   `ConnectorNotFound`, it deletes and recreates it.
+   The new device can get a different address. Check the `Ready` line.
 3. Restart PostgreSQL, because `key_file` changed.
 4. Compare the address `register` prints with the old one. If it changed,
    pass `--dns-name` again so the record follows it, or update the clients'
