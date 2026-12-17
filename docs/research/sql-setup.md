@@ -2,8 +2,8 @@
 
 [Research notes](README.md) · [Documentation](../README.md)
 
-Status: proposed on 2026-12-17. Nothing here is built yet. Statements marked
-*measured* were tested on PostgreSQL 15 and 19 with a small test extension.
+Status: accepted on 2026-12-17, and being built in the steps listed at the end.
+Statements marked *measured* were tested on PostgreSQL 15 and 19 with a small test extension.
 
 ## Goal
 
@@ -35,7 +35,7 @@ read their settings from one database, named by `pg_connect.database` (default
 
 ## Where the device key lives
 
-Recommendation: in a table that the extension owns, written only by C functions.
+Decision: in a table that the extension owns, written only by C functions.
 
 | | Table | File in the data directory |
 | --- | --- | --- |
@@ -66,20 +66,41 @@ network; it doesn't log in to PostgreSQL or to Datum.
 Connect gives the session to the newest client with a key, and the older server
 parks. A copy restored from a backup would therefore take production offline.
 
-`pg_connect_start()` records the cluster's timeline. If the current timeline
-differs, the worker doesn't start the helper, and logs how to continue. Promotion
-changes the timeline, and a crash restart doesn't (*measured*).
+PostgreSQL can't tell a failover, where the new server should take over, from a
+restored copy, which shouldn't. Two settings in `postgresql.conf` let the
+administrator say which one applies. `pg_connect.autostart` decides what happens
+when the server starts or is promoted:
 
-| Event | Timeline | Result |
-| --- | --- | --- |
-| Restart or crash | Same | The tunnel starts |
-| Point-in-time restore | New | Held until `pg_connect_start()` |
-| Failover to a standby | New | Held, unless `pg_connect.start_after_promotion = on` |
-| Copy of the disk, started without recovery | Same (*measured*) | **Not detected** |
+| `pg_connect.autostart` | The tunnel starts by itself |
+| --- | --- |
+| `same_server` (default) | Only on the server where `pg_connect_start()` was last run |
+| `always` | On any server with this data, including a promoted standby and a restored copy |
+| `off` | Never; run `pg_connect_start()` after each server start |
 
-PostgreSQL can't tell a failover from a restore, so the safe choice is the default.
-The last row is a known gap. It needs a warning in the documentation, and possibly
-a refusal on the Connect side.
+`pg_connect.instance` is optional and decides what "same server" means:
+
+- **Empty (default):** the same timeline. Promotion and point-in-time restore change
+  the timeline, and a crash restart doesn't (*measured*).
+- **Set:** the same `pg_connect.instance` value. Give a primary and its standbys one
+  value, and a restored copy another. Keep it out of files that are copied with the
+  data, such as `postgresql.auto.conf`; a value on the server command line works.
+
+`pg_connect_start()` records both the timeline and the instance value.
+
+| Event | `same_server`, no instance | `same_server`, with instance | `always` |
+| --- | --- | --- | --- |
+| Restart or crash | Starts | Starts | Starts |
+| Failover to a standby | Held | Starts | Starts |
+| Point-in-time restore | Held | Held | Starts, and takes over |
+| Copy of the disk, started without recovery | **Starts, and takes over** (*measured*: same timeline) | Held | Starts, and takes over |
+
+The "with instance" column assumes that the restored copy has a different value.
+
+When the tunnel is held, the log and a SQL function say why, and
+`pg_connect_start()` resumes it on this server. There is no setting to take a
+session back after another server took it: both servers would then take turns
+forever (*measured*). `pg_connect.enabled = off` still keeps the worker from
+starting at all.
 
 ## How settings reach the helper
 
@@ -120,7 +141,7 @@ Each step is one pull request that leaves the extension working:
 
 1. The fd 4 channel and live updates, still fed from the existing settings.
 2. The tables, the SQL functions, and the worker's database connection.
-3. The timeline check, the TLS check, and `register` output as SQL.
+3. `pg_connect.autostart` and `pg_connect.instance`, the TLS check, and `register` output as SQL.
 4. The guides, with SQL as the main path.
 
 ## Not in this design
