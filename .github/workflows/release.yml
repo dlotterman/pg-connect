@@ -1,0 +1,84 @@
+name: Release
+
+# Push a tag v<version> to build, test, and attest the tarballs, and to draft a GitHub
+# release that holds them. A person publishes the draft. See docs/releases.md.
+# Pull requests that change the release files, and manual runs, only build and test.
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths: [.github/workflows/release.yml, "scripts/release/**", test/supervisor/Containerfile]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    name: build and install the tarballs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: The tag, the version, and the changelog agree
+        if: github.event_name == 'push'
+        run: |
+          python3 test/ci/check_versions.py
+          version=$(sed -n "s/^default_version = '\(.*\)'$/\1/p" pg_connect.control)
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "tag $GITHUB_REF_NAME does not match version $version" >&2
+            exit 1
+          fi
+          scripts/release/notes.sh "$version"
+      - run: scripts/release/build.sh
+      - name: Install each tarball into a clean PostgreSQL image
+        run: |
+          scripts/release/smoke.sh
+          DISTRO=bookworm scripts/release/smoke.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tarballs
+          path: |
+            release-output/*/*.tar.gz
+            release-output/*/SHA256SUMS
+          if-no-files-found: error
+
+  draft:
+    name: attest the tarballs and draft the release
+    if: github.event_name == 'push'
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write      # create the draft release
+      id-token: write      # sign the attestation
+      attestations: write  # store the attestation
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: tarballs
+          path: dist
+      - name: Collect the files
+        run: |
+          mkdir release
+          find dist -type f -exec mv -t release {} +
+          (cd release && sha256sum -c SHA256SUMS)
+          scripts/release/notes.sh "${GITHUB_REF_NAME#v}" > notes.md
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-checksums: release/SHA256SUMS
+      - name: Draft the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" release/* --draft --verify-tag \
+            --title "pg-connect ${GITHUB_REF_NAME#v}" --notes-file notes.md

@@ -6,6 +6,7 @@
 #   supervisor launches the packaged helper (seen by its startup log line; there is no
 #   network, so it cannot join a gVPC).
 #   scripts/release/smoke.sh [release-output/<version>]
+# DISTRO selects the image variant, for example DISTRO=bookworm for Debian 12.
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/../.." && pwd)
 version=$(sed -n "s/^default_version = '\(.*\)'$/\1/p" "$repo/pg_connect.control")
@@ -16,7 +17,7 @@ for t in "$dir"/pg-connect-"$version"-pg*-linux-amd64.tar.gz; do
   n=$(basename "$t" | sed -E 's/.*-pg([0-9]+)-linux.*/\1/')
   c=pgc-release-smoke-pg$n
   podman rm -f -v "$c" >/dev/null 2>&1 || true
-  podman run -d --name "$c" --network=none -e POSTGRES_PASSWORD=smoke -v "$t:/pkg.tar.gz:ro" docker.io/library/postgres:"$n" >/dev/null
+  podman run -d --name "$c" --network=none -e POSTGRES_PASSWORD=smoke -v "$t:/pkg.tar.gz:ro" "docker.io/library/postgres:$n${DISTRO:+-$DISTRO}" >/dev/null
   if podman exec -e N="$n" -e V="$version" "$c" bash -ec '
     for i in $(seq 120); do pg_isready -q -h 127.0.0.1 -U postgres && break; sleep 0.5; done; pg_isready -h 127.0.0.1 -U postgres
     cd /tmp && tar -xzf /pkg.tar.gz && cd pg-connect-*
@@ -57,9 +58,9 @@ CONF
     want "show shared_preload_libraries" pg_connect
   ' && for i in $(seq 40); do podman logs "$c" 2>&1 | grep -q "pg-connect-helper starting\" version=$version" && break; sleep 0.5; done \
     && podman logs "$c" 2>&1 | grep -q "pg-connect-helper starting\" version=$version"; then
-    echo "PASS  PostgreSQL $n: $(basename "$t")"
+    echo "PASS  PostgreSQL $n${DISTRO:+ on $DISTRO}: $(basename "$t")"
   else
-    echo "FAIL  PostgreSQL $n: $(basename "$t")"; podman logs "$c" 2>&1 | tail -15; fails=$((fails+1))
+    echo "FAIL  PostgreSQL $n${DISTRO:+ on $DISTRO}: $(basename "$t")"; podman logs "$c" 2>&1 | tail -15; fails=$((fails+1))
   fi
   podman rm -f -v -t 0 "$c" >/dev/null
 done

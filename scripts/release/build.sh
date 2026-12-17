@@ -7,8 +7,8 @@
 # LICENSE, THIRD_PARTY_LICENSES (the license texts of the Go modules and Go runtime
 # linked into the helper), INSTALL and MANIFEST (versions, commit, toolchains, file hashes).
 # The extension is built in localhost/pgc-sup-pg<N> (official postgres:N image + PGDG
-# server headers, Debian; built from test/supervisor/Containerfile if missing), so the
-# modules need that image's glibc or newer. Needs Podman and network for Go modules once.
+# server headers, Debian; built from test/supervisor/Containerfile if missing). INSTALL
+# states the oldest glibc that has every symbol the modules use. Needs Podman and network for Go modules once.
 # Rootless Podman: files written in the container belong to the invoking user.
 # Set ALLOW_DIRTY=1 to build from a tree with uncommitted changes (the manifest says so).
 set -euo pipefail
@@ -51,6 +51,8 @@ for n in $majors; do
     if [ "$PG_MAJOR" -ge 18 ]; then
       cp "$libdir/pg_connect_oauth.so" /stage/lib/
     fi
+    objdump -T /stage/lib/*.so | grep -o "GLIBC_[0-9.]*" | sort -uV | tail -1 | cut -d_ -f2 > /stage/.glibc
+    test -s /stage/.glibc
     pg_config --version > /stage/.pgversion; ldd --version | head -1 > /stage/.libc; gcc --version | head -1 > /stage/.cc'
   mkdir -p "$stage/bin"; install -m 0755 "$helper_bin" "$stage/bin/pg-connect-helper"
   cp LICENSE "$stage/"; cp helper/bin/THIRD_PARTY_LICENSES "$stage/"
@@ -67,7 +69,7 @@ Copy the files into the directories your PostgreSQL reports, as root:
 Without pg_config, the Debian/Ubuntu (PGDG) paths are /usr/lib/postgresql/$n/bin,
 /usr/lib/postgresql/$n/lib and /usr/share/postgresql/$n/extension.
 Then follow docs/install.md and docs/first-connection.md in the source repository.
-The modules were built on $(cat "$stage/.libc"); they need that glibc or newer.
+The modules need glibc $(cat "$stage/.glibc") or later.
 INS
   {
     echo "pg-connect $version"
@@ -80,7 +82,7 @@ INS
     echo "files (sha256):"
     (cd "$stage" && find bin lib extension LICENSE THIRD_PARTY_LICENSES INSTALL -type f | sort | xargs sha256sum)
   } > "$stage/MANIFEST"
-  rm -f "$stage/.pgversion" "$stage/.libc" "$stage/.cc"
+  rm -f "$stage/.pgversion" "$stage/.libc" "$stage/.glibc" "$stage/.cc"
   tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$(git log -1 --format=%ct)" \
       -C "$out/work" -czf "$out/$name.tar.gz" "$name"
 done
