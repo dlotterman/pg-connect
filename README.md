@@ -10,10 +10,16 @@ sidecar to run.
 ## Overview
 
 pg-connect is a PostgreSQL extension that makes your database server a device on
-a [Datum](https://www.datum.net/) gVPC, a private network. Datum Compute workloads
-and other devices on the network reach the database at a private IPv6 address,
-using the PostgreSQL clients they already have. The database needs no public
-address and no inbound firewall rule.
+a [Datum](https://www.datum.net/) [Galactic VPC (gVPC)](https://www.datum.net/docs/galactic-vpc/overview),
+a private IPv6 network. [Datum Compute](https://www.datum.net/docs/compute/overview)
+workloads and other devices on the network reach the database at a private
+address, using the PostgreSQL clients they already have. The database needs no
+public address and no inbound firewall rule.
+
+pg-connect is built on [connect-go](https://github.com/datum-cloud/connect-go),
+Datum's open source Go SDK for Datum Connect. To Datum, your database is a
+Connector, like any other device that joins a gVPC from outside the platform. See
+[Where pg-connect fits](#where-pg-connect-fits).
 
 - **Managed by PostgreSQL.** A background worker starts, monitors, and stops the
   tunnel with the server. There is no separate service to deploy.
@@ -36,6 +42,27 @@ flowchart LR
     helper <-->|"loopback source from policy"| db[("PostgreSQL")]
   end
 ```
+
+## Where pg-connect fits
+
+pg-connect is one client in the Datum Connect ecosystem. It relies on the
+following parts:
+
+| Part | Role |
+| --- | --- |
+| [Galactic VPC](https://www.datum.net/docs/galactic-vpc/overview) | The private network that the database joins |
+| [Galactic](https://www.datum.net/docs/platform/galactic) | The open source network that Datum runs gVPCs on. You don't install it. |
+| [Connectors](https://www.datum.net/docs/connectors/overview) | How Datum represents something outside the platform that connects in. `register` creates one for your database. |
+| [Datum Connect](https://github.com/datum-cloud/connect) | Brings devices onto a gVPC through a managed gateway. Its `connectd` daemon joins a whole machine. |
+| [connect-go](https://github.com/datum-cloud/connect-go) | The Go SDK that opens the tunnel and keeps it connected. `connectd` uses it too. |
+
+On top of connect-go, pg-connect adds what a database needs: a userspace TCP/IP
+stack, device key handling, a policy that admits peers, a mapping to
+`pg_hba.conf`, and supervision by PostgreSQL. To put a whole machine on the
+network instead of only PostgreSQL, use `connectd`.
+
+Datum Connect and connect-go are in preview, so their interfaces can change. To
+join a database to a gVPC, follow [First connection](docs/first-connection.md).
 
 ## Project status
 
@@ -178,8 +205,10 @@ describes every column.
 
 ## How it works
 
-The worker launches a helper process, which joins the gVPC through Datum Connect
-and runs a userspace TCP/IP stack on the device's IPv6 address. When a peer
+The worker launches a helper process, which uses connect-go to open a tunnel to a
+Connect gateway. The tunnel carries IP packets over HTTP/3 or HTTP/2 (MASQUE
+CONNECT-IP, [RFC 9484](https://datatracker.ietf.org/doc/rfc9484/)). The helper
+runs a userspace TCP/IP stack on the device's IPv6 address. When a peer
 connects, the helper checks its source address against the policy before it
 answers. For an admitted peer, the helper opens a loopback connection to
 PostgreSQL from the address that the policy names.
@@ -203,6 +232,16 @@ boundaries.
 
 The [documentation index](docs/README.md) also lists the helper contract and the
 research notes.
+
+### Learn more about Datum
+
+- [Meet me in the Galactic VPC](https://www.datum.net/blog/galactic-vpc-backbone):
+  what a gVPC is, and the ways to connect to one.
+- [It's not magic, it's just IPv6](https://www.datum.net/blog/ipv6-datum-compute):
+  how Datum assigns the addresses that you use in the policy file.
+- [gVPC addressing](https://www.datum.net/docs/galactic-vpc/networks/addressing)
+  and [private DNS](https://www.datum.net/docs/domain-dns/private-dns): reference
+  for network prefixes and `datum.internal` names.
 
 ## Contributing
 

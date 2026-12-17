@@ -12,6 +12,14 @@ compiled module (`pg_connect_version()`) and the helper
 (`pgc-supervised-v1`) and the status format (`PGCS0001`) between the extension
 and the helper are versioned separately.
 
+## [Unreleased]
+
+### Changed
+
+- The README and guides explain that pg-connect is built on connect-go and how it
+  relates to Datum Connect, Connectors, gVPC, and Galactic. They link to Datum's
+  documentation, source code, and blog posts.
+
 ## [0.1.2] - 2026-12-17
 
 First release published on GitHub.

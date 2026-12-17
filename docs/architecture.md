@@ -2,7 +2,8 @@
 
 [Documentation](README.md) · [Project overview](../README.md)
 
-pg-connect makes a PostgreSQL server a device on a Datum gVPC. Peers on the
+pg-connect makes a PostgreSQL server a device on a Datum
+[gVPC](https://www.datum.net/docs/galactic-vpc/overview). Peers on the
 network open ordinary TCP connections to the device's IPv6 address, port 5432.
 The PostgreSQL protocol, TLS, and login are unchanged.
 
@@ -16,6 +17,22 @@ flowchart LR
     helper <-->|"TCP from 127.0.1.x"| db[("PostgreSQL backend")]
   end
 ```
+
+## What comes from Datum and what pg-connect adds
+
+| Layer | Provided by |
+| --- | --- |
+| Private network between locations | gVPC, which runs on [Galactic](https://www.datum.net/docs/platform/galactic) |
+| Managed entry point to the network | A Datum Connect gateway (`ConnectGateway`) |
+| The database's identity and its membership in the network | A `Connector` and a `ConnectNetworkBinding`, which `register` creates |
+| Tunnel, reconnects, and HTTP/3 to HTTP/2 fallback | [connect-go](https://github.com/datum-cloud/connect-go), linked into the helper |
+| Device key tokens, TCP/IP stack, peer admission, and loopback mapping | The pg-connect helper |
+| Start, restart, stop, and SQL status | The pg-connect extension |
+
+[`connectd`](https://github.com/datum-cloud/connect), Datum's own daemon, uses the
+same SDK to join a whole machine through a TUN device. pg-connect replaces the TUN
+device with a userspace TCP/IP stack, so only PostgreSQL's port is on the network
+and nothing runs as root.
 
 ## Processes
 
@@ -64,7 +81,8 @@ The full interface is in the [helper contract](helper-contract.md).
 
 1. The helper connects to the Connect gateway named by `pg_connect.authority`
    over HTTP/3 (UDP 443), or HTTP/2 (TCP 443) if HTTP/3 fails or
-   `pg_connect.http = h2`. It uses connect-go, Datum's MASQUE CONNECT-IP client.
+   `pg_connect.http = h2`. The tunnel is connect-go's implementation of
+   MASQUE CONNECT-IP ([RFC 9484](https://datatracker.ietf.org/doc/rfc9484/)).
 2. Connect assigns the device's `/96`. The helper serves the first address after
    the prefix (prefix plus one) on `listen_port` (5432). It uses the gVisor
    TCP/IP library inside the Go process. No container sandbox, host TUN

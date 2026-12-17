@@ -25,5 +25,35 @@
 - [Research notes](research/README.md): findings from live runs against Datum Connect, and the reasons behind the design.
 - [Artwork sources](assets/README.md)
 
+## Related Datum resources
+
+pg-connect is built on connect-go and is part of the Datum Connect ecosystem.
+[Where pg-connect fits](../README.md#where-pg-connect-fits) explains how the parts
+relate.
+
+Documentation:
+
+- [Galactic VPC](https://www.datum.net/docs/galactic-vpc/overview): the private network that the database joins.
+- [gVPC addressing](https://www.datum.net/docs/galactic-vpc/networks/addressing): how networks, locations, and instances get IPv6 prefixes.
+- [Galactic](https://www.datum.net/docs/platform/galactic): the network that Datum runs gVPCs on.
+- [Connectors](https://www.datum.net/docs/connectors/overview): how you connect things outside Datum to the platform.
+- [Private DNS](https://www.datum.net/docs/domain-dns/private-dns): names inside a gVPC, such as `db1.datum.internal`.
+- [Compute](https://www.datum.net/docs/compute/overview): run the workloads that use the database.
+- [datumctl](https://www.datum.net/docs/datumctl/overview): the command-line tool that `register` uses.
+
+Source code:
+
+- [connect-go](https://github.com/datum-cloud/connect-go): the Go SDK that the helper uses. Datum also publishes SDKs for [Python](https://github.com/datum-cloud/connect-python) and [Node.js](https://github.com/datum-cloud/connect-node).
+- [connect](https://github.com/datum-cloud/connect): the `datumctl connect` plugin and the `connectd` daemon, which join a whole machine to a gVPC.
+- [galactic](https://github.com/datum-cloud/galactic): the source of Galactic.
+
+Blog posts:
+
+- [Meet me in the Galactic VPC](https://www.datum.net/blog/galactic-vpc-backbone)
+- [Private by default](https://www.datum.net/blog/private-by-default)
+- [It's not magic, it's just IPv6](https://www.datum.net/blog/ipv6-datum-compute)
+
+---
+
 pg-connect is experimental. Each guide states what was tested. Research notes
 describe individual runs and aren't a commitment about production behavior.
