@@ -75,6 +75,18 @@ statement marked *inferred* is an interpretation, not a direct observation.
   After an abrupt kill and an immediate restart, the new session was accepted
   in under a second. *Inferred:* the gateway holds a cleanly closed session for
   a drain period, but accepts a takeover of a live one.
+- **The helper rarely meets that hold.** In a later test of setting changes by reload,
+  the helper closed its session cleanly and a new one connected at once: 0 of 18
+  restarts got 503, nor did 3 of 3 after SIGKILL. One other restart, about 8 s after a
+  clean close because the key file was bad in between, met 503 for about 20 s. A
+  repeat of the same steps didn't. The cause is unknown.
+- **A setting that needs a new helper costs the drain time.** With no open session, the
+  new helper was ready 1.6 to 2.5 s after the reload. With one busy session, the old
+  helper used its whole `drain_timeout_ms` (3 s in the test) plus 0.3 s first. It
+  refuses new sessions meanwhile. The default drain time is 10 s.
+- **Readiness and statistics disagree briefly.** `pg_connect_ready()` turns true when
+  the helper serves its address, but `pg_connect_stats()` can be NULL or say
+  `connecting` for up to a second, until the next sample.
 - **Idle client tunnels died.** A `connectd` tunnel with no traffic ended after
   about 39 s, then met about 38 s of 503 on reconnect. We didn't confirm
   whether `connectd` sends keepalives. The server helper, which keeps its own

@@ -5,12 +5,13 @@
 #      (pg_connect.key_file / authority / vpc; system CA roots, no SNI or CA override)
 #   D  client: `connectd tunnel` with its own key + psql verify-full + SCRAM through the tunnel
 #   E  admission: policy narrowed to the client's /96, then to another prefix (refused)
-#   F  transports: the server forced to h3, then h2; the same psql checks on each
+#   F  transports: the server forced to h3, then h2, by reload; the same psql checks on each
+#   R  reload: limits under an open session, refused and malformed settings, recovery; PostgreSQL never restarts
 #   G  payload: 8 MiB COPY each way, timings only
 #   S  no secrets (keys, tokens) in any log
 # Objects are named pgc-live-<name> with label app=pgc-live. KEEP=1 keeps the Connectors/bindings;
 # the gateway $GATEWAY (pgc-live) is created if missing and is never deleted by this script.
-# Env: STAGES (default ACDEFGS)  KEEP  PROJECT  GATEWAY  HTTP_PROXY is NOT used in containers.
+# Env: STAGES (default ACDEFRGS)  KEEP  PROJECT  GATEWAY  HTTP_PROXY is NOT used in containers.
 # Prereqs: helper/scripts/build.sh; image localhost/pgc-sup-pg18:oauth; connectd built into
 #   test/live/work/connectd from github.com/datum-cloud/connect connect-daemon (cmd/connectd), e.g.
 #   podman run --rm -e GOTOOLCHAIN=local -e GOMODCACHE=/cache/gomod -v SRC/connect-daemon:/src:ro \
@@ -19,7 +20,7 @@
 set -euo pipefail
 . "$(dirname "$0")/lib.sh"
 exec > >(tee "$W/live.out") 2>&1
-STAGES=${STAGES:-ACDEFGS}
+STAGES=${STAGES:-ACDEFRGS}
 on() { [[ $STAGES == *$1* ]]; }
 trap 'down_all; [ "${KEEP:-0}" = 1 ] || cleanup_objs' EXIT
 cleanup_objs() { for n in db1 cli1; do rm_binding $n >/dev/null 2>&1 || true; rm_connector $n >/dev/null 2>&1 || true; done; }
@@ -56,7 +57,7 @@ if on D; then
   t0=$(now)
   check "psql (verify-full, SCRAM, channel_binding=require) reaches the server as $SIP" '[ "$(cpsql cli1 $SADDR "select inet_client_addr()" db1)" = $SIP ]'
   echo "  first connect+query: $(since "$t0") s"
-  check "server counts the session" '[ "$(pstat db1 "sessions_accepted >= 1")" = t ]'
+  sleep 1.5; check "server counts the session" '[ "$(pstat db1 "sessions_accepted >= 1")" = t ]'
   for i in 1 2 3 4 5; do t0=$(now); cpsql cli1 $SADDR 'select 1' db1 >/dev/null; echo "  connect+query $(since "$t0") s"; done
 fi
 
@@ -75,13 +76,52 @@ if on F && [ -n "${CADDR:-}" ]; then
   echo; echo "== F. transports (server forced; client stays on auto)"
   for h in h3 h2; do
     psql_srv db1 "alter system set pg_connect.http = '$h'" >/dev/null
-    t=$(pg_restart db1) || t=timeout; echo "  $h: ready after $t s"
+    t=$(pg_reload db1) || t=timeout; echo "  $h: new helper ready $t s after the reload"
     check "server up over $h" '[ "$(pstat db1 transport)" = '"$h"' ]'
     SADDR=$(pstat db1 "host(address)")
     check "psql over server $h" '[ "$(cpsql cli1 $SADDR "select inet_client_addr()" db1)" = $SIP ]'
   done
-  psql_srv db1 "alter system set pg_connect.http = 'auto'" >/dev/null; pg_restart db1 >/dev/null
+  psql_srv db1 "alter system set pg_connect.http = 'auto'" >/dev/null; echo "  auto: new helper ready $(pg_reload db1 || echo timeout) s after the reload"
   SADDR=$(pstat db1 "host(address)")
+fi
+
+if on R && [ -n "${CADDR:-}" ]; then
+  echo; echo "== R. setting changes by pg_reload_conf()"
+  sets() { psql_srv db1 "alter system set pg_connect.$1" >/dev/null; }
+  gen() { pstat db1 generation; }
+  loglines() { podman logs "$(pgname db1)" 2>&1 | grep -c -- "$1"; }
+  sleepers() { psql_srv db1 "select count(*) from pg_stat_activity where query = 'select pg_sleep(90)'"; }
+  pm0=$(psql_srv db1 "select pg_postmaster_start_time()"); g0=$(gen)
+  podman exec "$(pgname db1)" sh -c 'tr "\0" " " < /proc/$(pgrep -f pgc-supervised | head -1)/cmdline' | sed 's/^/  helper command line: /'; echo
+  check "no key path, gateway or gVPC on the helper command line" '! podman exec "$(pgname db1)" sh -c "tr \"\\0\" \" \" < /proc/\$(pgrep -f pgc-supervised | head -1)/cmdline" | grep -qE "key|gateway|datum|$B_VPC"'
+
+  podman exec -d -e PGPASSWORD=live "$(cliname cli1)" psql -X -q "host=db.live hostaddr=$SADDR user=postgres dbname=postgres sslmode=verify-full sslrootcert=/ca/db1-ca.crt" -c "select pg_sleep(90)"
+  for i in $(seq 100); do [ "$(sleepers)" = 1 ] && break; sleep 0.2; done
+  sets "max_connections = 1"; psql_srv db1 "select pg_reload_conf()" >/dev/null; sleep 2
+  check "limit lowered to 1 under an open session: it survives, same helper" '[ "$(sleepers)" = 1 ] && [ "$(gen)" = "$g0" ]'
+  check "a second session is refused" '! CT=6 cpsql cli1 $SADDR "select 1" db1 2>/dev/null'
+  sets "max_connections = 64"; psql_srv db1 "select pg_reload_conf()" >/dev/null; sleep 2
+  check "limit raised: a second session is admitted" '[ "$(cpsql cli1 $SADDR "select 1" db1)" = 1 ]'
+
+  printf 'not a policy\n' > "$W/bad"; podman cp "$W/bad" "$(pgname db1):/var/lib/postgresql/pgc/bad-policy"
+  podman exec -u root "$(pgname db1)" sh -c 'cd /var/lib/postgresql/pgc; cp bad-policy bad-key; chown postgres:postgres bad-*; chmod 600 bad-*'
+  sets "policy_file = '/var/lib/postgresql/pgc/bad-policy'"; sets "drain_timeout_ms = 1000"
+  psql_srv db1 "select pg_reload_conf()" >/dev/null; sleep 2
+  check "malformed policy: rejected, the session and the helper stay" '[ "$(sleepers)" = 1 ] && [ "$(gen)" = "$g0" ] && [ "$(loglines "policy reload failed")" -ge 1 ]'
+  sets "policy_file = '/var/lib/postgresql/pgc/policy'"
+  sets "key_file = '/var/lib/postgresql/pgc/missing'"; psql_srv db1 "select pg_reload_conf()" >/dev/null; sleep 1
+  check "missing key file: reload refused, the session and the helper stay" '[ "$(sleepers)" = 1 ] && [ "$(gen)" = "$g0" ] && [ "$(loglines "event=reload_refused")" -ge 1 ]'
+
+  sets "key_file = '/var/lib/postgresql/pgc/bad-key'"; psql_srv db1 "select pg_reload_conf()" >/dev/null; sleep 8
+  check "malformed key: the old helper is gone and the new one exits with code 2" '! ready db1 && [ "$(loglines "exit_code=2")" -ge 1 ]'
+  sets "key_file = '/var/lib/postgresql/pgc/key'"; tk=$(now); psql_srv db1 "select pg_reload_conf()" >/dev/null
+  t=$(wait_ready db1 180) || t=timeout; echo "  key corrected: ready again $t s after the reload"
+  check "the corrected key brings the tunnel back" '[ "$t" != timeout ]'
+  wait_up db1; SADDR=$(pstat db1 "host(address)")
+  echo "  first psql through the tunnel $(cli_data cli1 $SADDR db1 120 || echo TIMEOUT) s later"
+  check "psql works again" '[ "$(cpsql cli1 $SADDR "select 1" db1)" = 1 ]'
+  check "PostgreSQL never restarted" '[ "$(psql_srv db1 "select pg_postmaster_start_time()")" = "$pm0" ]'
+  podman logs "$(pgname db1)" 2>&1 | grep -E 'reload_|helper_exit|helper_stopping|retry in|exit 2|503|policy reload' | tail -25 | cut -c1-230 | sed 's/^/  log: /'
 fi
 
 if on G && [ -n "${CADDR:-}" ]; then
