@@ -288,13 +288,15 @@ SELECT pg_connect_start();
 SELECT * FROM pg_connect_status();
 ```
 
-Each change takes effect when its transaction commits:
+Each change takes effect when its transaction commits. A change rolled back to a
+savepoint is taken back, and a transaction that changed the setup, including
+`DROP EXTENSION pg_connect`, can't be prepared with `PREPARE TRANSACTION`.
 
 | Function | What it does |
 | --- | --- |
 | `pg_connect_public_key()` | Returns the device's public key, and creates the key the first time. |
 | `pg_connect_configure(authority, vpc)` | Sets the gateway. A change starts a new helper. |
-| `pg_connect_allow(prefix [, source])` | Admits peers in an IPv6 prefix and returns the loopback address their sessions come from, for `pg_hba.conf`. Without `source`, it picks the next free address from `127.0.1.17`. Live. |
+| `pg_connect_allow(prefix [, source])` | Admits peers in an IPv6 prefix and returns the loopback address their sessions come from, for `pg_hba.conf`. Without `source`, it picks an address from `127.0.1.17` upward that was never handed out before, so a new peer can't match a `pg_hba.conf` rule left over for a denied one. To reuse an address on purpose, pass it as `source`. Live. |
 | `pg_connect_deny(prefix)` | Removes a prefix and resets its sessions. Live. |
 | `pg_connect_peers()` | Lists the prefixes and their addresses. |
 | `pg_connect_start()`, `pg_connect_stop()` | Start or stop the tunnel. It stays started across server restarts. `pg_connect_start()` also resumes a parked worker. |

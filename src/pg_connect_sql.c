@@ -46,14 +46,19 @@
 #define PGC_SCHEMA "pgconnect"
 #define HEX_KEY_LENGTH 64
 #define MAX_PEERS 1000
-/* 127.0.1.17, where automatic loopback sources start, and the last one. */
+/*
+ * 127.0.1.17, where automatic loopback sources start, and the last one. An address is
+ * handed out automatically only once: pg_hba.conf may still have a rule for a peer that
+ * was denied, and a new peer must not inherit it.
+ */
 #define FIRST_SOURCE 0x7f000111
 #define LAST_SOURCE 0x7f00fffe
 
 /* Columns of pgconnect.settings, in order. The table has one row, or none. */
 enum
 {
-    SET_AUTHORITY, SET_VPC, SET_STARTED, SET_PRIVATE, SET_PUBLIC, SET_NEXT_PRIVATE, SET_NEXT_PUBLIC, SET_COLUMNS
+    SET_AUTHORITY, SET_VPC, SET_STARTED, SET_PRIVATE, SET_PUBLIC, SET_NEXT_PRIVATE, SET_NEXT_PUBLIC, SET_NEXT_SOURCE,
+    SET_COLUMNS
 };
 enum { PEER_PREFIX, PEER_SOURCE, PEER_COLUMNS };
 
@@ -63,9 +68,24 @@ typedef struct Settings
     bool nulls[SET_COLUMNS];
 } Settings;
 
-static bool wake_pending = false;     /* wake the supervisor at commit */
-static bool change_pending = false;   /* a function here changed the setup */
-static bool start_pending = false;
+/* What to do when this transaction commits. */
+typedef struct Pending
+{
+    bool wake;                  /* wake the supervisor */
+    bool change;                /* the setup changed: PREPARE TRANSACTION would hide it */
+    bool start;                 /* pg_connect_start() ran: unpark */
+} Pending;
+
+/* The flags as they were when a subtransaction began, to restore if it rolls back. */
+typedef struct SavedPending
+{
+    SubTransactionId subid;
+    Pending pending;
+    struct SavedPending *next;
+} SavedPending;
+
+static Pending pending;
+static SavedPending *saved_pending = NULL;  /* in TopTransactionContext */
 static object_access_hook_type previous_object_access_hook = NULL;
 
 /* ---- Wake the supervisor when a change commits -------------------------- */
@@ -73,23 +93,57 @@ static object_access_hook_type previous_object_access_hook = NULL;
 static void
 xact_callback(XactEvent event, void *arg)
 {
-    if (!wake_pending)
-        return;
     switch (event)
     {
         case XACT_EVENT_PRE_PREPARE:
-            /* Nobody would be told when it commits. */
-            if (change_pending)
+            /* COMMIT PREPARED, perhaps in another session, would tell nobody. */
+            if (pending.change)
                 ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
                                 errmsg("cannot PREPARE a transaction that changed the pg_connect setup")));
             break;
         case XACT_EVENT_COMMIT:
-            pgc_wake_supervisor(start_pending);
-            wake_pending = change_pending = start_pending = false;
+            if (pending.wake)
+                pgc_wake_supervisor(pending.start);
+            memset(&pending, 0, sizeof(pending));
+            saved_pending = NULL;
             break;
         case XACT_EVENT_ABORT:
         case XACT_EVENT_PREPARE:
-            wake_pending = change_pending = start_pending = false;
+            memset(&pending, 0, sizeof(pending));
+            saved_pending = NULL;
+            break;
+        default:
+            break;
+    }
+}
+
+/* A rolled-back savepoint takes back what its functions asked for. */
+static void
+subxact_callback(SubXactEvent event, SubTransactionId mySubid, SubTransactionId parentSubid, void *arg)
+{
+    switch (event)
+    {
+        case SUBXACT_EVENT_START_SUB:
+        {
+            SavedPending *saved = MemoryContextAlloc(TopTransactionContext, sizeof(SavedPending));
+
+            saved->subid = mySubid;
+            saved->pending = pending;
+            saved->next = saved_pending;
+            saved_pending = saved;
+            break;
+        }
+        case SUBXACT_EVENT_COMMIT_SUB:
+        case SUBXACT_EVENT_ABORT_SUB:
+            if (saved_pending != NULL && saved_pending->subid == mySubid)
+            {
+                SavedPending *saved = saved_pending;
+
+                if (event == SUBXACT_EVENT_ABORT_SUB)
+                    pending = saved->pending;
+                saved_pending = saved->next;
+                pfree(saved);
+            }
             break;
         default:
             break;
@@ -97,22 +151,32 @@ xact_callback(XactEvent event, void *arg)
 }
 
 /*
- * CREATE, ALTER and DROP EXTENSION change what the supervisor finds; DROP must stop the
- * tunnel. Any extension will do: the supervisor reads its setup again, which is cheap.
+ * CREATE, ALTER and DROP EXTENSION change what the supervisor finds. Any extension will
+ * do: the supervisor reads its setup again, which is cheap. Dropping pg_connect must stop
+ * the tunnel, so it also counts as a change that can't be prepared.
  */
 static void
 object_access(ObjectAccessType access, Oid classId, Oid objectId, int subId, void *arg)
 {
     if (previous_object_access_hook)
         previous_object_access_hook(access, classId, objectId, subId, arg);
-    if (classId == ExtensionRelationId && (access == OAT_POST_CREATE || access == OAT_POST_ALTER || access == OAT_DROP))
-        wake_pending = true;
+    if (classId != ExtensionRelationId || (access != OAT_POST_CREATE && access != OAT_POST_ALTER && access != OAT_DROP))
+        return;
+    pending.wake = true;
+    if (access == OAT_DROP)
+    {
+        char *name = get_extension_name(objectId);
+
+        if (name != NULL && strcmp(name, "pg_connect") == 0)
+            pending.change = true;
+    }
 }
 
 void
 pgc_sql_init(void)
 {
     RegisterXactCallback(xact_callback, NULL);
+    RegisterSubXactCallback(subxact_callback, NULL);
     previous_object_access_hook = object_access_hook;
     object_access_hook = object_access;
 }
@@ -167,13 +231,22 @@ typedef struct TableScan
     SysScanDesc scan;
 } TableScan;
 
-/* Reads the newest committed rows and this transaction's own, at any isolation level. */
+/*
+ * With no snapshot, reads the newest committed rows and this transaction's own, at any
+ * isolation level.
+ */
+static void
+begin_scan_at(TableScan *s, Relation rel, Snapshot snapshot)
+{
+    s->rel = rel;
+    s->snapshot = RegisterSnapshot(snapshot ? snapshot : GetLatestSnapshot());
+    s->scan = systable_beginscan(rel, InvalidOid, false, s->snapshot, 0, NULL);
+}
+
 static void
 begin_scan(TableScan *s, Relation rel)
 {
-    s->rel = rel;
-    s->snapshot = RegisterSnapshot(GetLatestSnapshot());
-    s->scan = systable_beginscan(rel, InvalidOid, false, s->snapshot, 0, NULL);
+    begin_scan_at(s, rel, NULL);
 }
 
 static void
@@ -203,7 +276,7 @@ delete_row(Relation rel, HeapTuple tuple)
 
 /* Returns false, and empty settings, when there is no row yet. */
 static bool
-load_settings(Relation rel, Settings *s)
+load_settings_at(Relation rel, Settings *s, Snapshot snapshot)
 {
     TableScan scan;
     HeapTuple tuple;
@@ -213,12 +286,18 @@ load_settings(Relation rel, Settings *s)
         s->nulls[i] = true;
     s->values[SET_STARTED] = BoolGetDatum(false);
     s->nulls[SET_STARTED] = false;
-    begin_scan(&scan, rel);
+    begin_scan_at(&scan, rel, snapshot);
     tuple = systable_getnext(scan.scan);
     if (tuple != NULL)
         heap_deform_tuple(heap_copytuple(tuple), RelationGetDescr(rel), s->values, s->nulls);
     end_scan(&scan);
     return tuple != NULL;
+}
+
+static bool
+load_settings(Relation rel, Settings *s)
+{
+    return load_settings_at(rel, s, NULL);
 }
 
 static void
@@ -277,7 +356,7 @@ static void
 end_change(Relation rel)
 {
     table_close(rel, NoLock);
-    wake_pending = change_pending = true;
+    pending.wake = pending.change = true;
 }
 
 /* ---- Device key --------------------------------------------------------- */
@@ -455,7 +534,7 @@ pg_connect_start(PG_FUNCTION_ARGS)
     s.values[SET_STARTED] = BoolGetDatum(true);
     store_settings(rel, &s);
     end_change(rel);
-    start_pending = true;
+    pending.start = true;
     PG_RETURN_VOID();
 }
 
@@ -472,7 +551,7 @@ pg_connect_stop(PG_FUNCTION_ARGS)
         store_settings(rel, &s);
     }
     end_change(rel);
-    start_pending = false;
+    pending.start = false;
     PG_RETURN_VOID();
 }
 
@@ -516,8 +595,9 @@ pg_connect_allow(PG_FUNCTION_ARGS)
     Relation lock, rel;
     TableScan scan;
     HeapTuple tuple;
+    Settings s;
     inet *prefix;
-    uint32 chosen = 0;
+    uint32 chosen = 0, next;
     uint32 used[MAX_PEERS];
     int nused = 0, i;
     bool exists = false, changed = true;
@@ -532,6 +612,8 @@ pg_connect_allow(PG_FUNCTION_ARGS)
     if (!PG_ARGISNULL(1))
         chosen = source_number(PG_GETARG_INET_PP(1));
     lock = begin_change("pg_connect_allow()");
+    load_settings(lock, &s);
+    next = s.nulls[SET_NEXT_SOURCE] ? FIRST_SOURCE : (uint32) Max(DatumGetInt64(s.values[SET_NEXT_SOURCE]), FIRST_SOURCE);
     rel = open_table("peers", PEER_COLUMNS, RowExclusiveLock);
     begin_scan(&scan, rel);
     while ((tuple = systable_getnext(scan.scan)) != NULL)
@@ -557,13 +639,24 @@ pg_connect_allow(PG_FUNCTION_ARGS)
         ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED), errmsg("cannot have more than %d peer rules", MAX_PEERS)));
     if (chosen == 0)
     {
-        for (chosen = FIRST_SOURCE; chosen <= LAST_SOURCE; chosen++)
+        for (chosen = next; chosen <= LAST_SOURCE; chosen++)
         {
             for (i = 0; i < nused && used[i] != chosen; i++)
                 ;
             if (i == nused)
                 break;
         }
+        if (chosen > LAST_SOURCE)
+            ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+                            errmsg("every loopback address for automatic use has been handed out"),
+                            errhint("Pass the source address to pg_connect_allow().")));
+    }
+    /* An explicit address in the automatic range also moves the counter past it. */
+    if (chosen >= next && chosen <= LAST_SOURCE)
+    {
+        s.values[SET_NEXT_SOURCE] = Int64GetDatum((int64) chosen + 1);
+        s.nulls[SET_NEXT_SOURCE] = false;
+        store_settings(lock, &s);
     }
     snprintf(text, sizeof(text), "%u.%u.%u.%u", chosen >> 24, chosen >> 16 & 255, chosen >> 8 & 255, chosen & 255);
     values[PEER_PREFIX] = InetPGetDatum(prefix);
@@ -684,14 +777,16 @@ pgc_sql_read(PgcSqlConfig *config)
         StringInfoData policy;
         char *authority, *vpc, *key;
         MemoryContext previous;
+        /* One snapshot, so that a commit between the two scans can't mix two setups. */
+        Snapshot snapshot = RegisterSnapshot(GetLatestSnapshot());
 
-        load_settings(settings, &s);
+        load_settings_at(settings, &s, snapshot);
         authority = get_text(&s, SET_AUTHORITY);
         vpc = get_text(&s, SET_VPC);
         key = get_text(&s, SET_PRIVATE);
         initStringInfo(&policy);
         appendStringInfoString(&policy, "# from pg_connect_allow()\n");     /* never empty */
-        begin_scan(&scan, peers);
+        begin_scan_at(&scan, peers, snapshot);
         while ((tuple = systable_getnext(scan.scan)) != NULL)
         {
             Datum values[PEER_COLUMNS];
@@ -702,6 +797,7 @@ pgc_sql_read(PgcSqlConfig *config)
                              DatumGetCString(DirectFunctionCall1(inet_out, values[PEER_SOURCE])));
         }
         end_scan(&scan);
+        UnregisterSnapshot(snapshot);
         previous = MemoryContextSwitchTo(context);
         config->installed = true;
         config->started = DatumGetBool(s.values[SET_STARTED]);

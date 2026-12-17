@@ -64,7 +64,8 @@ CREATE TABLE pgconnect.settings (
     private_key text,
     public_key text,
     next_private_key text,
-    next_public_key text
+    next_public_key text,
+    next_source bigint          -- the next loopback address pg_connect_allow() may pick
 );
 CREATE TABLE pgconnect.peers (
     prefix cidr NOT NULL,

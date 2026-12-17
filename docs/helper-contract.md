@@ -315,8 +315,10 @@ gateway as `authority` and `vpc`, the device key as `key`, and the peers as
   keygen --key-file -`, which prints `<seed hex> <public key hex>` and stores nothing.
   The key reaches the server through a pipe. No function returns it.
 - A change takes effect when its transaction commits. A commit callback wakes the
-  worker, which reads the tables with the newest snapshot and never waits for a
-  lock. `PREPARE TRANSACTION` is refused after a change.
+  worker, which reads both tables with one snapshot and never waits for a lock. A
+  savepoint rollback takes back what its functions asked for. `PREPARE TRANSACTION`
+  is refused after a change or `DROP EXTENSION pg_connect`.
+- `pg_connect_allow()` hands out each loopback address automatically only once.
 - `DROP EXTENSION` stops the tunnel.
 
 ## 7. OAuth verification

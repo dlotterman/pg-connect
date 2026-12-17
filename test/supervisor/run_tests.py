@@ -909,7 +909,7 @@ def t_sql_setup(ctx):
     c.sql("SELECT pg_connect_configure('gw.example:443', 'ns/vpc')")
     assert c.sql("SELECT pg_connect_allow('fd20::/64')") == '127.0.1.17'
     assert c.sql("SELECT pg_connect_allow('fd21::/64', '127.0.1.40')") == '127.0.1.40'
-    assert c.sql("SELECT pg_connect_allow('fd22::/64')") == '127.0.1.18'
+    assert c.sql("SELECT pg_connect_allow('fd22::/64')") == '127.0.1.41', 'past the explicit 127.0.1.40'
     assert c.sql("SELECT pg_connect_allow('fd20::/64')") == '127.0.1.17', 'a second allow keeps the source'
     sql_error(c, "SELECT pg_connect_allow('10.0.0.0/8')", 'not an IPv6 prefix')
     sql_error(c, "SELECT pg_connect_allow('::ffff:0:0/96')", 'IPv4 address in IPv6 form')
@@ -926,27 +926,29 @@ def t_sql_setup(ctx):
     assert len(key) == 1 and re.fullmatch('key=[0-9a-f]{64}', key[0]), settings
     assert 'authority=gw.example:443' in settings and 'vpc=ns/vpc' in settings, settings
     text = [x for x in settings if x.startswith('policy-text=')][0]
-    for rule in ('fd20::/64 127.0.1.17', 'fd21::/64 127.0.1.40', 'fd22::/64 127.0.1.18'):
+    for rule in ('fd20::/64 127.0.1.17', 'fd21::/64 127.0.1.40', 'fd22::/64 127.0.1.41'):
         assert rule in text, (rule, text)
     assert not any(x.startswith(('policy=', 'key-file=')) for x in settings), settings
     pid = c.helper_pids()[0]
 
     # Peers change while sessions stay open; a rolled-back change sends nothing.
-    assert c.sql("SELECT pg_connect_allow('fd24::/64')") == '127.0.1.19'
+    assert c.sql("SELECT pg_connect_allow('fd24::/64')") == '127.0.1.42'
     wait_until(lambda: c.updates() == 1, 5, 'live update')
-    assert 'fd24::/64 127.0.1.19' in c.hup_out.read_text()
+    assert 'fd24::/64 127.0.1.42' in c.hup_out.read_text()
     assert c.sql("SELECT pg_connect_deny('fd24::/64')") == 't' and c.sql("SELECT pg_connect_deny('fd24::/64')") == 'f'
     wait_until(lambda: c.updates() == 2, 5, 'live update after deny')
-    # One statement sees its own earlier changes.
+    # One statement sees its own earlier changes. A denied peer's address is never handed out again.
     assert c.sql("SELECT pg_connect_deny('fd22::/64') || ',' || pg_connect_deny('fd22::/64') || ',' || "
-                 "host(pg_connect_allow('fd22::/64')) || ',' || host(pg_connect_allow('fd22::/64'))") == 'true,false,127.0.1.18,127.0.1.18'
+                 "host(pg_connect_allow('fd22::/64')) || ',' || host(pg_connect_allow('fd22::/64'))") == 'true,false,127.0.1.43,127.0.1.43'
+    assert c.sql("SELECT pg_connect_allow('fd26::/64', '127.0.1.42')") == '127.0.1.42', 'deliberate reuse'
+    assert c.sql("SELECT pg_connect_deny('fd26::/64')") == 't'
     time.sleep(1)
     n = c.updates()
     c.sql("BEGIN; SELECT pg_connect_allow('fd25::/64'); ROLLBACK")
     time.sleep(1)
     assert c.updates() == n and c.helper_pids() == [pid]
     assert c.sql("SELECT string_agg(prefix || ' ' || host(source), ',' ORDER BY source) FROM pg_connect_peers()") \
-        == 'fd20::/64 127.0.1.17,fd22::/64 127.0.1.18,fd21::/64 127.0.1.40', c.sql('SELECT * FROM pg_connect_peers()')
+        == 'fd20::/64 127.0.1.17,fd21::/64 127.0.1.40,fd22::/64 127.0.1.43', c.sql('SELECT * FROM pg_connect_peers()')
 
     # Nobody reads the tables directly, not even pg_read_all_data; no one but a superuser runs the functions.
     c.sql('CREATE ROLE pgc_reader LOGIN IN ROLE pg_read_all_data')
@@ -1001,7 +1003,7 @@ def status_any(c):
 
 def t_sql_park(ctx):
     """A replaced session parks the SQL setup; peer changes don't resume it; pg_connect_start() does. A key the helper can't make fails cleanly."""
-    c = ctx.cluster(sql_mode=True, script='S;R;exit:4').start()
+    c = ctx.cluster(sql_mode=True, script='S;R;exit:4', conf='max_prepared_transactions = 2').start()
     (c.dir / 'keygen.fail').touch()
     sql_error(c, 'SELECT pg_connect_public_key()', 'did not create a key')
     (c.dir / 'keygen.fail').unlink()
@@ -1011,12 +1013,23 @@ def t_sql_park(ctx):
     assert 'pg_connect_start()' in status(c)['detail']
     c.set_script('S;R;loop')
     c.sql("SELECT pg_connect_allow('fd21::/64')")
+    # A start that a savepoint took back doesn't unpark.
+    c.sql("BEGIN; SAVEPOINT a; SELECT pg_connect_start(); ROLLBACK TO a; COMMIT")
     time.sleep(1.5)
     assert status(c)['state'] == 'parked' and len(c.helper_pids()) == 1
-    c.sql('SELECT pg_connect_start()')
+    # A stop that a savepoint took back doesn't cancel the start before it.
+    c.sql("BEGIN; SELECT pg_connect_start(); SAVEPOINT a; SELECT pg_connect_stop(); ROLLBACK TO a; COMMIT")
     c.wait_ready()
     assert len(c.helper_pids()) == 2
-    sql_error(c, "BEGIN; SELECT pg_connect_allow('fd22::/64'); PREPARE TRANSACTION 'x'", 'PREPARE')
+    # A change can't be prepared: COMMIT PREPARED would tell the worker nothing.
+    sql_error(c, "BEGIN; SELECT pg_connect_allow('fd22::/64'); PREPARE TRANSACTION 'x'",
+              'cannot PREPARE a transaction that changed the pg_connect setup')
+    sql_error(c, "BEGIN; DROP EXTENSION pg_connect; PREPARE TRANSACTION 'y'",
+              'cannot PREPARE a transaction that changed the pg_connect setup')
+    # Other extensions can still be prepared.
+    c.sql("BEGIN; CREATE EXTENSION citext; PREPARE TRANSACTION 'z'")
+    c.sql("COMMIT PREPARED 'z'")
+    assert c.sql("SELECT count(*) FROM pg_prepared_xacts") == '0' and c.ready()
 
 
 def t_sql_logical(ctx):

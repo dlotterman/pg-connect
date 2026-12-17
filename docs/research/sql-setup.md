@@ -124,7 +124,9 @@ command line or in the environment, where other processes can read it.
 ## Peers and `pg_hba.conf`
 
 `pg_connect_allow()` assigns a loopback address to each rule, from `127.0.1.17`
-upward. An administrator who can't edit `pg_hba.conf` relies on its existing rules.
+upward, and never hands out the same address twice: a `pg_hba.conf` rule left over
+for a denied peer must not admit a new one. A stored counter records the next
+address. An explicit `source` reuses an address on purpose. An administrator who can't edit `pg_hba.conf` relies on its existing rules.
 Many servers trust `127.0.0.1/32`, so the helper already refuses that address as a
 source. Other loopback addresses reach the server's general password rule.
 
@@ -146,6 +148,12 @@ Each step is one pull request that leaves the extension working:
 1. The fd 4 channel and live updates, still fed from the existing settings. Built.
 2. The tables, the SQL functions, and the worker's database connection. Built; see
    below.
+   - Step 2b: a short-lived reader worker. The supervisor stops connecting to a
+     database: on a change it starts a dynamic background worker that reads the
+     tables, passes the setup back through shared memory, and exits. Then `DROP
+     DATABASE` and `CREATE DATABASE ... TEMPLATE` work on `pg_connect.database`, a
+     missing database is a status rather than a worker that restarts every second, and
+     no reading error can reach the supervisor.
 3. `pg_connect.autostart` and `pg_connect.instance`, the TLS check, and `register` output as SQL.
 4. The guides, with SQL as the main path.
 
@@ -154,8 +162,8 @@ Each step is one pull request that leaves the extension working:
 - The worker connects to `pg_connect.database` only when no tunnel setting is in
   `postgresql.conf`, and stays connected. While it is connected, `DROP DATABASE` and
   `CREATE DATABASE ... TEMPLATE` refuse that database.
-- The worker reads the tables in a transaction of its own, with the newest snapshot,
-  and never waits for a lock. A reading error is logged and leaves the helper running.
+- The worker reads both tables in a transaction of its own, with one snapshot, and
+  never waits for a lock. A reading error is logged and leaves the helper running.
 - The helper makes the key (`keygen --key-file -`), so the extension needs no
   cryptography code. The key reaches the server through a pipe.
 - A replaced helper gets SIGINT and drains for at most 1 second. Stopping the tunnel
@@ -166,6 +174,12 @@ Each step is one pull request that leaves the extension working:
   functions was ready 1.8 s after `pg_connect_start()`, and the first query through
   the tunnel succeeded 1.9 s later. `pg_connect_deny()` and `pg_connect_allow()` took
   effect within a second without a new helper (*measured*, `test/live/run.sh` stage Q).
+- The flags that tell the worker about a change follow savepoints: a rolled-back
+  `pg_connect_start()` doesn't unpark, and a rolled-back `pg_connect_stop()` doesn't
+  cancel an earlier start.
+- Until step 2b, the worker's connection blocks `DROP DATABASE` and `CREATE DATABASE
+  ... TEMPLATE` on `pg_connect.database`, and a missing database makes the worker exit
+  with FATAL and restart every second.
 - Until step 3, `pg_connect_start()` is remembered with no timeline or instance: a
   promoted standby or a restored copy starts the tunnel, and takes over the session.
 
