@@ -35,11 +35,14 @@ const (
 )
 
 func serve(args []string, supervised bool) int {
-	// SIGHUP is blocked across the supervisor's exec and Go unblocks it, but
-	// a SIGHUP that is already pending would kill us by default. Take the
-	// signals before anything else.
+	// SIGHUP would kill us by default. Take the signals before anything else.
+	// Under the worker, changes arrive on the configuration channel instead.
 	hup := make(chan os.Signal, 4)
-	signal.Notify(hup, syscall.SIGHUP)
+	if supervised {
+		signal.Ignore(syscall.SIGHUP)
+	} else {
+		signal.Notify(hup, syscall.SIGHUP)
+	}
 	termSigs := []os.Signal{syscall.SIGTERM}
 	if !supervised {
 		termSigs = append(termSigs, os.Interrupt) // SIGINT is the supervisor's, not ours
@@ -47,7 +50,14 @@ func serve(args []string, supervised bool) int {
 	term := make(chan os.Signal, 4)
 	signal.Notify(term, termSigs...)
 
-	cfg, err := config.Parse(args, supervised)
+	var cfg *config.Config
+	var cfgCh *config.Channel
+	var err error
+	if supervised {
+		cfg, cfgCh, err = launchConfig(args)
+	} else {
+		cfg, err = config.Parse(args)
+	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "pg-connect-helper: config:", err)
 		return exitConfig
@@ -64,7 +74,7 @@ func serve(args []string, supervised bool) int {
 
 	var ch *status.Channel
 	if supervised {
-		if ch, err = status.Take(cfg.StatusFD); err != nil {
+		if ch, err = status.Take(config.StatusFD); err != nil {
 			return fail("status channel", err)
 		}
 	}
@@ -120,15 +130,17 @@ func serve(args []string, supervised bool) int {
 	devFailed := make(chan error, 2)
 	dev := &watchedDevice{Device: rawDev, failed: devFailed}
 
+	limiter := admission.New(limits(cfg))
 	mgr := splice.New(splice.Options{
 		Backend: cfg.Backend, Port: cfg.ListenPort,
 		SetupTimeout: cfg.SetupTimeout, Keepalive: cfg.Keepalive,
 		Policy: pol, Log: log,
-		Limiter: admission.New(admission.Limits{Pending: cfg.MaxPending, Global: cfg.MaxConnections, PerRule: cfg.MaxPerPeer}),
+		Limiter: limiter,
 	})
 	// Requests in flight are the dials (at most max-pending) plus the refusals
 	// being answered; beyond this the forwarder drops SYNs and peers retransmit.
-	tnet.SetSYNHandler(cfg.MaxPending*2+64, func(s *netstack.SYN) { mgr.HandleSYN(s) })
+	// It can't be resized, so it fits the largest max-pending, which can change.
+	tnet.SetSYNHandler(config.MaxPendingLimit*2+64, func(s *netstack.SYN) { mgr.HandleSYN(s) })
 
 	var setupMS atomic.Uint64 // last tunnel setup latency
 	stopPub := make(chan struct{})
@@ -141,9 +153,14 @@ func serve(args []string, supervised bool) int {
 	go func() { runErr <- client.Run(runCtx, dev) }()
 
 	loop := tunnelLoop{
-		log: log, mgr: mgr, stack: tnet, status: ch, setupMS: &setupMS,
-		term: term, hup: hup, drainTimeout: cfg.DrainTimeout,
+		log: log, mgr: mgr, limiter: limiter, stack: tnet, status: ch, setupMS: &setupMS,
+		term: term, hup: hup, cfg: cfg,
 		devFailed: devFailed, runErr: runErr, events: client.Events(),
+	}
+	if cfgCh != nil {
+		loop.updates = cfgCh.Updates(func(err error) {
+			log.Error("configuration not applied; keeping the old one", "err", err)
+		})
 	}
 	code, runEnded := loop.run()
 
@@ -156,6 +173,28 @@ func serve(args []string, supervised bool) int {
 	}
 	log.Info("exit", "code", code)
 	return code
+}
+
+// configWait bounds the wait for the first configuration. The worker queues it
+// before it starts the helper, so only a broken launch waits at all.
+const configWait = 5 * time.Second
+
+// launchConfig checks the supervised command line and takes the first
+// configuration from fd 4.
+func launchConfig(args []string) (*config.Config, *config.Channel, error) {
+	if err := config.CheckLaunch(args); err != nil {
+		return nil, nil, err
+	}
+	ch, err := config.TakeChannel(config.ConfigFD)
+	if err != nil {
+		return nil, nil, err
+	}
+	cfg, err := ch.Receive(configWait)
+	return cfg, ch, err
+}
+
+func limits(c *config.Config) admission.Limits {
+	return admission.Limits{Pending: c.MaxPending, Global: c.MaxConnections, PerRule: c.MaxPerPeer}
 }
 
 // credentialSource builds the per-attempt credential and checks, once, that

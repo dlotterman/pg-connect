@@ -3,7 +3,8 @@
 [Documentation](README.md) · [Project overview](../README.md)
 
 This page is the reference for the `pg_connect.*` settings and the `register`
-command. Set the values in `postgresql.conf`, and then restart PostgreSQL. If
+command. Set the values in `postgresql.conf` or with `ALTER SYSTEM`. After the first
+start, most changes [don't need a restart](#apply-a-change). If
 `shared_preload_libraries` already has a list, append `pg_connect` to it. Only a
 superuser can change these settings.
 
@@ -136,37 +137,63 @@ PostgreSQL from starting. When `enabled` is on, the library also checks that
 all required settings are present and exactly one credential is configured.
 The [file checks](#checks-at-every-helper-start) run later.
 
-| Setting | Default | Valid values | Passed as |
+| Setting | Default | Valid values | Applies |
 | --- | --- | --- | --- |
-| `enabled` | `off` | bool | (not passed) |
-| `helper_path` | `''` | absolute path; required when enabled | executable |
-| `authority` | `''` | non-empty, no whitespace; required when enabled | `--authority` |
-| `endpoint` | `''` | no whitespace; empty means the authority | `--endpoint` (omitted if empty) |
-| `server_name` | `''` | TLS name verified on the provider's certificate; empty means the authority's host | `--server-name` (omitted if empty) |
-| `vpc` | `''` | `namespace/name`; required when enabled | `--vpc` |
-| `ca_file` | `''` | absolute path; empty means system roots | `--ca-file` (omitted if empty) |
-| `key_file` | `''` | absolute path | `--key-file` (omitted if empty) |
-| `grant_file` | `''` | absolute path | `--grant-file` (omitted if empty) |
-| `policy_file` | `''` | absolute path; required when enabled | `--policy` |
-| `backend_address` | `127.0.0.1:5432` | IPv4 `127.x.y.z:port`, port 1-65535 | `--backend` |
-| `listen_port` | `5432` | 1-65535 | `--listen-port` |
-| `http` | `auto` | `auto`, `h3`, `h2` | `--http` |
-| `max_connections` | `64` | 1-1024 | `--max-connections` |
-| `max_pending` | `16` | 1-1024 | `--max-pending` |
-| `max_connections_per_peer` | `8` | 1-1024 per matching policy rule | `--max-connections-per-peer` |
-| `setup_timeout_ms` | `10000` | 1-120000 ms | `--setup-timeout-ms` |
-| `drain_timeout_ms` | `10000` | 1-120000 ms | `--drain-timeout-ms` |
-| `keepalive_ms` | `5000` | 1000-120000 ms | `--keepalive-ms` |
-| `oauth_issuer` | `''` | `https://...`, no query/fragment/userinfo | `--oauth-issuer` (omitted if empty) |
-| `oauth_audience` | `''` | no whitespace; **required with an issuer** | `--oauth-audience` |
-| `oauth_identity_claim` | `''` (= `email`) | `email` or `sub` | `--oauth-identity-claim` (omitted if empty) |
-| `oauth_ca_file` | `''` | absolute path; empty means system roots | `--oauth-ca-file` (omitted if empty) |
-| `oauth_socket` | `''` (= `$PGDATA/pg_connect_oauth.sock`) | absolute path, at most 107 bytes | `--oauth-socket` (the resolved path, whenever an issuer is set) |
-| `oauth_timeout_ms` | `2000` | 50-60000 ms | (read by the validator only) |
+| `enabled` | `off` | bool | Restart |
+| `helper_path` | `''` | absolute path; required when enabled | Restart |
+| `authority` | `''` | non-empty, no whitespace; required when enabled | New helper |
+| `endpoint` | `''` | no whitespace; empty means the authority | New helper |
+| `server_name` | `''` | TLS name verified on the provider's certificate; empty means the authority's host | New helper |
+| `vpc` | `''` | `namespace/name`; required when enabled | New helper |
+| `ca_file` | `''` | absolute path; empty means system roots | New helper |
+| `key_file` | `''` | absolute path | New helper |
+| `grant_file` | `''` | absolute path | New helper |
+| `policy_file` | `''` | absolute path; required when enabled | Live |
+| `backend_address` | `127.0.0.1:5432` | IPv4 `127.x.y.z:port`, port 1-65535 | New helper |
+| `listen_port` | `5432` | 1-65535 | New helper |
+| `http` | `auto` | `auto`, `h3`, `h2` | New helper |
+| `max_connections` | `64` | 1-1024 | Live |
+| `max_pending` | `16` | 1-1024 | Live |
+| `max_connections_per_peer` | `8` | 1-1024 per matching policy rule | Live |
+| `setup_timeout_ms` | `10000` | 1-120000 ms | Live |
+| `drain_timeout_ms` | `10000` | 1-120000 ms | Live |
+| `keepalive_ms` | `5000` | 1000-120000 ms | Live |
+| `oauth_issuer` | `''` | `https://...`, no query/fragment/userinfo | New helper |
+| `oauth_audience` | `''` | no whitespace; **required with an issuer** | New helper |
+| `oauth_identity_claim` | `''` (= `email`) | `email` or `sub` | New helper |
+| `oauth_ca_file` | `''` | absolute path; empty means system roots | New helper |
+| `oauth_socket` | `''` (= `$PGDATA/pg_connect_oauth.sock`) | absolute path, at most 107 bytes | New helper |
+| `oauth_timeout_ms` | `2000` | 50-60000 ms | Live |
 
 Exactly one of `key_file` and `grant_file` must be set when enabled. Time settings
 accept PostgreSQL units (`3s`). On shutdown the supervisor sends SIGTERM and waits
-`drain_timeout_ms` + 2 s before SIGKILL.
+`drain_timeout_ms` + 2 s before SIGKILL. If you lowered `drain_timeout_ms` while the
+helper was running, the supervisor still allows for the highest value it sent.
+
+### Apply a change
+
+Run `SELECT pg_reload_conf();`. The *Applies* column says what happens:
+
+- **Live:** the running helper uses the new value, and sessions stay open. Timers
+  apply to new sessions. Lowering a limit ends no session, but new ones are refused
+  until the count is below it. A policy change resets only the sessions that it
+  [no longer allows](operations.md#change-the-policy).
+- **New helper:** the worker stops the helper and starts another. This disconnects the
+  tunnelled sessions. PostgreSQL and its other connections keep running.
+- **Restart:** restart PostgreSQL.
+
+The worker checks new settings before it stops a helper. If a required setting is
+missing, settings conflict, or a file is missing or has the wrong type, size, owner, or
+mode, the worker logs `event=reload_refused` and the helper keeps its old settings.
+
+The worker doesn't check what is inside a file, or whether a gateway can be reached. If
+you switch to a malformed key, grant, or CA file, the worker stops the running helper, and
+the new one exits with code 2. The tunnel is then down until you correct the file or the
+setting and run `SELECT pg_reload_conf();` again. A malformed policy file is
+different: the running helper rejects it and keeps its old policy and limits.
+
+Correct refused settings before the next restart: PostgreSQL doesn't start
+with an invalid combination.
 
 ## When the helper exits
 

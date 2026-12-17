@@ -160,11 +160,23 @@ HBA"
   psql_srv "$n" "alter user postgres password 'live'" >/dev/null
   podman restart -t 20 "$c" >/dev/null; wait_pg "$n"
   psql_srv "$n" "create extension if not exists pg_connect" >/dev/null   # the SQL functions must exist before pg_connect_ready()
-  wait_ready "$n" "${READY_TIMEOUT:-180}" >/dev/null
+  wait_ready "$n" "${READY_TIMEOUT:-180}" >/dev/null && wait_up "$n"
 }
 pg_restart() { # name -> seconds until pg_connect_ready()
   local c; c=$(pgname "$1")
   podman restart -t 20 "$c" >/dev/null; wait_pg "$1"; wait_ready "$1" "${2:-180}"
+}
+# pg_connect_ready() turns true up to a second before a statistics sample says so: wait for that sample.
+wait_up() { for i in $(seq 100); do [ "$(pstat "$1" "state in ('up', 'fallback')" 2>/dev/null)" = t ] && return 0; sleep 0.1; done; return 1; }
+pg_reload() { # name [timeout_s]: apply settings that need a new helper -> seconds until that helper is ready
+  local g t0; g=$(pstat "$1" generation); t0=$(now)
+  psql_srv "$1" "select pg_reload_conf()" >/dev/null
+  while :; do
+    [ "$(psql_srv "$1" "select pg_connect_ready() and generation > ${g:-0} from pg_connect_stats()")" = t ] && break
+    [ "$(python3 -I -c "import sys;print(float(sys.argv[1])-float(sys.argv[2])>float(sys.argv[3]))" "$(now)" "$t0" "${2:-180}")" = True ] && return 1
+    sleep 0.2
+  done
+  since "$t0"; wait_up "$1"
 }
 set_policy() { # name "lines" [noreload]
   local c; c=$(pgname "$1"); printf '%s\n' "$2" > "$W/policy-$1"

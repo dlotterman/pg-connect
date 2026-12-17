@@ -221,6 +221,10 @@ class Cluster:
     def signal_worker(self, sig):
         os.kill(self.worker(), sig)
 
+    def updates(self):
+        """Configurations the fake helper received after its first one."""
+        return self.hup_out.read_text().splitlines().count('hup') if self.hup_out.exists() else 0
+
     def restart_helper(self, script=None, timeout=15, **extra):
         """SIGINT the worker, optionally after rewriting the script; wait for the next fork or refusal."""
         if script is not None:
@@ -473,7 +477,7 @@ def t_stale(ctx):
 
 
 def t_launch_hygiene(ctx):
-    """argv exactly per contract, empty GUCs omitted, fds/stdin/signals/parent-death, huge nofile limit."""
+    """argv and settings exactly per contract, empty GUCs omitted, fds/stdin/signals/parent-death, huge nofile limit."""
     c = ctx.cluster(script='S;R;loop')
     env_cmd = ['sh', '-c', f'ulimit -n $(ulimit -Hn); exec {BIN}/pg_ctl -D {c.data} -l {c.log} -w -t 20 start']
     t0 = time.monotonic()
@@ -488,58 +492,54 @@ def t_launch_hygiene(ctx):
     facts = parse_facts(c.argv_out)
     assert len(facts) == 1
     f = facts[0]
-    exp = ['--authority', 'gw.example:443', '--vpc', 'ns/vpc', '--key-file', str(c.keyf), '--policy', str(c.control),
-           '--backend', '127.0.0.1:5432', '--listen-port', '5432', '--http', 'auto', '--max-connections', '64',
-           '--max-pending', '16', '--max-connections-per-peer', '8', '--setup-timeout-ms', '10000',
-           '--drain-timeout-ms', '10000', '--keepalive-ms', '5000', '--status-fd', '3']
-    assert f['args'] == [str(c.helper), 'pgc-supervised-v1'] + exp, f['args']
-    assert f['fds'] == [0, 1, 2, 3], f['fds']
+    limits = ['max-connections=64', 'max-pending=16', 'max-connections-per-peer=8', 'setup-timeout-ms=10000',
+              'drain-timeout-ms=10000', 'keepalive-ms=5000']
+    launch = ['pgc-supervised-v2', '--status-fd', '3', '--config-fd', '4']
+    assert f['args'] == [str(c.helper)] + launch, f['args']
+    assert f['settings'] == ['authority=gw.example:443', 'vpc=ns/vpc', f'key-file={c.keyf}', 'backend=127.0.0.1:5432',
+                             'listen-port=5432', 'http=auto', f'policy={c.control}'] + limits, f['settings']
+    assert f['fds'] == [0, 1, 2, 3, 4], f['fds']
     assert f['stdin'] == '/dev/null', f['stdin']
-    assert f['cloexec'] == '1', 'helper sets FD_CLOEXEC on fd 3'
+    assert f['cloexec'] == '1', 'helper sets FD_CLOEXEC on fds 3 and 4'
     assert f['pdeathsig'] == '9', f['pdeathsig']
-    assert int(f['SigBlk'], 16) == 1 << (signal.SIGHUP - 1), f"blocked={f['SigBlk']}: only SIGHUP may stay blocked"
+    assert int(f['SigBlk'], 16) == 0, f"blocked={f['SigBlk']}: no signal may stay blocked"
     assert int(f['SigIgn'], 16) == 0 and int(f['SigCgt'], 16) == 0, f
     assert f['ppid'] == str(c.worker()), (f['ppid'], c.worker())
     ctx.note = f'nofile hard limit {nofile}; fork {forked - started:.2f}s after worker start'
     # Variant: grant instead of key, endpoint, CA, non-default values.
     d = ctx.cluster(name='variant', script='S;R;loop', key=False, conf='\n'.join([
         f"pg_connect.grant_file = '{ctx.dir_of('grant')}'", "pg_connect.endpoint = 'edge.example:8443'",
+        "pg_connect.server_name = 'edge.example'",
         f"pg_connect.ca_file = '{ctx.dir_of('ca')}'", "pg_connect.http = 'h2'", 'pg_connect.listen_port = 5433',
         "pg_connect.backend_address = '127.0.0.9:6543'", 'pg_connect.max_connections = 7', 'pg_connect.max_pending = 3',
         'pg_connect.max_connections_per_peer = 2', 'pg_connect.setup_timeout_ms = 2500',
         'pg_connect.drain_timeout_ms = 3s', 'pg_connect.keepalive_ms = 2000']))
     d.start()
     d.wait_ready()
-    exp = ['--authority', 'gw.example:443', '--endpoint', 'edge.example:8443', '--vpc', 'ns/vpc', '--ca-file', str(ctx.dir_of('ca')),
-           '--grant-file', str(ctx.dir_of('grant')), '--policy', str(d.control), '--backend', '127.0.0.9:6543',
-           '--listen-port', '5433', '--http', 'h2', '--max-connections', '7', '--max-pending', '3',
-           '--max-connections-per-peer', '2', '--setup-timeout-ms', '2500', '--drain-timeout-ms', '3000',
-           '--keepalive-ms', '2000', '--status-fd', '3']
-    got = parse_facts(d.argv_out)[0]['args']
-    assert got == [str(d.helper), 'pgc-supervised-v1'] + exp, got
-    # Variant: OAuth settings become --oauth-* flags just before --status-fd; the socket defaults to $PGDATA.
+    got = parse_facts(d.argv_out)[0]
+    assert got['args'] == [str(d.helper)] + launch, got['args']
+    assert got['settings'] == ['authority=gw.example:443', 'endpoint=edge.example:8443', 'server-name=edge.example', 'vpc=ns/vpc',
+                               f"ca-file={ctx.dir_of('ca')}", f"grant-file={ctx.dir_of('grant')}", 'backend=127.0.0.9:6543',
+                               'listen-port=5433', 'http=h2', f'policy={d.control}', 'max-connections=7', 'max-pending=3',
+                               'max-connections-per-peer=2', 'setup-timeout-ms=2500', 'drain-timeout-ms=3000',
+                               'keepalive-ms=2000'], got['settings']
+    # Variant: OAuth settings; the socket defaults to $PGDATA.
     o = ctx.cluster(name='oauthargs', script='S;R;loop', conf='\n'.join([
         "pg_connect.oauth_issuer = 'https://auth.example'", "pg_connect.oauth_audience = 'db-1'",
         "pg_connect.oauth_identity_claim = 'sub'", f"pg_connect.oauth_ca_file = '{ctx.dir_of('oca')}'"]))
     o.start()
     o.wait_ready()
-    exp = ['--authority', 'gw.example:443', '--vpc', 'ns/vpc', '--key-file', str(o.keyf), '--policy', str(o.control),
-           '--backend', '127.0.0.1:5432', '--listen-port', '5432', '--http', 'auto', '--max-connections', '64',
-           '--max-pending', '16', '--max-connections-per-peer', '8', '--setup-timeout-ms', '10000',
-           '--drain-timeout-ms', '10000', '--keepalive-ms', '5000',
-           '--oauth-issuer', 'https://auth.example', '--oauth-audience', 'db-1', '--oauth-identity-claim', 'sub',
-           '--oauth-ca-file', str(ctx.dir_of('oca')), '--oauth-socket', f'{o.data}/pg_connect_oauth.sock', '--status-fd', '3']
-    got = parse_facts(o.argv_out)[0]['args']
-    assert got == [str(o.helper), 'pgc-supervised-v1'] + exp, got
+    got = [x for x in parse_facts(o.argv_out)[0]['settings'] if x.startswith('oauth-')]
+    assert got == ['oauth-issuer=https://auth.example', 'oauth-audience=db-1', 'oauth-identity-claim=sub',
+                   f"oauth-ca-file={ctx.dir_of('oca')}", f'oauth-socket={o.data}/pg_connect_oauth.sock'], got
     # Minimal OAuth (issuer + audience, explicit socket): claim and CA omitted.
     m = ctx.cluster(name='oauthmin', script='S;R;loop', conf='\n'.join([
         "pg_connect.oauth_issuer = 'https://auth.example'", "pg_connect.oauth_audience = 'db-1'",
         "pg_connect.oauth_socket = '/run/pgc.sock'"]))
     m.start()
     m.wait_ready()
-    got = parse_facts(m.argv_out)[0]['args']
-    assert got[-8:] == ['--oauth-issuer', 'https://auth.example', '--oauth-audience', 'db-1', '--oauth-socket',
-                        '/run/pgc.sock', '--status-fd', '3'], got
+    got = [x for x in parse_facts(m.argv_out)[0]['settings'] if x.startswith('oauth-')]
+    assert got == ['oauth-issuer=https://auth.example', 'oauth-audience=db-1', 'oauth-socket=/run/pgc.sock'], got
     # Default socket too long for sun_path: the server refuses to start and names the setting.
     L = ctx.cluster(name='l' * 80, script='S;R;loop', conf="pg_connect.oauth_issuer = 'https://auth.example'\npg_connect.oauth_audience = 'db-1'")
     pr = L.try_start()
@@ -551,11 +551,13 @@ def parse_facts(path):
     out, cur = [], None
     for line in Path(path).read_text().splitlines():
         if line.startswith('START'):
-            cur = {'args': [], 'fds': []}
+            cur = {'args': [], 'settings': [], 'fds': []}
             cur['ppid'] = re.search(r'ppid=(\d+)', line)[1]
         elif line.startswith('ARG '):
             cur['args'].append(line[4:])
-        elif line.startswith('FD3_CLOEXEC'):
+        elif line.startswith('SET '):
+            cur['settings'].append(line[4:])
+        elif line.startswith('FDS_CLOEXEC'):
             cur['cloexec'] = line.split()[1]
         elif line.startswith('FD '):
             cur['fds'].append(int(line.split()[1]))
@@ -573,19 +575,95 @@ def parse_facts(path):
 
 
 def t_sighup(ctx):
-    """SIGHUP (kill and pg_reload_conf) is forwarded to the live helper; no restart."""
+    """SIGHUP (kill and pg_reload_conf) sends the settings to the live helper; no restart."""
+    c = ctx.cluster(script='S;R;loop').start()
+    c.wait_ready()
+    pid = c.helper_pids()[0]
+    c.signal_worker(signal.SIGHUP)
+    wait_until(lambda: c.updates() == 1, 5, 'first configuration update')
+    c.sql('SELECT pg_reload_conf()')
+    wait_until(lambda: c.updates() == 2, 5, 'reload via pg_reload_conf')
+    assert len(c.events('reload_forwarded')) == 2
+    assert c.helper_pids() == [pid] and alive(pid) and c.ready()
+
+
+def t_live_settings(ctx):
+    """Limits, timers and the policy path reach the running helper; other settings restart it; bad ones do neither."""
     c = ctx.cluster(script='S;R;loop').start()
     c.wait_ready()
     pid = c.helper_pids()[0]
 
-    def hups():
-        return c.hup_out.read_text().count('hup') if c.hup_out.exists() else 0
-    c.signal_worker(signal.SIGHUP)
-    wait_until(lambda: hups() == 1, 5, 'first forwarded SIGHUP')
+    def alter(**kv):
+        for k, v in kv.items():
+            c.sql(f"ALTER SYSTEM SET pg_connect.{k} = '{v}'")
+        c.sql('SELECT pg_reload_conf()')
+
+    moved = c.dir / 'policy2'
+    moved.write_text(c.control.read_text())
+    shutil.chown(moved, 'postgres', 'postgres')
+    # The fake reports 3 open sessions; a limit of 2 below that must not make its packets invalid.
+    alter(max_connections=2, max_pending=3, max_connections_per_peer=1, setup_timeout_ms='2s', drain_timeout_ms='1s',
+          keepalive_ms='4s', policy_file=moved)
+    wait_until(lambda: c.updates() == 1, 5, 'update')
+    got = c.hup_out.read_text().splitlines()
+    for want in (f'policy={moved}', 'max-connections=2', 'max-pending=3', 'max-connections-per-peer=1', 'setup-timeout-ms=2000',
+                 'drain-timeout-ms=1000', 'keepalive-ms=4000', 'authority=gw.example:443'):
+        assert f'SET {want}' in got, (want, got)
+    time.sleep(2.5)
+    assert c.helper_pids() == [pid] and c.row()['stale'] is False and not c.events('status_unavailable')
+
+    # An unusable value or combination: PostgreSQL or the worker refuses it, and the helper keeps running.
+    p = c.sql("ALTER SYSTEM SET pg_connect.vpc = 'nonsense'", check=False)
+    assert p.returncode != 0 and 'namespace/name' in p.stderr, p.stderr
+    alter(authority='')
+    ev = wait_until(lambda: c.events('reload_refused'), 5, 'refused reload')[0]
+    assert ev['level'] == 'WARNING' and 'pg_connect.authority must be set' in ev['line'], ev['line']
+    alter(authority='gw2.example:443', key_file='/nonexistent')
+    ev = wait_until(lambda: c.events('reload_refused')[1:], 5, 'refused reload')[0]
+    assert ev['kv']['reason'] == 'bad_file' and ev['kv']['file'] == 'key_file', ev['line']
+    assert c.helper_pids() == [pid] and alive(pid) and c.ready() and c.updates() == 1
+
+    # A new gateway needs a new helper; PostgreSQL keeps running.
+    pm = c.postmaster()
+    alter(key_file=c.keyf, max_connections=64)  # the fake's 3 sessions are too many for a new helper with a limit of 2
+    wait_until(lambda: len(c.helper_pids()) == 2, 10, 'new helper')
+    c.wait_ready()
+    assert len(c.events('reload_restart')) == 1 and not alive(pid) and c.postmaster() == pm
+    assert 'authority=gw2.example:443' in parse_facts(wait_facts(c, 2))[-1]['settings']
+    c.assert_no_zombies()
+
+    # A refused start waits for its retry; a reload with the fix starts at once.
+    shutil.move(c.keyf, str(c.keyf) + '.gone')
+    c.restart_helper()
+    wait_until(lambda: len(c.events('start_refused')) >= 4, 15, 'backoff')
+    n = len(c.helper_pids())
+    shutil.move(str(c.keyf) + '.gone', c.keyf)
+    t0 = time.monotonic()
     c.sql('SELECT pg_reload_conf()')
-    wait_until(lambda: hups() == 2, 5, 'reload via pg_reload_conf')
-    assert len(c.events('reload_forwarded')) == 2
-    assert c.helper_pids() == [pid] and alive(pid) and c.ready()
+    wait_until(lambda: len(c.helper_pids()) > n, 3, 'immediate start')
+    ctx.note = f'start {time.monotonic() - t0:.2f}s after the reload'
+
+
+def wait_facts(c, n):
+    """The argv_out file once it describes n starts."""
+    wait_until(lambda: c.argv_out.read_text().count('END\n') >= n, 5, 'facts')
+    return c.argv_out
+
+
+def t_deaf_helper(ctx):
+    """A helper that stops reading its settings can't block the worker; it is replaced once the queue is full."""
+    c = ctx.cluster(script='S;R;loop', conf='pg_connect.drain_timeout_ms = 1s')
+    c.set_script('S;R;loop', deaf='1')
+    c.start()
+    c.wait_ready()
+    for i in range(2000):
+        c.signal_worker(signal.SIGHUP)
+        if len(c.helper_pids()) > 1:
+            break
+        time.sleep(0.02)
+    wait_until(lambda: len(c.helper_pids()) > 1, 5, 'replacement')
+    assert 'could not send settings to the helper' in c.logtext()
+    ctx.note = f'{len(c.events("reload_forwarded"))} updates queued first'
 
 
 def t_sigint_restart(ctx):
@@ -735,6 +813,16 @@ def t_term_kill(ctx):
     assert proc_state(pid) is None and f'helper reaped on shutdown pid={pid}' in c.logtext()
     assert not (c.data / 'postmaster.pid').exists()
     ctx.note = f'KILL after {waited:.2f}s; pg_ctl stop took {took:.2f}s'
+    # A helper may reject a lower drain timeout along with a bad policy, so it keeps the longer allowance.
+    e = ctx.cluster(name='lowered', script='S;R;ignoreterm;loop', conf='pg_connect.drain_timeout_ms = 3000').start()
+    e.wait_ready()
+    e.sql("ALTER SYSTEM SET pg_connect.drain_timeout_ms = 1")
+    e.sql('SELECT pg_reload_conf()')
+    wait_until(lambda: e.updates() == 1, 5, 'update')
+    e.stop('fast')
+    assert e.events('helper_stopping')[0]['kv']['timeout_ms'] == '5000', e.events('helper_stopping')[0]['line']
+    waited = e.events('helper_exit')[-1]['ts'] - e.events('helper_stopping')[0]['ts']
+    assert 4.9 <= waited <= 6.0, f'KILL after {waited:.2f}s, expected ~5.0'
     # Cooperative helper.
     d = ctx.cluster(name='coop', script='S;R;loop').start()
     d.wait_ready()
@@ -749,10 +837,10 @@ def t_term_kill(ctx):
 
 
 def t_flood(ctx):
-    """A flooding helper cannot starve the supervisor: SIGHUP is forwarded, shutdown completes, log stays bounded."""
+    """A flooding helper cannot starve the supervisor: a reload gets through, shutdown completes, log stays bounded."""
     c = ctx.cluster(script='S;R;flood:20000;loop').start()
     c.signal_worker(signal.SIGHUP)
-    wait_until(lambda: c.hup_out.exists() and 'hup' in c.hup_out.read_text(), 5, 'SIGHUP forwarded during flood')
+    wait_until(lambda: c.hup_out.exists() and 'hup' in c.hup_out.read_text(), 5, 'reload during flood')
     time.sleep(1.5)
     n_lines = len(c.logtext().splitlines())
     assert n_lines < 40, f'log grew to {n_lines} lines'
@@ -860,7 +948,7 @@ def t_config_errors(ctx):
 
 
 def t_guc_access(ctx):
-    """GUCs are superuser-only and postmaster-only; the prefix is reserved."""
+    """GUCs are superuser-only and not settable per session; only two need a restart; the prefix is reserved."""
     c = ctx.cluster(script='S;R;loop').start()
     assert c.sql('SHOW pg_connect.listen_port') == '5432'
     c.sql('CREATE ROLE pgc_plain LOGIN')
@@ -868,6 +956,10 @@ def t_guc_access(ctx):
     assert p.returncode != 0 and ('permission denied' in p.stderr or 'must be superuser' in p.stderr), p.stderr
     p = c.sql("SET pg_connect.helper_path = '/x'", check=False)
     assert p.returncode != 0 and 'cannot be changed without restarting' in p.stderr, p.stderr
+    p = c.sql("SET pg_connect.vpc = 'a/b'", check=False)
+    assert p.returncode != 0 and 'cannot be changed now' in p.stderr, p.stderr
+    assert c.sql("SELECT string_agg(name, ',' ORDER BY name) FROM pg_settings WHERE name LIKE 'pg\\_connect.%' AND context <> 'sighup'") \
+        == 'pg_connect.enabled,pg_connect.helper_path'
     p = c.sql('SET pg_connect.bogus = 1', check=False)
     assert p.returncode != 0 and 'invalid configuration parameter name' in p.stderr, p.stderr
     p = c.sql('SELECT pg_connect_ready()', user='pgc_plain', check=False)

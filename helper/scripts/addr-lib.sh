@@ -68,14 +68,14 @@ harness_start() { # extra harness args (e.g. --prefix)
 ctl() { podman exec $HARNESS /bin-h/$HARNESS_BIN ctl "$@"; }
 
 # Standalone helper under the status-fd supervisor stand-in (pgc-harness sup: decodes + validates every datagram).
-# $1 = container name; the rest = extra helper flags. The helper runs via blockhup (SIGHUP blocked, as in the worker).
+# $1 = container name; the rest = extra helper flags. The stand-in sends them over fd 4.
 HF=(--grant-file /work/grant.json --max-connections 32 --max-connections-per-peer 16 --max-pending 8 --setup-timeout-ms 5000 --keepalive-ms 5000 --drain-timeout-ms 3000)
 sup_start() {
   local name=$1; shift
   podman rm -f -v $name >/dev/null 2>&1 || true
   podman run -d --name $name --network container:$PG -v "$BIN:/bin-h:ro" -v "$R:/work" $GOIMG \
-    /bin-h/pgc-harness sup -- /bin-h/blockhup /bin-h/$HBIN pgc-supervised-v1 \
-    --authority "$AUTH" --vpc "$VPC" --ca-file /work/provider-ca.pem --policy /work/policy.txt --status-fd 3 "${HF[@]}" "$@" >/dev/null
+    /bin-h/pgc-harness sup -- /bin-h/$HBIN pgc-supervised-v2 \
+    --authority "$AUTH" --vpc "$VPC" --ca-file /work/provider-ca.pem --policy /work/policy.txt "${HF[@]}" "$@" >/dev/null
 }
 suplog() { podman logs -t ${1:-$SUP} 2>&1; }        # every line prefixed with an RFC3339 timestamp
 wait_log() { local c=$1 pat=$2 n=$(( ${3:-20} * 5 )); for i in $(seq $n); do podman logs $c 2>&1 | grep -q -- "$pat" && return 0; sleep 0.2; done; return 1; }

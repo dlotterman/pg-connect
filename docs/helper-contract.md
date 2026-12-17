@@ -1,9 +1,9 @@
-# Supervisor ↔ helper contract (`pgc-supervised-v1`)
+# Supervisor ↔ helper contract (`pgc-supervised-v2`)
 
 The PostgreSQL [worker](../src/pg_connect.c) starts and supervises the
 [Go helper](../helper/cmd/pg-connect-helper/serve.go). Both sides must agree
-on the launch word `pgc-supervised-v1`, the exit codes, and the status packet
-`PGCS0001`. These identifiers are independent of the package version.
+on the launch word `pgc-supervised-v2`, the configuration message `PGCC0001`, the
+exit codes, and the status packet `PGCS0001`. These identifiers are independent of the package version.
 
 For a startup failure, check [launch](#1-launch) and [exit codes](#4-exit-codes).
 For a running helper, distinguish the one-time readiness message from the
@@ -11,18 +11,18 @@ periodic [status packets](#2-status-channel-fd-3).
 
 ## 1. Launch
 
-The supervisor launches the helper with this argument list.
+The supervisor launches the helper with exactly these arguments.
 
 ```text
-<helper_path> pgc-supervised-v1 [flags…] --status-fd 3
+<helper_path> pgc-supervised-v2 --status-fd 3 --config-fd 4
 ```
 
 ### Before exec
 
-- argv is formatted before `fork`; the child makes no PostgreSQL calls.
-- All signals are blocked across `fork` and reset to `SIG_DFL` in the child.
-  SIGHUP stays blocked across `exec`.
-- fds ≥ 4 are closed, stdin is `/dev/null`, and stdout/stderr go to the
+- The configuration is queued before `fork`; the child makes no PostgreSQL calls.
+- All signals are blocked across `fork`. The child resets them to `SIG_DFL` and
+  unblocks them before `exec`.
+- fds ≥ 5 are closed, stdin is `/dev/null`, and stdout/stderr go to the
   server log.
 - Parent-death SIGKILL is armed, followed by a `getppid()` check.
 - The executable must be a regular file, owned by root or the server user, not
@@ -31,40 +31,64 @@ The supervisor launches the helper with this argument list.
 
 ### After exec
 
-- The worker passes `pgc-supervised-v1` as the first argument. An unknown
+- The worker passes `pgc-supervised-v2` as the first argument. An unknown
   launch word causes exit 2 without a write to fd 3. The other supported
   [modes](../helper/README.md#choose-a-mode) run outside the supervisor.
-- An unknown flag, missing value, or invalid value: exit 2.
-- fd 3 must be a `SOCK_DGRAM` socket; the helper sets `FD_CLOEXEC` on it.
+- Any other argument, or an unknown, missing, or invalid setting: exit 2.
+- fd 3 must be a `SOCK_DGRAM` socket and fd 4 a `SOCK_SEQPACKET` socket. The helper
+  sets `FD_CLOEXEC` on both.
 
-### Flags
+### Configuration channel (fd 4)
 
-Pass each flag as `--name value`. Omit optional settings with empty values.
+The worker sends every setting over fd 4, a `SOCK_SEQPACKET` socket. Nothing but
+descriptor numbers is on the command line, where other users can read it.
 
-| Flag | GUC | Default | Notes |
-| --- | --- | --- | --- |
-| `--authority` | `pg_connect.authority` | (required) | Provider `:authority` |
-| `--endpoint` | `pg_connect.endpoint` | `''` | Dial address if not the authority |
-| `--server-name` | `pg_connect.server_name` | `''` | TLS name to verify; empty means the authority's host |
-| `--vpc` | `pg_connect.vpc` | (required) | `namespace/name` |
-| `--ca-file` | `pg_connect.ca_file` | `''` | Absolute path; empty means system roots |
-| `--key-file` | `pg_connect.key_file` | `''` | Ed25519 seed; signs `dck1`. Exactly one of key/grant |
-| `--grant-file` | `pg_connect.grant_file` | `''` | Bearer grant JSON, re-read on every attempt |
-| `--policy` | `pg_connect.policy_file` | (required) | Absolute path |
-| `--backend` | `pg_connect.backend_address` | `127.0.0.1:5432` | IPv4 loopback host:port |
-| `--listen-port` | `pg_connect.listen_port` | `5432` | On the gVPC address |
-| `--http` | `pg_connect.http` | `auto` | `auto` \| `h3` \| `h2` |
-| `--max-connections` | `pg_connect.max_connections` | 64 | Global open sessions |
-| `--max-pending` | `pg_connect.max_pending` | 16 | Backend dials in progress |
-| `--max-connections-per-peer` | `pg_connect.max_connections_per_peer` | 8 | Per policy rule |
-| `--setup-timeout-ms` | `pg_connect.setup_timeout_ms` | 10000 | Backend dial deadline |
-| `--drain-timeout-ms` | `pg_connect.drain_timeout_ms` | 10000 | SIGTERM drain |
-| `--oauth-issuer` | `pg_connect.oauth_issuer` | `''` | See section 7 |
-| `--oauth-audience` | `pg_connect.oauth_audience` | `''` | Required with an issuer |
-| `--oauth-identity-claim` | `pg_connect.oauth_identity_claim` | `email` | `email` \| `sub`; omitted if empty |
-| `--oauth-ca-file` | `pg_connect.oauth_ca_file` | `''` | Optional; omitted if empty |
-| `--oauth-socket` | `pg_connect.oauth_socket` | `$PGDATA/pg_connect_oauth.sock` | Passed (resolved) whenever the issuer is set |
-| `--keepalive-ms` | `pg_connect.keepalive_ms` | 5000 | TCP keepalive on tunnel and backend sockets; 1000..120000 (kernel resolution is 1 s) |
+- A message is the 8-byte ASCII header `PGCC0001`, then NUL-terminated strings:
+  name, value, name, value. It is at most 128 KiB.
+- Each message carries the whole configuration. Settings with an empty value are
+  left out, which means the default.
+- The worker queues the first message before it forks. If none arrives within 5
+  seconds, or if it is invalid, the helper exits with code 2.
+- On a configuration reload, the worker sends a new message if only settings marked
+  **live** below changed, or if nothing changed. The helper reads the policy file
+  again and applies the message whole, or logs an error and keeps everything as it was.
+- If any other setting changed, the worker stops the helper and starts a new one.
+- The worker never blocks on fd 4. If the queue is full, the helper has stopped
+  reading, and the worker replaces it.
+- If the worker closes its end, the helper drains its sessions and exits, as on
+  SIGTERM.
+
+### Settings
+
+`run` accepts the same names as flags, with two leading dashes.
+
+| Name | GUC | Default | Live | Notes |
+| --- | --- | --- | --- | --- |
+| `authority` | `pg_connect.authority` | (required) | | Provider `:authority` |
+| `endpoint` | `pg_connect.endpoint` | `''` | | Dial address if not the authority |
+| `server-name` | `pg_connect.server_name` | `''` | | TLS name to verify; empty means the authority's host |
+| `vpc` | `pg_connect.vpc` | (required) | | `namespace/name` |
+| `ca-file` | `pg_connect.ca_file` | `''` | | Absolute path; empty means system roots |
+| `key-file` | `pg_connect.key_file` | `''` | | Ed25519 seed; signs `dck1`. Exactly one of key/grant |
+| `grant-file` | `pg_connect.grant_file` | `''` | | Bearer grant JSON, re-read on every attempt |
+| `policy` | `pg_connect.policy_file` | (required) | Yes | Absolute path |
+| `backend` | `pg_connect.backend_address` | `127.0.0.1:5432` | | IPv4 loopback host:port |
+| `listen-port` | `pg_connect.listen_port` | `5432` | | On the gVPC address |
+| `http` | `pg_connect.http` | `auto` | | `auto` \| `h3` \| `h2` |
+| `max-connections` | `pg_connect.max_connections` | 64 | Yes | Global open sessions |
+| `max-pending` | `pg_connect.max_pending` | 16 | Yes | Backend dials in progress |
+| `max-connections-per-peer` | `pg_connect.max_connections_per_peer` | 8 | Yes | Per policy rule |
+| `setup-timeout-ms` | `pg_connect.setup_timeout_ms` | 10000 | Yes | Backend dial deadline |
+| `drain-timeout-ms` | `pg_connect.drain_timeout_ms` | 10000 | Yes | SIGTERM drain |
+| `oauth-issuer` | `pg_connect.oauth_issuer` | `''` | | See section 7 |
+| `oauth-audience` | `pg_connect.oauth_audience` | `''` | | Required with an issuer |
+| `oauth-identity-claim` | `pg_connect.oauth_identity_claim` | `email` | | `email` \| `sub`; omitted if empty |
+| `oauth-ca-file` | `pg_connect.oauth_ca_file` | `''` | | Optional; omitted if empty |
+| `oauth-socket` | `pg_connect.oauth_socket` | `$PGDATA/pg_connect_oauth.sock` | | Passed (resolved) whenever the issuer is set |
+| `keepalive-ms` | `pg_connect.keepalive_ms` | 5000 | Yes | TCP keepalive on tunnel and backend sockets; 1000..120000 (kernel resolution is 1 s) |
+
+Timers apply to sessions that start after the change. Lowering a limit ends no
+session: new ones are refused until the count is below it.
 
 ### Configuration and file checks
 
@@ -81,8 +105,14 @@ accepts up to and including 64 KiB when run directly. The worker's stricter
 limit applies to supervised startup. Both reject a symlink in the final
 path component.
 
+On a reload, the worker checks the required combinations again. Before it replaces a
+helper, it also checks the data files as in the second row. If a check fails, it logs
+`reload_refused`, and the running helper keeps its settings. The worker doesn't read file
+contents, so a malformed key, grant, or CA file passes: the old helper stops, and the new
+one exits with code 2.
+
 At startup the helper checks that the grant's `vpc`, if present, matches
-`--vpc`. It checks file permissions and reads the grant on every connection
+`vpc`. It checks file permissions and reads the grant on every connection
 attempt. A policy reload also repeats the file checks.
 
 ## 2. Status channel (fd 3)
@@ -137,14 +167,14 @@ the channel). The packet must satisfy all of:
 - `transport = 0` iff `state ∈ {0, 3, 4}`;
 - `bound ≤ 1`, and `bound = 0` ⇒ the address words are 0;
 - `bound = 1` ⇒ the address words are not both 0;
-- `open ≤ max_connections`;
+- `open ≤` the highest `max_connections` sent to this helper;
 - word 27 = 0.
 
 Only `S` and `R` from the current generation count. These are protocol errors
 that close the channel: a second `S`, a second `R`, `R` before `S`, or a
 packet before `S`.
 
-State `up` with transport `h2` is legal: a forced `--http h2` reports `up`.
+State `up` with transport `h2` is legal: a forced `http` of `h2` reports `up`.
 A replaced session has no wire state; the helper reports `down` and exits
 with code 4. The helper attempts a final snapshot on shutdown. The supervisor
 uses `waitid(WNOWAIT)` to check that the child is alive before accepting
@@ -154,8 +184,8 @@ uses `waitid(WNOWAIT)` to check that the child is alive before accepting
 
 | Signal | Supervisor (worker) | Helper |
 | --- | --- | --- |
-| SIGHUP | Forward to the helper | Reload the policy atomically. A bad file keeps the old table. Close live sessions whose peer no longer maps to the same loopback source |
-| SIGTERM | Send TERM, wait `drain_timeout_ms` + 2 s, then KILL | Close the listener, let sessions finish up to `drain_timeout_ms`, close the rest, exit 0 |
+| SIGHUP | Read the configuration files, then use [fd 4](#configuration-channel-fd-4) | Ignored. (`run` reads the policy file again.) |
+| SIGTERM | Send TERM, wait 2 s more than the highest `drain_timeout_ms` sent to this helper, then KILL | Close the listener, let sessions finish up to `drain_timeout_ms`, close the rest, exit 0 |
 | SIGINT | Restart the helper (new generation) | n/a |
 
 After draining, the helper shares up to 1.5 seconds of cleanup time across
@@ -204,7 +234,9 @@ before closing the device.
 - **Resource exhaustion.** Backend dials share a delay after `EMFILE`,
   `ENFILE` or `ENOBUFS`. It starts at 10 ms and doubles up to 1 second.
   A successful dial clears the delay.
-- **Policy reload.** Keep sessions whose loopback source stays the same.
+- **Policy reload.** Replace the table atomically. A bad file keeps the old table.
+  Reset sessions whose peer no longer maps to the same loopback source, and keep
+  the others.
   Charge them to the new matching rule. A merge may put a rule over its
   limit. Refuse new sessions until the count drops below the limit.
 - **Keepalive:** `keepalive_ms` on both the gonet and the backend socket.
@@ -230,8 +262,8 @@ before closing the device.
 - See [address changes and dead peers](research/design-notes.md#address-changes-and-dead-peers)
   for measurements and [configuration](configuration.md#when-a-peer-disappears)
   for client and server timeouts.
-- The TCP forwarder silently drops SYNs beyond its in-flight limit. The
-  helper sizes it at `2*max_pending + 64`.
+- The TCP forwarder silently drops SYNs beyond 2112 requests in flight, which
+  is twice the largest `max_pending` plus 64.
 
 ## 6. SQL functions
 
@@ -261,19 +293,19 @@ See [authentication](authentication.md) for PostgreSQL and HBA configuration.
 Datum identity login is for labs only until a database-specific audience is
 available.
 
-### 7.1 Flags
+### 7.1 Settings
 
 Passed by the supervisor only when `pg_connect.oauth_issuer` is set. Rules (exit 2
-otherwise): `--oauth-issuer` requires `--oauth-audience` and `--oauth-socket`; the
-other `--oauth-*` flags are refused without an issuer.
+otherwise): `oauth-issuer` requires `oauth-audience` and `oauth-socket`; the
+other `oauth-*` settings are refused without an issuer.
 
-| Flag | Rule |
+| Name | Rule |
 | --- | --- |
-| `--oauth-issuer` | `https://host[:port][/path]`, no userinfo, query or fragment; compared **exactly** with `iss`. A build with the `testhooks` tag also accepts `http://` (never the production binary) |
-| `--oauth-audience` | no whitespace or control characters. Use a value dedicated to this database (7.5) |
-| `--oauth-identity-claim` | `email` (default) or `sub` |
-| `--oauth-ca-file` | absolute path, file rules of section 1; **replaces** the system roots for the issuer's TLS (for test or private issuers) |
-| `--oauth-socket` | absolute path, at most 107 bytes (the `sun_path` limit) |
+| `oauth-issuer` | `https://host[:port][/path]`, no userinfo, query or fragment; compared **exactly** with `iss`. A build with the `testhooks` tag also accepts `http://` (never the production binary) |
+| `oauth-audience` | no whitespace or control characters. Use a value dedicated to this database (7.5) |
+| `oauth-identity-claim` | `email` (default) or `sub` |
+| `oauth-ca-file` | absolute path, file rules of section 1; **replaces** the system roots for the issuer's TLS (for test or private issuers) |
+| `oauth-socket` | absolute path, at most 107 bytes (the `sun_path` limit) |
 
 The helper also has a mode without a tunnel, `pg-connect-helper oauth-serve
 <the --oauth-* flags> [--log-level L]`, for tests and for installations that
@@ -375,18 +407,18 @@ trusted for up to the cache lifetime.
 
 ### 7.7 Settings (GUC table)
 
-All `PGC_POSTMASTER`, `GUC_SUPERUSER_ONLY`. Defined by `pg_connect`, validated
+All `PGC_SIGHUP`, `GUC_SUPERUSER_ONLY`. Defined by `pg_connect`, validated
 in `_PG_init` from the raw text like the others, and read by the validator with
 `GetConfigOption`, so they also work as plain placeholders when `pg_connect` is
 not preloaded.
 
 | GUC | Default | Rule | Passed as |
 | --- | --- | --- | --- |
-| `pg_connect.oauth_issuer` | `''` | `https://...` | `--oauth-issuer` |
-| `pg_connect.oauth_audience` | `''` | required with an issuer | `--oauth-audience` |
-| `pg_connect.oauth_identity_claim` | `''` (= email) | `email` \| `sub` | `--oauth-identity-claim` |
-| `pg_connect.oauth_ca_file` | `''` | absolute path, file rules at each start | `--oauth-ca-file` |
-| `pg_connect.oauth_socket` | `''` (= `$PGDATA/pg_connect_oauth.sock`) | absolute, at most 107 bytes | `--oauth-socket` |
+| `pg_connect.oauth_issuer` | `''` | `https://...` | `oauth-issuer` |
+| `pg_connect.oauth_audience` | `''` | required with an issuer | `oauth-audience` |
+| `pg_connect.oauth_identity_claim` | `''` (= email) | `email` \| `sub` | `oauth-identity-claim` |
+| `pg_connect.oauth_ca_file` | `''` | absolute path, file rules at each start | `oauth-ca-file` |
+| `pg_connect.oauth_socket` | `''` (= `$PGDATA/pg_connect_oauth.sock`) | absolute, at most 107 bytes | `oauth-socket` |
 | `pg_connect.oauth_timeout_ms` | `2000` | 50..60000 | (validator only) |
 
 An issuer without an audience, or an audience, claim or CA file without an issuer,

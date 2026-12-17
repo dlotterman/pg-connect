@@ -57,8 +57,8 @@ the launch word and status socket in supervised mode.
 | [`register`](../docs/configuration.md#getting-authority-vpc-and-the-key-pg-connect-helper-register) | Enroll a device with the Datum API, optionally publish its DNS name, and write PostgreSQL settings. |
 | [`keygen`](../docs/configuration.md#register-from-another-machine) | Create the device key and print its public half. |
 | [`unregister`](../docs/configuration.md#remove-a-device-pg-connect-helper-unregister) | Delete the Connector, binding, and DNS name that `register` created. |
-| `pgc-supervised-v1` | Serve the tunnel under the worker. Send startup events and statistics on descriptor 3. |
-| `run` | Test the tunnel manually. Omit `--status-fd`. SIGINT and SIGTERM both drain sessions. |
+| `pgc-supervised-v2` | Serve the tunnel under the worker. Send startup events and statistics on descriptor 3, and take settings from descriptor 4. |
+| `run` | Test the tunnel manually, with the settings as flags. SIGHUP reads the policy file again. SIGINT and SIGTERM both drain sessions. |
 | [`oauth-serve`](../docs/authentication.md) | Run the OAuth verifier on a Unix socket without starting the tunnel. |
 | `--version` | Print the package version. |
 
@@ -80,7 +80,7 @@ the launch word and status socket in supervised mode.
    copies data in both directions. Session cleanup releases the remaining
    slots, including on errors and shutdown.
 
-The forwarder allows `2 * max_pending + 64` requests in flight. Beyond that
+The forwarder allows 2112 requests in flight, enough for the largest `max_pending`. Beyond that
 limit it drops SYNs silently and peers must retransmit. This differs from
 an explicit refusal by the manager.
 

@@ -12,21 +12,23 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"pg-connect/helper/internal/config"
 	"pg-connect/helper/internal/status"
 )
 
 // supMain is a stand-in for the pg_connect worker, TEST-ONLY. It runs
 //
-//	pgc-harness sup -- <helper> pgc-supervised-v1 ... --status-fd 3
+//	pgc-harness sup [-raw] -- <helper> pgc-supervised-v2 [settings]
 //
-// with the child end of a SOCK_DGRAM socketpair as fd 3, decodes every
-// datagram, checks it against the supervisor validation rules of
-// docs/helper-contract.md section 2, forwards SIGHUP/SIGTERM/SIGUSR1 to the
-// child, and prints one "SUP ..." line per event on stdout:
+// and sends the settings, written as flags, over fd 4 as the worker does. With
+// -raw the command line is used as given and fd 4 stays silent. It decodes every
+// datagram on fd 3, checks it against the supervisor validation rules of
+// docs/helper-contract.md section 2, sends the settings again on SIGHUP,
+// forwards SIGTERM/SIGUSR1 to the child, and prints one "SUP ..." line per event on stdout:
 //
 //	SUP S | SUP R | SUP PKT key=value ... | SUP INVALID reason | SUP EXIT code=N
 func supMain(args []string) int {
-	cmdline := args
+	cmdline, raw := args, len(args) > 0 && args[0] == "-raw"
 	for i, a := range args {
 		if a == "--" {
 			cmdline = args[i+1:]
@@ -34,7 +36,7 @@ func supMain(args []string) int {
 		}
 	}
 	if len(cmdline) == 0 {
-		fmt.Fprintln(os.Stderr, "usage: pgc-harness sup -- helper args...")
+		fmt.Fprintln(os.Stderr, "usage: pgc-harness sup [-raw] -- helper args...")
 		return 2
 	}
 	maxOpen := uint64(64)
@@ -51,11 +53,27 @@ func supMain(args []string) int {
 		return 1
 	}
 	rd, wr := fds[0], fds[1]
-	child := os.NewFile(uintptr(wr), "status")
+	cfds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_SEQPACKET|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	configure := func() {}
+	if !raw && len(cmdline) > 1 {
+		msg := config.Encode(cmdline[2:])
+		configure = func() {
+			if err := unix.Send(cfds[0], msg, unix.MSG_NOSIGNAL); err != nil {
+				fmt.Fprintln(os.Stderr, "send configuration:", err)
+			}
+		}
+		cmdline = append([]string{cmdline[0], cmdline[1]}, config.LaunchArgs...)
+	}
+	configure()
+	child, childCfg := os.NewFile(uintptr(wr), "status"), os.NewFile(uintptr(cfds[1]), "config")
 	cmd := exec.Command(cmdline[0], cmdline[1:]...)
 	cmd.Stdin = nil // /dev/null
 	cmd.Stdout, cmd.Stderr = os.Stderr, os.Stderr
-	cmd.ExtraFiles = []*os.File{child} // becomes fd 3
+	cmd.ExtraFiles = []*os.File{child, childCfg} // become fds 3 and 4
 	sigs := make(chan os.Signal, 8)
 	signal.Notify(sigs, syscall.SIGHUP, syscall.SIGTERM, syscall.SIGUSR1)
 	if err := cmd.Start(); err != nil {
@@ -63,10 +81,15 @@ func supMain(args []string) int {
 		return 1
 	}
 	child.Close()
+	childCfg.Close()
 	fmt.Printf("SUP started pid=%d\n", cmd.Process.Pid)
 
 	go func() {
 		for s := range sigs {
+			if s == syscall.SIGHUP {
+				configure()
+				continue
+			}
 			_ = cmd.Process.Signal(s)
 		}
 	}()

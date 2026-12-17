@@ -11,15 +11,15 @@ func oauthFlags(extra ...string) []string {
 }
 
 func TestOAuthFlags(t *testing.T) {
-	c, err := Parse(base(), true)
+	c, err := Parse(base())
 	if err != nil || c.OAuthIssuer != "" || c.OAuthSocket != "" {
 		t.Fatalf("OAuth must be off without flags: %v %+v", err, c)
 	}
-	c, err = Parse(oauthFlags(), true)
+	c, err = Parse(oauthFlags())
 	if err != nil || c.OAuthIssuer != "https://auth.example" || c.OAuthAudience != "db-1" || c.OAuthIdentityClaim != "email" || c.OAuthCAFile != "" {
 		t.Fatalf("defaults: %v %+v", err, c)
 	}
-	c, err = Parse(oauthFlags("--oauth-identity-claim", "sub", "--oauth-ca-file", "/etc/ca.pem"), true)
+	c, err = Parse(oauthFlags("--oauth-identity-claim", "sub", "--oauth-ca-file", "/etc/ca.pem"))
 	if err != nil || c.OAuthIdentityClaim != "sub" || c.OAuthCAFile != "/etc/ca.pem" {
 		t.Fatalf("values: %v %+v", err, c)
 	}
@@ -51,7 +51,7 @@ func TestOAuthFlagsReject(t *testing.T) {
 		if name == "http issuer (production)" && testHooksBuild {
 			continue // the testhooks build allows http by design
 		}
-		if _, err := Parse(args, true); err == nil {
+		if _, err := Parse(args); err == nil {
 			t.Errorf("%s: accepted", name)
 		}
 	}

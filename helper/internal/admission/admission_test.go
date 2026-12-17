@@ -159,3 +159,19 @@ func TestConcurrentMoveAndRelease(t *testing.T) {
 		counts(t, limiter, 0, 0, 0)
 	}
 }
+
+func TestSetLimits(t *testing.T) {
+	l := New(Limits{Pending: 9, Global: 9, PerRule: 2})
+	rule := netip.MustParsePrefix("fd20::/64")
+	a, _ := l.Acquire(rule)
+	b, _ := l.Acquire(rule)
+	l.SetLimits(Limits{Pending: 9, Global: 9, PerRule: 1})
+	a.Release()
+	if _, why := l.Acquire(rule); why != RefusedRule {
+		t.Fatalf("one held, limit one: %v", why)
+	}
+	b.Release()
+	if _, why := l.Acquire(rule); why != Granted {
+		t.Fatalf("none held: %v", why)
+	}
+}

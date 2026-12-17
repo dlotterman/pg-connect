@@ -13,6 +13,8 @@ These notes record findings from building pg-connect. The
 - [Design notes](design-notes.md): the reasons behind the design, the
   alternatives that were rejected, and the local measurements behind the default
   settings.
+- [Set up from SQL](sql-setup.md): a proposed design for setup and changes without
+  files or restarts, with the tests behind its key storage.
 
 The live test scripts that produced these results are in
 [`test/live/`](../../test/live/). They need a Datum project you own.

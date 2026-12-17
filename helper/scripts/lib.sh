@@ -97,14 +97,14 @@ sup_stop() {
 }
 
 # Starts the helper under the status-fd supervisor stand-in; extra args are
-# appended to the helper's flags. The helper is exec'd by blockhup, so it starts
-# with SIGHUP blocked like under the real supervisor. (credential flags must be among them).
+# appended to the helper's settings, which the stand-in sends over fd 4. The
+# credential must be among them.
 sup_start() {
   sup_stop
   podman run -d --name $SUP --network container:$PG -v "$ROOT/bin:/bin-h:ro" -v "$W:/work" \
-    $GOIMG /bin-h/$HARNESS_BIN sup -- /bin-h/blockhup /bin-h/$HBIN pgc-supervised-v1 \
+    $GOIMG /bin-h/$HARNESS_BIN sup -- /bin-h/$HBIN pgc-supervised-v2 \
     --authority "$AUTH" --vpc "$VPC" --ca-file /work/provider-ca.pem --policy /work/policy.txt \
-    --status-fd 3 "$@" >/dev/null
+    "$@" >/dev/null
 }
 sup_wait() { # pattern [seconds]  wait for a line in the supervisor/helper log
   local n=$(( ${2:-20} * 5 ))

@@ -4,8 +4,8 @@
 // [addr]:port at SYN time by peer policy, and splices each to the local
 // PostgreSQL from a loopback source chosen by that policy.
 //
-//	pg-connect-helper pgc-supervised-v1 [flags] --status-fd 3   (supervised)
-//	pg-connect-helper run [flags]                               (by hand)
+//	pg-connect-helper pgc-supervised-v2 --status-fd 3 --config-fd 4   (supervised)
+//	pg-connect-helper run [flags]                                     (by hand)
 //
 // The interface to the supervisor is docs/helper-contract.md.
 package main
@@ -13,22 +13,25 @@ package main
 import (
 	"fmt"
 	"os"
+
+	"pg-connect/helper/internal/config"
 )
 
 func main() { os.Exit(run(os.Args)) }
 
 const usage = `usage:
   pg-connect-helper --version
-  pg-connect-helper pgc-supervised-v1 --authority H[:P] --vpc NS/NAME --policy FILE
+  pg-connect-helper pgc-supervised-v2 --status-fd 3 --config-fd 4
+                                           (launched by the pg_connect worker, which sends the
+                                            settings over descriptor 4)
+  pg-connect-helper run --authority H[:P] --vpc NS/NAME --policy FILE
         (--key-file FILE | --grant-file FILE) [--endpoint H:P] [--server-name NAME] [--ca-file FILE]
         [--backend 127.0.0.1:5432] [--listen-port 5432] [--http auto|h3|h2]
         [--max-connections 64] [--max-pending 16] [--max-connections-per-peer 8]
         [--setup-timeout-ms 10000] [--drain-timeout-ms 10000] [--keepalive-ms 5000]
         [--oauth-issuer URL --oauth-audience AUD --oauth-socket PATH
          [--oauth-identity-claim email|sub] [--oauth-ca-file FILE]]
-        --status-fd 3                      (launched by the pg_connect worker)
-  pg-connect-helper run <same flags without --status-fd> [--log-level info]
-                                           (manual testing; no status channel)
+        [--log-level info]                 (manual testing; no status channel)
   pg-connect-helper oauth-serve --oauth-issuer URL --oauth-audience AUD --oauth-socket PATH
         [--oauth-identity-claim email|sub] [--oauth-ca-file FILE] [--log-level info]
                                            (the OAuth verifier alone, no tunnel)
@@ -46,8 +49,8 @@ const usage = `usage:
 `
 
 func run(args []string) int {
-	// The launch word is checked before anything else, and before fd 3 is
-	// touched: a wrong word exits 2 without writing to the status channel.
+	// The launch word is checked before anything else, and before fd 3 or 4
+	// is touched: a wrong word exits 2 without writing to the status channel.
 	if len(args) < 2 {
 		fmt.Fprint(os.Stderr, usage)
 		return exitConfig
@@ -56,7 +59,7 @@ func run(args []string) int {
 	case "--version", "version":
 		fmt.Println("pg-connect-helper", version)
 		return exitOK
-	case "pgc-supervised-v1":
+	case config.LaunchWord:
 		return serve(args[2:], true)
 	case "run":
 		return serve(args[2:], false)
@@ -69,6 +72,6 @@ func run(args []string) int {
 	case "register":
 		return register(args[2:], os.Stdout, os.Stderr)
 	}
-	fmt.Fprintf(os.Stderr, "pg-connect-helper: first argument must be pgc-supervised-v1 (got %q)\n", args[1])
+	fmt.Fprintf(os.Stderr, "pg-connect-helper: first argument must be %s (got %q)\n", config.LaunchWord, args[1])
 	return exitConfig
 }

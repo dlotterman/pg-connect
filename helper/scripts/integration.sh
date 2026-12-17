@@ -35,28 +35,32 @@ ln -s /work/policy.txt "$W/neg/policy-link.txt"
 neg() { # name, expected exit code, args...  (the first helper argument is given verbatim)
   local name=$1 want=$2; shift 2
   local out; out=$(podman run --rm --network=none --name pgc-helper-neg -v "$ROOT/bin:/bin-h:ro" -v "$W:/work" $GOIMG \
-    /bin-h/$HARNESS_BIN sup -- /bin-h/$HBIN "$@" 2>&1)
+    /bin-h/$HARNESS_BIN sup ${RAW:-} -- /bin-h/$HBIN "$@" 2>&1)
   local code; code=$(echo "$out" | sed -n 's/^SUP EXIT code=//p')
   local wrote; wrote=$(echo "$out" | grep -c '^SUP \(S\|R\|PKT\)')
   echo "  [$name] exit=$code fd3-datagrams=$wrote : $(echo "$out" | grep -v '^SUP' | head -1 | cut -c1-150)"
   check "$name: exit $want, nothing on fd 3" test "$code" = "$want" -a "$wrote" = 0
 }
 ok=(--authority a.test --vpc ns/v --ca-file /work/provider-ca.pem)
-neg "wrong launch word"        2 pgc-supervised-v2 "${ok[@]}" --policy /work/policy.txt --grant-file /work/grant.json --status-fd 3
+neg "wrong launch word"        2 pgc-supervised-v0 "${ok[@]}" --policy /work/policy.txt --grant-file /work/grant.json
 neg "no launch word"           2 --authority a.test
-neg "unknown flag"             2 pgc-supervised-v1 "${ok[@]}" --policy /work/policy.txt --grant-file /work/grant.json --status-fd 3 --frobnicate 1
-neg "missing value"            2 pgc-supervised-v1 "${ok[@]}" --policy /work/policy.txt --grant-file /work/grant.json --status-fd 3 --http
-neg "invalid value"            2 pgc-supervised-v1 "${ok[@]}" --policy /work/policy.txt --grant-file /work/grant.json --status-fd 3 --max-connections 0
-neg "missing --status-fd"      2 pgc-supervised-v1 "${ok[@]}" --policy /work/policy.txt --grant-file /work/grant.json
-neg "key and grant both"       2 pgc-supervised-v1 "${ok[@]}" --policy /work/policy.txt --grant-file /work/grant.json --key-file /work/key.seed --status-fd 3
-neg "policy mode 0666"         2 pgc-supervised-v1 "${ok[@]}" --policy /work/neg/policy-0666.txt --grant-file /work/grant.json --status-fd 3
-neg "policy is a symlink"      2 pgc-supervised-v1 "${ok[@]}" --policy /work/neg/policy-link.txt --grant-file /work/grant.json --status-fd 3
-neg "key mode 0644"            2 pgc-supervised-v1 "${ok[@]}" --policy /work/policy.txt --key-file /work/neg/key-0644 --status-fd 3
-neg "relative policy path"     2 pgc-supervised-v1 "${ok[@]}" --policy work/policy.txt --grant-file /work/grant.json --status-fd 3
+neg "unknown flag"             2 pgc-supervised-v2 "${ok[@]}" --policy /work/policy.txt --grant-file /work/grant.json --frobnicate 1
+neg "missing value"            2 pgc-supervised-v2 "${ok[@]}" --policy /work/policy.txt --grant-file /work/grant.json --http
+neg "invalid value"            2 pgc-supervised-v2 "${ok[@]}" --policy /work/policy.txt --grant-file /work/grant.json --max-connections 0
+RAW=-raw
+neg "no --config-fd"           2 pgc-supervised-v2 --status-fd 3
+neg "settings in argv"         2 pgc-supervised-v2 --status-fd 3 --config-fd 4 "${ok[@]}"
+neg "no configuration sent"    2 pgc-supervised-v2 --status-fd 3 --config-fd 4
+RAW=
+neg "key and grant both"       2 pgc-supervised-v2 "${ok[@]}" --policy /work/policy.txt --grant-file /work/grant.json --key-file /work/key.seed
+neg "policy mode 0666"         2 pgc-supervised-v2 "${ok[@]}" --policy /work/neg/policy-0666.txt --grant-file /work/grant.json
+neg "policy is a symlink"      2 pgc-supervised-v2 "${ok[@]}" --policy /work/neg/policy-link.txt --grant-file /work/grant.json
+neg "key mode 0644"            2 pgc-supervised-v2 "${ok[@]}" --policy /work/policy.txt --key-file /work/neg/key-0644
+neg "relative policy path"     2 pgc-supervised-v2 "${ok[@]}" --policy work/policy.txt --grant-file /work/grant.json
 printf 'fd20::/64 127.0.0.1\n' > "$W/neg/policy-127001.txt"; chmod 644 "$W/neg/policy-127001.txt"
-neg "policy with 127.0.0.1"    2 pgc-supervised-v1 "${ok[@]}" --policy /work/neg/policy-127001.txt --grant-file /work/grant.json --status-fd 3
+neg "policy with 127.0.0.1"    2 pgc-supervised-v2 "${ok[@]}" --policy /work/neg/policy-127001.txt --grant-file /work/grant.json
 printf 'fd20::/64 127.0.1.1\nfd20::/64 127.0.1.2\n' > "$W/neg/policy-dup.txt"; chmod 644 "$W/neg/policy-dup.txt"
-neg "policy duplicate prefix"  2 pgc-supervised-v1 "${ok[@]}" --policy /work/neg/policy-dup.txt --grant-file /work/grant.json --status-fd 3
+neg "policy duplicate prefix"  2 pgc-supervised-v2 "${ok[@]}" --policy /work/neg/policy-dup.txt --grant-file /work/grant.json
 fi
 
 section "2. supervised start: S, R and PGCS0001 packets on fd 3"
@@ -124,7 +128,7 @@ out=$(ctl dial fd20:0:ff:a::1); echo "peer A after the sessions ended: $out"
 check "peer A admitted again" grep -q 'result=connected' <<<"$out"
 
 kill_sleepers; wait_field open 0 10
-section "6. SIGHUP reload revokes the live session of a remapped peer"
+section "6. a new configuration revokes the live session of a remapped peer"
 ( tpsql 6432 -c "select pg_sleep(120)" >"$W/a.out" 2>"$W/a.err"; echo $? > "$W/a.rc" ) &
 ( tpsql 6435 -c "select pg_sleep(120)" >"$W/d.out" 2>"$W/d.err"; echo $? > "$W/d.rc" ) &
 rm -f "$W/a.rc" "$W/d.rc"

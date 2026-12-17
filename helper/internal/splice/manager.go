@@ -32,9 +32,9 @@ type SYN interface {
 
 type Options struct {
 	Backend      netip.AddrPort
-	Port         uint16 // the service port on the gVPC address
-	SetupTimeout time.Duration
-	Keepalive    time.Duration
+	Port         uint16        // the service port on the gVPC address
+	SetupTimeout time.Duration // initial value, see SetTimeouts
+	Keepalive    time.Duration // initial value, see SetTimeouts
 	Policy       *policy.Live
 	Limiter      *admission.Limiter
 	Log          *slog.Logger
@@ -45,6 +45,8 @@ type Manager struct {
 	ctx    context.Context // canceled by Close: ends dials in progress
 	cancel context.CancelFunc
 	bo     Backoff
+
+	setupTimeout, keepaliveEvery atomic.Int64 // time.Duration
 
 	// dial is replaceable by in-package tests.
 	dial func(ctx context.Context, src netip.Addr, backend netip.AddrPort) (net.Conn, error)
@@ -72,7 +74,15 @@ func New(o Options) *Manager {
 	m := &Manager{o: o, sessions: map[*session]struct{}{}, idle: make(chan struct{})}
 	m.ctx, m.cancel = context.WithCancel(context.Background())
 	m.dial = m.dialBackend
+	m.SetTimeouts(o.SetupTimeout, o.Keepalive)
 	return m
+}
+
+// SetTimeouts changes the dial deadline and the keepalive interval for
+// sessions that start from now on.
+func (m *Manager) SetTimeouts(setup, keepalive time.Duration) {
+	m.setupTimeout.Store(int64(setup))
+	m.keepaliveEvery.Store(int64(keepalive))
 }
 
 // Stats is a point-in-time copy of the counters.
@@ -146,13 +156,13 @@ func (m *Manager) sessionList() []*session {
 	return l
 }
 
-// Reload re-reads the policy. A bad file keeps the old table and changes
+// Reload reads the policy through read. A bad file keeps the old table and changes
 // nothing. Otherwise every live session whose peer no longer maps to the
 // loopback source it was dialed from (remapped, or no rule) is closed. A
 // session that stays now counts against the rule its peer matches, so a
 // narrowed or merged rule's per-rule limit covers it.
-func (m *Manager) Reload() error {
-	if err := m.o.Policy.Reload(); err != nil {
+func (m *Manager) Reload(read func() ([]byte, error)) error {
+	if err := m.o.Policy.Reload(read); err != nil {
 		return err
 	}
 	// The new table is stored before the lock is taken, and a session is
@@ -237,7 +247,7 @@ func (m *Manager) finish() {
 }
 
 func (m *Manager) keepalive() netstack.Keepalive {
-	k := m.o.Keepalive
+	k := time.Duration(m.keepaliveEvery.Load())
 	return netstack.Keepalive{Idle: k, Interval: k, Count: keepaliveProbes, UserTimeout: k * (1 + keepaliveProbes)}
 }
 
@@ -250,9 +260,10 @@ func (m *Manager) keepalive() netstack.Keepalive {
 const keepaliveProbes = 3
 
 func (m *Manager) dialBackend(ctx context.Context, src netip.Addr, backend netip.AddrPort) (net.Conn, error) {
+	k := time.Duration(m.keepaliveEvery.Load())
 	d := net.Dialer{
 		LocalAddr:       &net.TCPAddr{IP: src.AsSlice()},
-		KeepAliveConfig: net.KeepAliveConfig{Enable: true, Idle: m.o.Keepalive, Interval: m.o.Keepalive, Count: keepaliveProbes},
+		KeepAliveConfig: net.KeepAliveConfig{Enable: true, Idle: k, Interval: k, Count: keepaliveProbes},
 	}
 	return d.DialContext(ctx, "tcp4", backend.String())
 }
@@ -349,7 +360,7 @@ func (m *Manager) HandleSYN(s SYN) {
 // retrying while the failure is resource exhaustion, all within the setup
 // timeout. Any other failure is final: no other source is tried.
 func (m *Manager) connectBackend(src netip.Addr) (net.Conn, error) {
-	ctx, cancel := context.WithTimeout(m.ctx, m.o.SetupTimeout)
+	ctx, cancel := context.WithTimeout(m.ctx, time.Duration(m.setupTimeout.Load()))
 	defer cancel()
 	for {
 		if err := m.bo.Wait(ctx); err != nil {

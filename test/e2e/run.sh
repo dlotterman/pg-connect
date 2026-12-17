@@ -82,13 +82,32 @@ sleep 1.5
 sql "select sessions_accepted, refused_no_policy, bytes_peer_to_backend > 0 from pg_connect_stats()"
 check "stats count the refused unknown peer" '[ "$(sql "select refused_no_policy >= 1 from pg_connect_stats()")" = t ]'
 
-echo; echo "== 3. pg_reload_conf() forwards SIGHUP: policy reload maps peer B onto 127.0.1.17"
+echo; echo "== 3. pg_reload_conf() without a restart: policy reload maps peer B onto 127.0.1.17"
 g0=$(gen); pg0=$(sql "select policy_generation from pg_connect_stats()")
 printf 'fd20:0:ff:a::/64 127.0.1.17\nfd20:0:ff:b::/64 127.0.1.17\n' > "$W/policy"
 podman cp "$W/policy" $PG:/var/lib/postgresql/pgc/policy; podman exec -u root $PG chown postgres:postgres /var/lib/postgresql/pgc/policy
 sql "select pg_reload_conf()" >/dev/null; sleep 2
 check "policy generation advanced, helper not restarted" '[ "$(sql "select policy_generation from pg_connect_stats()")" -gt "$pg0" ] && [ "$(gen)" = "$g0" ]'
 check "peer B now allowed" '[ "$(tpsql 6433 "select inet_client_addr()")" = "127.0.1.17" ]'
+
+
+echo; echo "== 3b. limits change under open sessions; other settings restart only the helper"
+podman exec -d -e PGPASSWORD=e2e $PG psql -X -q "host=db.test hostaddr=127.0.0.1 port=6432 user=postgres dbname=postgres sslmode=require" -c "select pg_sleep(60)"
+n_open() { sql "select count(*) from pg_stat_activity where client_addr = '127.0.1.17' and state = 'active'"; }
+for i in $(seq 50); do [ "$(n_open)" = 1 ] && break; sleep 0.2; done
+sql "alter system set pg_connect.max_connections = 1"; sql "select pg_reload_conf()" >/dev/null; sleep 1.5
+check "the open session survives the lower limit, same helper" '[ "$(n_open)" = 1 ] && [ "$(gen)" = "$g0" ]'
+check "a second session is refused" '! tpsql 6433 "select 1" 2>/dev/null'
+sql "alter system reset pg_connect.max_connections"; sql "select pg_reload_conf()" >/dev/null; sleep 1.5
+check "a second session is admitted again" '[ "$(tpsql 6433 "select 1")" = 1 ]'
+started=$(sql "select pg_postmaster_start_time()")
+sql "alter system set pg_connect.http = 'h2'"; sql "select pg_reload_conf()" >/dev/null; sleep 4
+check "ready again over h2 with a new helper" 'wait_ready && sleep 1.5 && [ "$(sql "select transport from pg_connect_stats()")" = h2 ] && [ "$(gen)" -gt "$g0" ]'
+check "PostgreSQL did not restart" '[ "$(sql "select pg_postmaster_start_time()")" = "$started" ]'
+check "psql works over h2" '[ "$(tpsql 6432 "select 1")" = 1 ]'
+sql "alter system reset pg_connect.http"; sql "select pg_reload_conf()" >/dev/null; sleep 4
+check "back on h3" 'wait_ready && sleep 1.5 && [ "$(sql "select transport from pg_connect_stats()")" = h3 ]'
+g0=$(gen)
 
 if [ "${BENCHMARK:-0}" = 1 ]; then
   echo; echo "== optional local performance checks"

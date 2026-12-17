@@ -13,5 +13,5 @@ gofmt -l test/addr-harness | tee /dev/stderr | (! grep .)
 go build -modfile=go.harness.mod -trimpath -tags harness -o work/addr/bin/pgc-addr-harness ./test/addr-harness
 '
 # snapshot of the binaries under test
-for b in pg-connect-helper pgc-harness blockhup; do cp bin/$b $A/bin/$b; done
+for b in pg-connect-helper pgc-harness; do cp bin/$b $A/bin/$b; done
 ( cd $A/bin && sha256sum $(ls | grep -v SHA256SUMS) | tee SHA256SUMS )

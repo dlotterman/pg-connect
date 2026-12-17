@@ -64,7 +64,9 @@ The worker logs `pg_connect lifecycle event=...`:
 | `helper_startup_unconfirmed` | The helper exited before it sent `S`; often a wrong binary |
 | `status_unavailable` | A bad status packet; the worker closes the channel |
 | `parked`, `unparked` | See [parking](#exit-codes-and-what-the-supervisor-does) |
-| `reload_forwarded` | `pg_reload_conf()` reached the helper |
+| `reload_forwarded` | `pg_reload_conf()` sent the settings to the running helper |
+| `reload_restart` | The new settings need a new helper; the worker restarts it |
+| `reload_refused reason=...` | The worker's [checks](configuration.md#apply-a-change) failed; the helper keeps its old settings |
 | `helper_stopping`, `helper_term_timeout` | Shutdown, and a helper that needed SIGKILL |
 
 Useful helper lines:
@@ -73,7 +75,7 @@ Useful helper lines:
 - `msg=session peer=... source=...`: a peer connected, and the loopback source
   it got.
 - `refused at SYN: peer matches no policy rule`: a refused peer.
-- `policy reloaded`, or `policy reload failed; keeping the old table`.
+- `policy reloaded`, or `policy reload failed; keeping the old table and limits`.
 - `credential refused and stays refused`, `session replaced by another client`:
   exits 3 and 4.
 
@@ -85,7 +87,7 @@ The helper never logs keys or tokens.
 | --- | --- | --- | --- |
 | 0 | `clean_stop` | Stopped after SIGTERM | Nothing at shutdown; otherwise restart |
 | 1 | `setup_failure` | Setup failed (netstack, runtime, a non-IPv6 address) | Restart with backoff |
-| 2 | `bad_configuration` | Bad flags or files | Restart with backoff, logged as WARNING |
+| 2 | `bad_configuration` | Bad settings or files | Restart with backoff, logged as WARNING |
 | 3 | `credential_revoked` | Connect refused the key twice | Restart with backoff |
 | 4 | `session_replaced` | Another client took the session with the same key | **Park** |
 | 5 | `netstack_died` | The helper's own TCP/IP stack failed | Restart with backoff |
@@ -125,7 +127,7 @@ SELECT pg_reload_conf();
 - The helper loads the new file atomically: `policy_generation` goes up and the
   log says `policy reloaded`.
 - A broken file keeps the old rules and logs
-  `policy reload failed; keeping the old table`.
+  `policy reload failed; keeping the old table and limits`.
 - Live sessions whose peer no longer maps to the same loopback source are reset
   (`sessions_closed_policy_reload`). Other sessions continue.
 - A peer matches its longest prefix. Removing a narrow rule doesn't cut a peer
@@ -137,7 +139,15 @@ SELECT pg_reload_conf();
   that rule is already at `max_connections_per_peer`, existing sessions stay,
   and new ones are refused until the count drops.
 
-Other `pg_connect.*` settings need a server restart.
+## Change other settings
+
+Change the setting in `postgresql.conf` or with `ALTER SYSTEM`, and run
+`SELECT pg_reload_conf();`. Only `enabled` and `helper_path` need a server restart. Some
+settings restart the helper, which disconnects tunnelled sessions;
+[Configuration](configuration.md#apply-a-change) lists which.
+
+The helper reads the key and CA files only when it starts. If you replace one of them
+under the same name, [restart the helper](#exit-codes-and-what-the-supervisor-does).
 
 ## Rotate the key
 

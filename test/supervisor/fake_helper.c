@@ -2,11 +2,12 @@
  * Fake pg-connect-helper for supervisor tests. Obeys the launch contract
  * (docs/helper-contract.md section 1) and then plays a script.
  *
- * The --policy file doubles as the control file: "name=value" lines.
+ * The policy file doubles as the control file: "name=value" lines.
  *   script=ACTION;ACTION;...      default script ("S;R;loop")
  *   script.N=...                  used instead of "script" for the Nth start
- *   argv_out=PATH                 append argv and process facts per start
- *   hup_out=PATH                  append a line per SIGHUP received
+ *   argv_out=PATH                 append argv, settings and process facts per start
+ *   hup_out=PATH                  append "hup" and the settings for each later configuration
+ *   deaf=1                        never read fd 4 after the first configuration
  *   golden=PATH                   hex file for the "golden" action
  * The start counter lives in "<control>.count".
  *
@@ -19,7 +20,7 @@
  *   raw:HEX                  send arbitrary bytes
  *   sleep:MS | exit:N | die:SIG | ignoreterm | hold
  *   flood:N                  send N valid packets without pausing
- *   loop                     one valid packet per second; SIGHUP is logged;
+ *   loop                     one valid packet per second; configurations are logged;
  *                            SIGTERM exits 0 (unless ignoreterm)
  */
 #define _GNU_SOURCE
@@ -37,14 +38,15 @@
 #include <dirent.h>
 
 #define NWORDS 28
-static volatile sig_atomic_t got_term, got_hup;
-static int ignore_term;
+static volatile sig_atomic_t got_term;
+static int ignore_term, deaf;
+static char config[65536];      /* the last message from fd 4 */
+static size_t config_len;
 static uint64_t seq;
 static char control_path[4096];
 static char hup_out[4096];
 
 static void on_term(int s) { (void) s; got_term = 1; }
-static void on_hup(int s) { (void) s; got_hup = 1; }
 
 static uint64_t now_ms(void)
 {
@@ -150,14 +152,44 @@ static void send_golden(const char *path)
     sendb(buf, n);
 }
 
+/* Contract section 1: header, then name NUL value NUL pairs. 0 when none is waiting. */
+static int receive_config(int flags)
+{
+    static char next[sizeof(config)];
+    ssize_t n = recv(4, next, sizeof(next), flags);
+    if (n < 0) return 0;
+    if (n <= 8 || memcmp(next, "PGCC0001", 8) != 0 || next[n - 1] != '\0') _exit(2);
+    memcpy(config, next, (size_t) n);
+    config_len = (size_t) n;
+    return 1;
+}
+
+/* Walk the pairs; start with *pos = 0. */
+static int next_setting(size_t *pos, const char **name, const char **value)
+{
+    if (*pos == 0) *pos = 8;
+    if (*pos >= config_len) return 0;
+    *name = config + *pos;
+    *pos += strlen(*name) + 1;
+    if (*pos >= config_len) _exit(2);
+    *value = config + *pos;
+    *pos += strlen(*value) + 1;
+    return 1;
+}
+
+static void write_settings(FILE *f)
+{
+    const char *name, *value;
+    size_t pos = 0;
+    while (next_setting(&pos, &name, &value)) fprintf(f, "SET %s=%s\n", name, value);
+}
+
 static void log_hups(void)
 {
-    if (got_hup)
+    if (!deaf && receive_config(MSG_DONTWAIT))
     {
-        FILE *f;
-        got_hup = 0;
-        f = hup_out[0] ? fopen(hup_out, "a") : NULL;
-        if (f) { fputs("hup\n", f); fclose(f); }
+        FILE *f = hup_out[0] ? fopen(hup_out, "a") : NULL;
+        if (f) { fputs("hup\n", f); write_settings(f); fclose(f); }
     }
 }
 
@@ -216,6 +248,7 @@ static void read_control(const char *path, int nth, char *script, size_t scripts
         else if (!strcmp(line, "script") && !have_specific) snprintf(script, scriptsz, "%s", eq);
         else if (!strcmp(line, "argv_out")) snprintf(argv_out, outsz, "%s", eq);
         else if (!strcmp(line, "hup_out")) snprintf(hup_out, sizeof(hup_out), "%s", eq);
+        else if (!strcmp(line, "deaf")) deaf = atoi(eq);
         else if (!strcmp(line, "golden")) snprintf(golden, gsz, "%s", eq);
     }
     fclose(f);
@@ -254,11 +287,12 @@ static void write_facts(const char *path, int argc, char **argv)
     if (!f) return;
     fprintf(f, "START pid=%d ppid=%d\n", (int) getpid(), (int) getppid());
     for (i = 0; i < argc; i++) fprintf(f, "ARG %s\n", argv[i]);
+    write_settings(f);
     for (i = 0; i < nfds; i++) fprintf(f, "FD %d\n", fds[i]);
     n = readlink("/proc/self/fd/0", buf, sizeof(buf) - 1);
     if (n > 0) { buf[n] = 0; fprintf(f, "STDIN %s\n", buf); }
-    fl = fcntl(3, F_GETFD);
-    fprintf(f, "FD3_CLOEXEC %d\n", fl >= 0 ? !!(fl & FD_CLOEXEC) : -1);
+    fl = fcntl(3, F_GETFD) & fcntl(4, F_GETFD);
+    fprintf(f, "FDS_CLOEXEC %d\n", fl >= 0 ? !!(fl & FD_CLOEXEC) : -1);
     prctl(PR_GET_PDEATHSIG, &sig);
     fprintf(f, "PDEATHSIG %d\n", sig);
     st = fopen("/proc/self/status", "r");
@@ -269,48 +303,53 @@ static void write_facts(const char *path, int argc, char **argv)
     fclose(f);
 }
 
-static int takes_value(const char *flag)
+static int known_setting(const char *name)
 {
-    static const char *flags[] = { "--authority", "--endpoint", "--vpc", "--ca-file", "--key-file", "--grant-file",
-        "--policy", "--backend", "--listen-port", "--http", "--max-connections", "--max-pending",
-        "--max-connections-per-peer", "--setup-timeout-ms", "--drain-timeout-ms", "--keepalive-ms", "--oauth-issuer", "--oauth-audience", "--oauth-identity-claim", "--oauth-ca-file", "--oauth-socket", "--status-fd", NULL };
+    static const char *names[] = { "authority", "endpoint", "server-name", "vpc", "ca-file", "key-file", "grant-file",
+        "policy", "backend", "listen-port", "http", "max-connections", "max-pending",
+        "max-connections-per-peer", "setup-timeout-ms", "drain-timeout-ms", "keepalive-ms", "oauth-issuer", "oauth-audience", "oauth-identity-claim", "oauth-ca-file", "oauth-socket", NULL };
     int i;
-    for (i = 0; flags[i]; i++) if (!strcmp(flags[i], flag)) return 1;
+    for (i = 0; names[i]; i++) if (!strcmp(names[i], name)) return 1;
     return 0;
+}
+
+static int socket_type(int fd)
+{
+    int type = 0;
+    socklen_t len = sizeof(type);
+    return getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &len) == 0 ? type : -1;
 }
 
 int main(int argc, char **argv)
 {
-    int i, type = 0, fl;
-    socklen_t tl = sizeof(type);
-    const char *policy = NULL, *key = NULL, *grant = NULL, *authority = NULL, *vpc = NULL, *http = NULL, *sfd = NULL;
+    int i;
+    size_t pos = 0;
+    const char *policy = NULL, *key = NULL, *grant = NULL, *authority = NULL, *vpc = NULL, *http = NULL, *name, *value;
     char script[4096], argv_out[4096], golden[4096], *a, *save = NULL;
     struct sigaction sa;
-    sigset_t none;
 
-    /* Launch contract: wrong first argument is exit 2 without touching fd 3. */
-    if (argc < 2 || strcmp(argv[1], "pgc-supervised-v1") != 0) return 2;
-    for (i = 2; i < argc; i += 2)
+    /* Launch contract: wrong arguments are exit 2 without touching fd 3. */
+    if (argc != 6 || strcmp(argv[1], "pgc-supervised-v2") != 0 || strcmp(argv[2], "--status-fd") != 0 ||
+        strcmp(argv[3], "3") != 0 || strcmp(argv[4], "--config-fd") != 0 || strcmp(argv[5], "4") != 0) return 2;
+    if (socket_type(3) != SOCK_DGRAM || socket_type(4) != SOCK_SEQPACKET) return 2;
+    fcntl(3, F_SETFD, FD_CLOEXEC);
+    fcntl(4, F_SETFD, FD_CLOEXEC);
+    /* The worker queues the first configuration before the fork. */
+    if (!receive_config(MSG_DONTWAIT)) return 2;
+    while (next_setting(&pos, &name, &value))
     {
-        if (!takes_value(argv[i]) || i + 1 >= argc) return 2;
-        if (!strcmp(argv[i], "--policy")) policy = argv[i + 1];
-        else if (!strcmp(argv[i], "--key-file")) key = argv[i + 1];
-        else if (!strcmp(argv[i], "--grant-file")) grant = argv[i + 1];
-        else if (!strcmp(argv[i], "--authority")) authority = argv[i + 1];
-        else if (!strcmp(argv[i], "--vpc")) vpc = argv[i + 1];
-        else if (!strcmp(argv[i], "--http")) http = argv[i + 1];
-        else if (!strcmp(argv[i], "--status-fd")) sfd = argv[i + 1];
-        else if (argv[i + 1][0] == '\0') return 2;
-        else if (!strcmp(argv[i], "--listen-port") || !strcmp(argv[i], "--max-connections") || !strcmp(argv[i], "--max-pending") ||
-                 !strcmp(argv[i], "--max-connections-per-peer") || !strcmp(argv[i], "--setup-timeout-ms") ||
-                 !strcmp(argv[i], "--drain-timeout-ms") || !strcmp(argv[i], "--keepalive-ms"))
-            if (atol(argv[i + 1]) <= 0) return 2;
+        if (!known_setting(name) || value[0] == '\0') return 2;
+        if (!strcmp(name, "policy")) policy = value;
+        else if (!strcmp(name, "key-file")) key = value;
+        else if (!strcmp(name, "grant-file")) grant = value;
+        else if (!strcmp(name, "authority")) authority = value;
+        else if (!strcmp(name, "vpc")) vpc = value;
+        else if (!strcmp(name, "http")) http = value;
+        else if (!strcmp(name, "listen-port") || !strncmp(name, "max-", 4) || !strcmp(name + strlen(name) - 3, "-ms"))
+            if (atol(value) <= 0) return 2;
     }
-    if (!authority || !vpc || !policy || (!key == !grant) || !sfd || strcmp(sfd, "3") != 0) return 2;
+    if (!authority || !vpc || !policy || (!key == !grant)) return 2;
     if (http && strcmp(http, "auto") && strcmp(http, "h3") && strcmp(http, "h2")) return 2;
-    if (getsockopt(3, SOL_SOCKET, SO_TYPE, &type, &tl) != 0 || type != SOCK_DGRAM) return 2;
-    fl = fcntl(3, F_GETFD);
-    fcntl(3, F_SETFD, fl | FD_CLOEXEC);
 
     snprintf(control_path, sizeof(control_path), "%s", policy);
     i = next_count(control_path);
@@ -319,9 +358,6 @@ int main(int argc, char **argv)
 
     memset(&sa, 0, sizeof(sa));
     sa.sa_handler = on_term; sigaction(SIGTERM, &sa, NULL);
-    sa.sa_handler = on_hup; sigaction(SIGHUP, &sa, NULL);
-    sigemptyset(&none);
-    sigprocmask(SIG_SETMASK, &none, NULL);      /* SIGHUP was left blocked across exec */
 
     for (a = strtok_r(script, ";", &save); a; a = strtok_r(NULL, ";", &save))
     {

@@ -50,7 +50,8 @@ make installcheck
 
 `supervisor/` tests the background worker against a fake helper that follows
 [the helper contract](../docs/helper-contract.md): startup checks, restarts and
-backoff, parking, shutdown, the status channel, and the SQL functions.
+backoff, parking, shutdown, live and refused setting changes, the status channel, and
+the SQL functions.
 
 ```sh
 test/supervisor/run_matrix.sh -o /tmp/pgc-out          # 15 16 17 18 19, about 6 minutes each
@@ -68,7 +69,7 @@ account is needed. Build first with `helper/fetch-deps.sh && helper/scripts/buil
 
 | Script | What it checks |
 | --- | --- |
-| `e2e/run.sh` | Startup and readiness, psql with `verify-full` and SCRAM through the tunnel, policy reload, helper restarts, reconnects, shutdown |
+| `e2e/run.sh` | Startup and readiness, psql with `verify-full` and SCRAM through the tunnel, policy and setting changes without a restart, helper restarts, reconnects, shutdown |
 | `e2e/addr-assign.sh` | The provider changes the address mid-session |
 | `e2e/addr-replace.sh` | Two servers with the same key: the first is parked, not flapping |
 | `e2e/oauth.sh` | OAuth login through the tunnel against a fake issuer |

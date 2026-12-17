@@ -27,9 +27,8 @@ func (r Reason) String() string {
 type Limits struct{ Pending, Global, PerRule int }
 
 type Limiter struct {
-	lim Limits
-
 	mu      sync.Mutex
+	lim     Limits
 	pending int
 	open    int
 	rules   map[netip.Prefix]int
@@ -39,6 +38,14 @@ type Limiter struct {
 
 func New(limits Limits) *Limiter {
 	return &Limiter{lim: limits, rules: make(map[netip.Prefix]int)}
+}
+
+// SetLimits replaces the limits. Permits already held stay valid, so a count
+// can be above a lowered limit; new requests are refused until it falls below.
+func (l *Limiter) SetLimits(limits Limits) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.lim = limits
 }
 
 // A Permit belongs to one connection attempt. Keep the pointer returned by

@@ -170,11 +170,12 @@ fi
 # ---------------- e ----------------
 if on e; then
   hdr "e. session replacement: second process with db1's key"
+  podman inspect -f '{{.State.Running}}' "$(cliname cli1)" 2>/dev/null | grep -q true || { cli_up cli1; cli_wait cli1 >/dev/null; }
   load_binding db1; ST0=$(pstat db1 state); tk=$(now)
   IC=$PFX-intruder; podman rm -f -t 3 $IC >/dev/null 2>&1
   "${RUN[@]}" --name $IC --cap-add NET_ADMIN --device /dev/net/tun -v "$CONNECTD:/connectd:ro" -v "$SEC:/sec:ro" --entrypoint /connectd "$IMG" tunnel \
     -key-file /sec/db1.key -authority "$B_AUTH" -vpc "$B_VPC" -allow-address "$B_PFX96" -allow-route "$B_ROUTES" >/dev/null
-  for j in $(seq 300); do [ "$(podman inspect -f '{{.State.Running}}' $IC)" = false ] && break; podman logs $IC 2>&1 | grep -q ' attached ' && break; sleep 0.2; done
+  for j in $(seq 300); do [ "$(podman inspect -f '{{.State.Running}}' $IC)" = false ] && break; podman logs $IC 2>&1 | grep -q 'msg=attached' && break; sleep 0.2; done
   echo "  intruder after $(since "$tk") s: $(podman logs $IC 2>&1 | grep -E 'attached|stopped|down' | tail -2 | tr '\n' ' ')"
   sleep 8
   echo "  db1 after 8 s: ready=$(psql_srv db1 'select pg_connect_ready()' 2>&1) state=$(pstat db1 state 2>&1) transport=$(pstat db1 transport 2>&1) reconnects=$(pstat db1 reconnects 2>&1)"

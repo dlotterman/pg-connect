@@ -96,24 +96,23 @@ func (t *Table) Lookup(peer netip.Addr) (Rule, bool) {
 	return Rule{}, false
 }
 
-// Live is a Table that can be replaced atomically (SIGHUP reload). A bad file
+// Live is a Table that can be replaced atomically while in use. A bad file
 // leaves the old table in place.
 type Live struct {
-	read func() ([]byte, error)
-	cur  atomic.Pointer[Table]
-	gen  atomic.Uint64
+	cur atomic.Pointer[Table]
+	gen atomic.Uint64
 }
 
 // Load reads and parses the policy through read, which the caller makes
 // enforce the file rules. It fails if the first load fails.
 func Load(read func() ([]byte, error)) (*Live, error) {
-	l := &Live{read: read}
-	return l, l.Reload()
+	l := &Live{}
+	return l, l.Reload(read)
 }
 
-// Reload re-reads the file. On any error the previous table stays.
-func (l *Live) Reload() error {
-	b, err := l.read()
+// Reload reads the policy again. On any error the previous table stays.
+func (l *Live) Reload(read func() ([]byte, error)) error {
+	b, err := read()
 	if err != nil {
 		return err
 	}

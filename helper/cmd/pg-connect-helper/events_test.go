@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"net/netip"
 	"os"
+	"path/filepath"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -14,7 +16,10 @@ import (
 	"go.datum.net/connect-go"
 	"go.datum.net/connect-go/masque"
 
+	"pg-connect/helper/internal/admission"
+	"pg-connect/helper/internal/config"
 	"pg-connect/helper/internal/netstack"
+	"pg-connect/helper/internal/policy"
 	"pg-connect/helper/internal/splice"
 )
 
@@ -101,7 +106,7 @@ func TestShutdownInterruptsClientWaitingOnDevice(t *testing.T) {
 	results := make(chan error, 1)
 	loop := tunnelLoop{
 		log: slog.New(slog.DiscardHandler), stack: stack, mgr: mgr,
-		runErr: results, drainTimeout: 50 * time.Millisecond,
+		runErr: results, cfg: &config.Config{DrainTimeout: 50 * time.Millisecond},
 	}
 	go func() {
 		<-stack.Done()
@@ -109,12 +114,94 @@ func TestShutdownInterruptsClientWaitingOnDevice(t *testing.T) {
 	}()
 	start := time.Now()
 	loop.shutdown(exitOK, false, func() {})
-	if elapsed := time.Since(start); elapsed >= loop.drainTimeout+2*time.Second {
+	if elapsed := time.Since(start); elapsed >= loop.cfg.DrainTimeout+2*time.Second {
 		t.Fatalf("exceeded supervisor deadline after %s", elapsed)
 	}
 	select {
 	case <-stack.Done():
 	default:
 		t.Fatal("device still open")
+	}
+}
+
+// A configuration is applied whole, or not at all.
+func TestReconfigure(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "policy")
+	write := func(text string) {
+		t.Helper()
+		if err := os.WriteFile(file, []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("fd20::/64 127.0.1.1\n")
+	cfg, err := config.Parse([]string{"--authority", "a", "--vpc", "n/v", "--key-file", "/k", "--policy", file})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pol, err := policy.Load(cfg.ReadPolicy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lim := admission.New(limits(cfg))
+	mgr := splice.New(splice.Options{Policy: pol, Limiter: lim})
+	defer mgr.Close()
+	loop := tunnelLoop{log: slog.New(slog.DiscardHandler), mgr: mgr, limiter: lim, cfg: cfg}
+	rule := netip.MustParsePrefix("fd20::/64")
+	admits := func() int {
+		n := 0
+		var held []*admission.Permit
+		for ; n < 2000; n++ {
+			p, why := lim.Acquire(rule)
+			if why != admission.Granted {
+				break
+			}
+			p.DialDone()
+			held = append(held, p)
+		}
+		for _, p := range held {
+			p.Release()
+		}
+		return n
+	}
+
+	next := *cfg
+	next.MaxPerPeer, next.DrainTimeout = 3, time.Second
+	write("fd20::/64 127.0.1.1\nfd21::/64 127.0.1.2\n")
+	loop.reconfigure(&next)
+	if st := mgr.Stats(); st.PolicyGeneration != 2 || st.PolicyRules != 2 || admits() != 3 || loop.cfg != &next {
+		t.Fatalf("not applied: %+v, admits %d", st, admits())
+	}
+
+	bad := next
+	bad.MaxPerPeer = 1
+	write("nonsense\n")
+	loop.reconfigure(&bad)
+	if st := mgr.Stats(); st.PolicyGeneration != 2 || admits() != 3 || loop.cfg != &next {
+		t.Fatalf("a bad policy changed something: %+v, admits %d", st, admits())
+	}
+
+	write("fd20::/64 127.0.1.1\n")
+	other := next
+	other.VPC, other.MaxPerPeer = "n/other", 1
+	loop.reconfigure(&other)
+	if st := mgr.Stats(); st.PolicyGeneration != 2 || admits() != 3 {
+		t.Fatalf("a configuration for another tunnel was applied: %+v", st)
+	}
+}
+
+// The worker closing its end means there is no supervisor left to obey.
+func TestClosedConfigChannelStops(t *testing.T) {
+	_, stack, err := netstack.CreateNetTUN(nil, masque.InnerMTU)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stack.Close()
+	mgr := splice.New(splice.Options{})
+	defer mgr.Close()
+	updates := make(chan *config.Config)
+	close(updates)
+	loop := tunnelLoop{log: slog.New(slog.DiscardHandler), stack: stack, mgr: mgr, updates: updates}
+	if code, ended := loop.run(); code != exitOK || ended {
+		t.Fatalf("run() = (%d, %t)", code, ended)
 	}
 }
