@@ -1,7 +1,7 @@
 // Package enroll holds the pure parts of `pg-connect-helper register`: the
 // device key, the Connect manifests, and reading a ConnectNetworkBinding's
 // status into the settings the helper needs. Talking to the API is the
-// caller's (it runs datumctl); nothing here does I/O except the key file.
+// caller's (package datumapi); nothing here does I/O except the key file.
 package enroll
 
 import (
@@ -61,6 +61,15 @@ func NewKeyFile(path string) (ed25519.PublicKey, error) {
 // PublicKeyHex is the form Connector.spec.publicKey takes: lowercase hex.
 func PublicKeyHex(pub ed25519.PublicKey) string { return hex.EncodeToString(pub) }
 
+// ParsePublicKey reads the form PublicKeyHex writes.
+func ParsePublicKey(s string) (ed25519.PublicKey, error) {
+	b, err := hex.DecodeString(s)
+	if err != nil || len(b) != ed25519.PublicKeySize {
+		return nil, errors.New("want an Ed25519 public key as 64 hex characters")
+	}
+	return ed25519.PublicKey(b), nil
+}
+
 type meta struct {
 	Name      string            `json:"name"`
 	Namespace string            `json:"namespace"`
@@ -77,6 +86,19 @@ type object struct {
 func newObject(kind, ns, name string, spec any) object {
 	return object{APIVersion: Group + "/" + Version, Kind: kind,
 		Metadata: meta{Name: name, Namespace: ns, Labels: map[string]string{Label: LabelValue}}, Spec: spec}
+}
+
+// Managed reports whether an object carries the label of those we create.
+func Managed(obj []byte) (bool, error) {
+	var o struct {
+		Metadata struct {
+			Labels map[string]string `json:"labels"`
+		} `json:"metadata"`
+	}
+	if err := json.Unmarshal(obj, &o); err != nil {
+		return false, err
+	}
+	return o.Metadata.Labels[Label] == LabelValue, nil
 }
 
 // ConnectorManifest is the Connector for a device key.

@@ -22,8 +22,8 @@ You need the following:
 
 - A Linux host with Podman or Docker. The examples use `podman`. For Docker,
   replace `podman` with `docker`.
-- A Datum project with Connect enabled, and `datumctl` logged in to it on the
-  host. See [What you need in Datum](first-connection.md#1-what-you-need-in-datum).
+- A Datum project with Connect enabled, and a
+  [Datum credential](configuration.md#datum-credentials) for it on the host. See [What you need in Datum](first-connection.md#1-what-you-need-in-datum).
 - A copy of this repository.
 
 The commands use PostgreSQL 18 and the placeholder names from
@@ -49,8 +49,9 @@ variant isn't supported.
 
 ## 2. Register the database
 
-`register` runs on the host, where `datumctl` is logged in. Copy the helper out of
-the image, and then register the database:
+`register` runs on the host, so that the Datum credential never enters the
+container. Copy the helper out of the image, and then register the database. In
+this example, `datum.json` is a service account file with mode 0600:
 
 ```sh
 podman run --rm pg-connect:18 cat /usr/lib/postgresql/18/bin/pg-connect-helper > pg-connect-helper
@@ -58,6 +59,7 @@ chmod +x pg-connect-helper
 
 mkdir -m 700 db1-config
 ./pg-connect-helper register --project my-project --name db1 \
+    --credentials-file "$HOME/datum.json" \
     --key-file "$PWD/db1-config/device.key" \
     --conf-out db1-config/pg-connect.conf \
     --dns-name db1

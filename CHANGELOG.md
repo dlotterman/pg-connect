@@ -14,8 +14,18 @@ and the helper are versioned separately.
 
 ## [Unreleased]
 
+### Added
+
+- `pg-connect-helper keygen` and `register --public-key` enroll a database from
+  another machine, so the database server never holds a Datum credential.
+- `pg-connect-helper unregister` deletes the Connector, binding, and DNS record
+  that `register` created.
+
 ### Changed
 
+- **Breaking:** `register` calls the Datum API itself and no longer needs
+  `datumctl`. Pass `--credentials-file` (a service account) or `--token-file`. The
+  `--datumctl` option is removed. The helper gains no new Go modules.
 - The README and guides explain that pg-connect is built on connect-go and how it
   relates to Datum Connect, Connectors, gVPC, and Galactic. They link to Datum's
   documentation, source code, and blog posts.

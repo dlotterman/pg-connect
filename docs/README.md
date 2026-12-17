@@ -39,7 +39,7 @@ Documentation:
 - [Connectors](https://www.datum.net/docs/connectors/overview): how you connect things outside Datum to the platform.
 - [Private DNS](https://www.datum.net/docs/domain-dns/private-dns): names inside a gVPC, such as `db1.datum.internal`.
 - [Compute](https://www.datum.net/docs/compute/overview): run the workloads that use the database.
-- [datumctl](https://www.datum.net/docs/datumctl/overview): the command-line tool that `register` uses.
+- [datumctl](https://www.datum.net/docs/datumctl/overview): Datum's command-line tool. pg-connect doesn't need it, but it can print an access token for `register` and deploy workloads.
 
 Source code:
 

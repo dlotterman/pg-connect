@@ -119,9 +119,10 @@ and server restarts in the live tests.
 - **Tokens.** For each connection attempt the helper signs a fresh `dck1`
   token with the key, bound to the gateway and the `vpc`, valid for 120
   seconds. The key itself never leaves the file.
-- **No Datum API access at runtime.** Only `register` uses the Datum API,
-  through `datumctl` and the operator's login. The running helper holds no
-  Datum account credential.
+- **No Datum API access at runtime.** Only `register` and `unregister` call the
+  Datum API, with a service account file or an access token that you give them.
+  They can run on another machine. The running helper holds no Datum account
+  credential.
 - **Gateway TLS.** The helper verifies the gateway's certificate against the
   system roots, or `pg_connect.ca_file`.
 - `pg_connect.grant_file` is an alternative to `key_file`: a bearer grant,

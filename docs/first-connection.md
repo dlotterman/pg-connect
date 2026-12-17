@@ -24,15 +24,10 @@ Replace them with your own values:
 ## 1. What you need in Datum
 
 - A Datum project with Datum Connect enabled.
-- [`datumctl`](https://www.datum.net/docs/datumctl/overview), logged in, on the
-  machine where you run `register`. Check that it can read Connect objects:
-
-  ```sh
-  datumctl get connectgateways.connect.datumapis.com -n default --project my-project
-  ```
-
+- A [Datum credential](configuration.md#datum-credentials) for the project: a
+  service account file or an access token.
 - A `ConnectGateway` with the contract `managed-network-v1` for the network
-  (`default` unless you use another). If the list above is empty,
+  (`default` unless you use another). If the network has none,
   `register --gateway NAME --create-gateway` creates one in the next step.
   The default quota is 3 gateways per project, so reuse one where you can.
 
@@ -45,12 +40,14 @@ database in Datum, and the binding makes it a member of the network. `register`
 waits for the binding to be ready, and then writes the settings that the helper
 needs.
 
-Run it as the PostgreSQL OS user, so that the key file belongs to that user. The
-user needs `datumctl` on its `PATH`, logged in to the project:
+Run it as the PostgreSQL OS user, so that the key file belongs to that user. In
+this example, `datum.json` is a service account file that the user owns, with mode
+0600:
 
 ```sh
 sudo -u postgres -i
 /usr/lib/postgresql/18/bin/pg-connect-helper register --project my-project --name db1 \
+    --credentials-file /var/lib/postgresql/datum.json \
     --key-file /var/lib/postgresql/pg-connect.key \
     --conf-out /etc/postgresql/pg-connect.conf \
     --dns-name db1
@@ -78,7 +75,8 @@ Note the address, because clients connect to it. The first route is the network'
 prefix.
 
 - The key never leaves the file (mode 0600). The running helper never calls the
-  Datum API; only `register` does.
+  Datum API; only `register` does. Delete `datum.json` from the server when you
+  finish, or [register from another machine](configuration.md#register-from-another-machine).
 - With the same settings, `register` reuses the key and Connector. It may
   recreate a binding stuck at `ConnectorNotFound`.
 - If you run it as another user, give the key to the PostgreSQL OS user

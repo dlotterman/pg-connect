@@ -14,28 +14,31 @@ import (
 	"time"
 
 	"pg-connect/helper/internal/config"
+	"pg-connect/helper/internal/datumapi"
 	"pg-connect/helper/internal/enroll"
 )
 
 // register enrolls this database as a Connect device, once, at setup time:
 // it creates (or reuses) the key file, the Connector and the binding, waits
 // for the binding to be Ready, and prints (or writes) the pg_connect settings
-// it implies. It talks to Datum through datumctl, so it runs with the
-// operator's login and network setup; the helper itself never needs Datum
-// API access.
+// it implies. It calls the Datum API itself, with a service account file or an
+// access token; the running helper never needs Datum API access. With
+// --public-key it can run on any machine, and the database server then holds
+// no Datum credential at all.
 func register(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("register", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	project := fs.String("project", "", "Datum project (required)")
 	name := fs.String("name", "", "name of the Connector and its binding (required)")
-	keyFile := fs.String("key-file", "", "absolute path of the device key; created (0600) if missing (required)")
+	keyFile := fs.String("key-file", "", "absolute path of the device key on the database server; created (0600) if missing, unless --public-key is set (required)")
+	publicKey := fs.String("public-key", "", "register this device key (64 hex characters, from keygen) instead of reading --key-file")
 	gateway := fs.String("gateway", "", "ConnectGateway to bind through; default: the only gateway for the network")
 	createGW := fs.Bool("create-gateway", false, "create --gateway if it does not exist (counts against the gateway quota)")
 	network := fs.String("network", "default", "network to join")
 	namespace := fs.String("namespace", "default", "namespace of the Connect objects")
 	confOut := fs.String("conf-out", "", "write the pg_connect settings to this file (include it from postgresql.conf)")
 	timeout := fs.Duration("timeout", 5*time.Minute, "how long to wait for the binding to be Ready")
-	datumctl := fs.String("datumctl", "datumctl", "datumctl binary")
+	cred := loginFlags(fs)
 	dnsName := fs.String("dns-name", "", "publish an AAAA record for the device under this name in the network's private zone (e.g. db1 -> db1.datum.internal)")
 	if err := fs.Parse(args); err != nil {
 		return exitConfig
@@ -54,8 +57,21 @@ func register(args []string, stdout, stderr io.Writer) int {
 			return exitConfig
 		}
 	}
+	var pub ed25519.PublicKey
+	if *publicKey != "" {
+		var err error
+		if pub, err = enroll.ParsePublicKey(*publicKey); err != nil {
+			fmt.Fprintln(stderr, "register: --public-key:", err)
+			return exitConfig
+		}
+	}
+	dc, err := cred.client(*project, *namespace, os.Stdin)
+	if err != nil {
+		fmt.Fprintln(stderr, "register:", err)
+		return exitConfig
+	}
 	r := &registrar{
-		dc:        &datumCLI{bin: *datumctl, project: *project, ns: *namespace},
+		dc:        dc,
 		namespace: *namespace,
 		log:       stderr,
 		poll:      3 * time.Second,
@@ -63,7 +79,7 @@ func register(args []string, stdout, stderr io.Writer) int {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), *timeout)
 	defer cancel()
-	s, err := r.run(ctx, *name, *keyFile, *gateway, *network, *createGW)
+	s, err := r.run(ctx, *name, *keyFile, pub, *gateway, *network, *createGW)
 	if err != nil {
 		fmt.Fprintln(stderr, "register:", err)
 		return exitSetup
@@ -98,6 +114,154 @@ func register(args []string, stdout, stderr io.Writer) int {
 	}
 	return exitOK
 }
+
+// datumLogin is how register and unregister log in to the Datum API.
+type datumLogin struct{ apiURL, credFile, tokenFile string }
+
+func loginFlags(fs *flag.FlagSet) *datumLogin {
+	c := &datumLogin{}
+	fs.StringVar(&c.credFile, "credentials-file", "", "absolute path of a Datum service account file (mode 0600)")
+	fs.StringVar(&c.tokenFile, "token-file", "", "absolute path of a file that holds a Datum access token (mode 0600), or - for standard input")
+	fs.StringVar(&c.apiURL, "api-url", "", "Datum API; default: the service account file's api_endpoint, else "+datumapi.DefaultURL)
+	return c
+}
+
+// client builds the API client from exactly one credential.
+func (c *datumLogin) client(project, namespace string, stdin io.Reader) (*datumapi.Client, error) {
+	apiURL, credFile, tokenFile := c.apiURL, c.credFile, c.tokenFile
+	if (credFile == "") == (tokenFile == "") {
+		return nil, errors.New("give one Datum credential: --credentials-file or --token-file")
+	}
+	var tokens datumapi.TokenSource
+	if credFile != "" {
+		b, err := config.ReadFile(credFile, true)
+		if err != nil {
+			return nil, fmt.Errorf("--credentials-file: %w", err)
+		}
+		sa, err := datumapi.ParseServiceAccount(b, nil)
+		if err != nil {
+			return nil, fmt.Errorf("--credentials-file: %w", err)
+		}
+		if apiURL == "" {
+			apiURL = sa.APIURL
+		}
+		tokens = sa
+	} else {
+		var b []byte
+		var err error
+		if tokenFile == "-" {
+			b, err = io.ReadAll(io.LimitReader(stdin, config.MaxFileSize))
+		} else {
+			b, err = config.ReadFile(tokenFile, true)
+		}
+		if err == nil {
+			tokens, err = datumapi.StaticToken(string(b))
+		}
+		if err != nil {
+			return nil, fmt.Errorf("--token-file: %w", err)
+		}
+	}
+	if apiURL == "" {
+		apiURL = datumapi.DefaultURL
+	}
+	return datumapi.New(apiURL, project, namespace, tokens, nil)
+}
+
+// keygen creates the device key and prints its public half, for a later
+// register --public-key on another machine. An existing key is reused.
+func keygen(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("keygen", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	keyFile := fs.String("key-file", "", "absolute path of the device key; created (0600) if missing (required)")
+	if err := fs.Parse(args); err != nil {
+		return exitConfig
+	}
+	if fs.NArg() != 0 || !filepath.IsAbs(*keyFile) {
+		fmt.Fprintln(stderr, "keygen: --key-file with an absolute path is required, and nothing else")
+		return exitConfig
+	}
+	pub, err := (&registrar{log: stderr, prefix: "keygen"}).key(*keyFile)
+	if err != nil {
+		fmt.Fprintln(stderr, "keygen:", err)
+		return exitSetup
+	}
+	fmt.Fprintln(stdout, enroll.PublicKeyHex(pub))
+	return exitOK
+}
+
+// unregister deletes what register created for a device: the private DNS
+// name, the binding and the Connector. That cuts the device off.
+func unregister(args []string, stdin io.Reader, stderr io.Writer) int {
+	fs := flag.NewFlagSet("unregister", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	project := fs.String("project", "", "Datum project (required)")
+	name := fs.String("name", "", "name of the Connector and its binding (required)")
+	namespace := fs.String("namespace", "default", "namespace of the Connect objects")
+	timeout := fs.Duration("timeout", 2*time.Minute, "how long to wait for the deletions")
+	cred := loginFlags(fs)
+	if err := fs.Parse(args); err != nil {
+		return exitConfig
+	}
+	if fs.NArg() != 0 || *project == "" || *name == "" {
+		fmt.Fprintln(stderr, "unregister: --project and --name are required, and nothing else")
+		return exitConfig
+	}
+	dc, err := cred.client(*project, *namespace, stdin)
+	if err != nil {
+		fmt.Fprintln(stderr, "unregister:", err)
+		return exitConfig
+	}
+	r := &registrar{dc: dc, namespace: *namespace, log: stderr, prefix: "unregister", poll: 3 * time.Second}
+	ctx, cancel := context.WithTimeout(context.Background(), *timeout)
+	defer cancel()
+	if err := r.remove(ctx, *name); err != nil {
+		fmt.Fprintln(stderr, "unregister:", err)
+		return exitSetup
+	}
+	return exitOK
+}
+
+// remove deletes the device's objects and waits until they are gone. It
+// checks all of them first, and deletes nothing if one was not made by
+// pg-connect. The gateway stays, because other devices can use it.
+func (r *registrar) remove(ctx context.Context, name string) error {
+	type ref struct{ kind, res, name string }
+	var found []ref
+	for _, o := range []ref{
+		{"DNSRecordSet", enroll.RecordSetRes, recordSetName(name)},
+		{"binding", enroll.BindingRes, name},
+		{"connector", enroll.ConnectorRes, name},
+	} {
+		b, ok, err := r.dc.Get(ctx, o.res, o.name)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			r.logf("%s %s does not exist", o.kind, o.name)
+			continue
+		}
+		ours, err := enroll.Managed(b)
+		if err != nil {
+			return fmt.Errorf("%s %s: %w", o.kind, o.name, err)
+		}
+		if !ours {
+			return fmt.Errorf("%s %s was not made by pg-connect; nothing was deleted", o.kind, o.name)
+		}
+		found = append(found, o)
+	}
+	for _, o := range found {
+		if err := r.dc.Delete(ctx, o.res, o.name); err != nil {
+			return err
+		}
+		if err := r.waitGone(ctx, o.res, o.name); err != nil {
+			return err
+		}
+		r.logf("deleted %s %s", o.kind, o.name)
+	}
+	return nil
+}
+
+func recordSetName(device string) string { return "pg-connect-" + device }
 
 // checkConfOut refuses a --conf-out that is, or leads to, the key file: writing
 // the settings there would destroy the device key. It compares the cleaned
@@ -164,7 +328,7 @@ func writeConf(confOut, keyFile, conf string) error {
 // changed. Private-zone record sets report Accepted but never Programmed, and
 // in tests they resolved within seconds, so nothing waits here.
 func (r *registrar) publishName(ctx context.Context, device, rel, network string, s enroll.Settings) (string, error) {
-	b, err := r.dc.list(ctx, enroll.ZoneRes)
+	b, err := r.dc.List(ctx, enroll.ZoneRes)
 	if err != nil {
 		return "", err
 	}
@@ -180,8 +344,8 @@ func (r *registrar) publishName(ctx context.Context, device, rel, network string
 	if err := enroll.CheckDNSName(rel, domain); err != nil {
 		return "", err
 	}
-	setName := "pg-connect-" + device
-	cur, found, err := r.dc.get(ctx, enroll.RecordSetRes, setName)
+	setName := recordSetName(device)
+	cur, found, err := r.dc.Get(ctx, enroll.RecordSetRes, setName)
 	if err != nil {
 		return "", err
 	}
@@ -195,7 +359,7 @@ func (r *registrar) publishName(ctx context.Context, device, rel, network string
 		}
 	}
 	// Another record set in the zone already owning this name would make the answer ambiguous.
-	all, err := r.dc.list(ctx, enroll.RecordSetRes)
+	all, err := r.dc.List(ctx, enroll.RecordSetRes)
 	if err != nil {
 		return "", err
 	}
@@ -222,7 +386,7 @@ func (r *registrar) publishName(ctx context.Context, device, rel, network string
 			}
 		}
 	}
-	if err := r.dc.apply(ctx, enroll.RecordSetManifest(r.namespace, setName, z.Metadata.Name, rel, s.Address)); err != nil {
+	if err := r.dc.Apply(ctx, enroll.RecordSetRes, setName, enroll.RecordSetManifest(r.namespace, setName, z.Metadata.Name, rel, s.Address)); err != nil {
 		return "", err
 	}
 	fqdn := rel + "." + domain
@@ -232,26 +396,35 @@ func (r *registrar) publishName(ctx context.Context, device, rel, network string
 
 // api is what register needs from the Connect API.
 type api interface {
-	// get fetches one object as JSON; found is false for NotFound.
-	get(ctx context.Context, res, name string) (obj []byte, found bool, err error)
-	list(ctx context.Context, res string) ([]byte, error)
-	apply(ctx context.Context, manifest []byte) error
-	delete(ctx context.Context, res, name string) error
+	// Get fetches one object as JSON; found is false for NotFound.
+	Get(ctx context.Context, res, name string) (obj []byte, found bool, err error)
+	List(ctx context.Context, res string) ([]byte, error)
+	Apply(ctx context.Context, res, name string, manifest []byte) error
+	Delete(ctx context.Context, res, name string) error
 }
 
 type registrar struct {
 	dc          api
 	namespace   string
 	log         io.Writer
+	prefix      string // of log lines; "register" if empty
 	poll, stall time.Duration
 }
 
-func (r *registrar) logf(f string, a ...any) { fmt.Fprintf(r.log, "register: "+f+"\n", a...) }
+func (r *registrar) logf(f string, a ...any) {
+	p := r.prefix
+	if p == "" {
+		p = "register"
+	}
+	fmt.Fprintf(r.log, p+": "+f+"\n", a...)
+}
 
-func (r *registrar) run(ctx context.Context, name, keyFile, gateway, network string, createGW bool) (enroll.Settings, error) {
-	pub, err := r.key(keyFile)
-	if err != nil {
-		return enroll.Settings{}, err
+func (r *registrar) run(ctx context.Context, name, keyFile string, pub ed25519.PublicKey, gateway, network string, createGW bool) (enroll.Settings, error) {
+	if pub == nil {
+		var err error
+		if pub, err = r.key(keyFile); err != nil {
+			return enroll.Settings{}, err
+		}
 	}
 	gw, err := r.gateway(ctx, gateway, network, createGW)
 	if err != nil {
@@ -283,7 +456,7 @@ func (r *registrar) key(path string) (ed25519.PublicKey, error) {
 
 func (r *registrar) gateway(ctx context.Context, name, network string, create bool) (string, error) {
 	if name != "" {
-		b, found, err := r.dc.get(ctx, enroll.GatewayRes, name)
+		b, found, err := r.dc.Get(ctx, enroll.GatewayRes, name)
 		if err != nil {
 			return "", err
 		}
@@ -292,7 +465,7 @@ func (r *registrar) gateway(ctx context.Context, name, network string, create bo
 				return "", fmt.Errorf("gateway %q does not exist (pass --create-gateway to create it)", name)
 			}
 			r.logf("creating gateway %s for network %s", name, network)
-			return name, r.dc.apply(ctx, enroll.GatewayManifest(r.namespace, name, network))
+			return name, r.dc.Apply(ctx, enroll.GatewayRes, name, enroll.GatewayManifest(r.namespace, name, network))
 		}
 		var g enroll.Gateway
 		if err := json.Unmarshal(b, &g); err != nil {
@@ -304,7 +477,7 @@ func (r *registrar) gateway(ctx context.Context, name, network string, create bo
 		}
 		return name, nil
 	}
-	b, err := r.dc.list(ctx, enroll.GatewayRes)
+	b, err := r.dc.List(ctx, enroll.GatewayRes)
 	if err != nil {
 		return "", err
 	}
@@ -331,7 +504,7 @@ func (r *registrar) gateway(ctx context.Context, name, network string, create bo
 // ensureConnector waits for the device to become ready. Never replace a
 // connector registered with a different key, even if its name matches.
 func (r *registrar) ensureConnector(ctx context.Context, name string, pub ed25519.PublicKey) error {
-	b, found, err := r.dc.get(ctx, enroll.ConnectorRes, name)
+	b, found, err := r.dc.Get(ctx, enroll.ConnectorRes, name)
 	if err != nil {
 		return err
 	}
@@ -346,12 +519,12 @@ func (r *registrar) ensureConnector(ctx context.Context, name string, pub ed2551
 		r.logf("connector %s exists with this key", name)
 	} else {
 		r.logf("creating connector %s", name)
-		if err := r.dc.apply(ctx, enroll.ConnectorManifest(r.namespace, name, pub)); err != nil {
+		if err := r.dc.Apply(ctx, enroll.ConnectorRes, name, enroll.ConnectorManifest(r.namespace, name, pub)); err != nil {
 			return err
 		}
 	}
 	for {
-		b, found, err := r.dc.get(ctx, enroll.ConnectorRes, name)
+		b, found, err := r.dc.Get(ctx, enroll.ConnectorRes, name)
 		if err != nil {
 			return err
 		}
@@ -378,7 +551,7 @@ func (r *registrar) ensureConnector(ctx context.Context, name string, pub ed2551
 //     reported, since nothing on our side fixes it.
 func (r *registrar) binding(ctx context.Context, name, gateway, network string) (enroll.Settings, error) {
 	want := enroll.BindingManifest(r.namespace, name, name, gateway, network)
-	b, found, err := r.dc.get(ctx, enroll.BindingRes, name)
+	b, found, err := r.dc.Get(ctx, enroll.BindingRes, name)
 	if err != nil {
 		return enroll.Settings{}, err
 	}
@@ -393,7 +566,7 @@ func (r *registrar) binding(ctx context.Context, name, gateway, network string) 
 				name, cur.Spec.ConnectorRef, cur.Spec.NetworkRef)
 		case connectorMissing(&cur):
 			r.logf("binding %s is stuck at ConnectorNotFound (its connector was recreated); deleting and recreating it", name)
-			if err := r.dc.delete(ctx, enroll.BindingRes, name); err != nil {
+			if err := r.dc.Delete(ctx, enroll.BindingRes, name); err != nil {
 				return enroll.Settings{}, err
 			}
 			if err := r.waitGone(ctx, enroll.BindingRes, name); err != nil {
@@ -409,7 +582,7 @@ func (r *registrar) binding(ctx context.Context, name, gateway, network string) 
 	if !found {
 		r.logf("creating binding %s (gateway %s, network %s)", name, gateway, network)
 	}
-	if err := r.dc.apply(ctx, want); err != nil {
+	if err := r.dc.Apply(ctx, enroll.BindingRes, name, want); err != nil {
 		return enroll.Settings{}, err
 	}
 	return r.waitForBinding(ctx, name, gateway, network)
@@ -422,7 +595,7 @@ func (r *registrar) waitForBinding(ctx context.Context, name, gateway, network s
 	var last string
 	warned := false
 	for {
-		b, found, err := r.dc.get(ctx, enroll.BindingRes, name)
+		b, found, err := r.dc.Get(ctx, enroll.BindingRes, name)
 		if err != nil {
 			return enroll.Settings{}, err
 		}
@@ -491,7 +664,7 @@ func describeBinding(b *enroll.Binding) string {
 
 func (r *registrar) waitGone(ctx context.Context, res, name string) error {
 	for {
-		_, found, err := r.dc.get(ctx, res, name)
+		_, found, err := r.dc.Get(ctx, res, name)
 		if err != nil || !found {
 			return err
 		}

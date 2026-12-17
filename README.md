@@ -90,7 +90,8 @@ You need the following:
 - A C compiler, Make, and Go 1.27.4 or later.
 - A Datum project with Connect enabled, and a
   [Connect gateway](docs/first-connection.md#1-what-you-need-in-datum) for its network.
-- `datumctl`, logged in to the project as the PostgreSQL OS user.
+- A [Datum credential](docs/configuration.md#datum-credentials) for the project: a
+  service account file or an access token. Only registration uses it.
 
 For the full list, see [Installation](docs/install.md#prerequisites).
 
@@ -106,17 +107,22 @@ sudo make PG_CONFIG=/usr/lib/postgresql/18/bin/pg_config with_llvm=no install
 
 ### 2. Register the database
 
-As the PostgreSQL OS user, run `register` once:
+As the PostgreSQL OS user, run `register` once. In this example, `datum.json` is a
+service account file with mode 0600:
 
 ```sh
 /usr/lib/postgresql/18/bin/pg-connect-helper register --project my-project --name db1 \
+    --credentials-file /var/lib/postgresql/datum.json \
     --key-file /var/lib/postgresql/pg-connect.key \
     --conf-out /etc/postgresql/pg-connect.conf --dns-name db1
 ```
 
 The command creates the device key, writes the connection settings to
 `pg-connect.conf`, and publishes `db1.datum.internal` in the network's private
-DNS. It then prints the device's address and the network's routes.
+DNS. It then prints the device's address and the network's routes. Delete
+`datum.json` from the server afterwards, because the running database doesn't use
+it. To keep the credential off the server entirely, see
+[Register from another machine](docs/configuration.md#register-from-another-machine).
 
 ### 3. Admit peers
 
