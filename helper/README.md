@@ -5,7 +5,13 @@ accepts TCP connections on the assigned IPv6 address and connects each
 admitted peer to PostgreSQL from the loopback address in its policy rule.
 PostgreSQL handles TLS and login.
 
-The helper links the gVisor TCP/IP library into the Go binary. It handles
+The helper is built on [connect-go](https://github.com/datum-cloud/connect-go),
+Datum's Go SDK for Datum Connect. connect-go opens the tunnel to the Connect
+gateway and reconnects it. The helper signs the device's `dck1` tokens and passes
+one to connect-go for each connection attempt. `go.mod` pins the version, because
+the SDK is a pre-release.
+
+The helper also links the gVisor TCP/IP library into the Go binary. It handles
 IP packets and TCP sessions in memory. You do not need to install a container
 runtime or run PostgreSQL in a sandbox.
 

@@ -12,6 +12,16 @@ compiled module (`pg_connect_version()`) and the helper
 (`pgc-supervised-v1`) and the status format (`PGCS0001`) between the extension
 and the helper are versioned separately.
 
+## [Unreleased]
+
+### Changed
+
+- The README and guides explain that pg-connect is built on connect-go and how it
+  relates to Datum Connect, Connectors, gVPC, and Galactic. They link to Datum's
+  documentation, source code, and blog posts.
+- CI tests PostgreSQL 19 on each pull request. The other major versions run locally or
+  on request, and release tags still cover 15 to 19.
+
 ## [0.1.2] - 2026-12-17
 
 First release published on GitHub.

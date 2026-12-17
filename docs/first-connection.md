@@ -3,8 +3,10 @@
 [Documentation](README.md) · [Project overview](../README.md)
 
 This guide takes you from a Datum project to a working `psql` session over the
-gVPC. The client is either a Datum Compute workload or another machine that
-joins the network with Datum's `connectd`.
+[gVPC](https://www.datum.net/docs/galactic-vpc/overview). The client is either a
+[Datum Compute](https://www.datum.net/docs/compute/overview) workload or another
+machine that joins the network with Datum's
+[`connectd`](https://github.com/datum-cloud/connect).
 
 Before you start, [install pg-connect](install.md), or
 [build the container image](container.md). The examples use these placeholders.
@@ -22,8 +24,8 @@ Replace them with your own values:
 ## 1. What you need in Datum
 
 - A Datum project with Datum Connect enabled.
-- `datumctl`, logged in, on the machine where you run `register`. Check that
-  it can read Connect objects:
+- [`datumctl`](https://www.datum.net/docs/datumctl/overview), logged in, on the
+  machine where you run `register`. Check that it can read Connect objects:
 
   ```sh
   datumctl get connectgateways.connect.datumapis.com -n default --project my-project
@@ -36,9 +38,12 @@ Replace them with your own values:
 
 ## 2. Register the database
 
-`register` creates the device key, a `Connector` for it and a
-`ConnectNetworkBinding` to the network. It waits for the binding to be ready,
-and then writes the settings that the helper needs.
+`register` creates the device key, a `Connector` for it, and a
+`ConnectNetworkBinding` to the network. The
+[Connector](https://www.datum.net/docs/connectors/overview) represents your
+database in Datum, and the binding makes it a member of the network. `register`
+waits for the binding to be ready, and then writes the settings that the helper
+needs.
 
 Run it as the PostgreSQL OS user, so that the key file belongs to that user. The
 user needs `datumctl` on its `PATH`, logged in to the project:
@@ -51,9 +56,10 @@ sudo -u postgres -i
     --dns-name db1
 ```
 
-`--dns-name db1` publishes `db1.datum.internal` in the network's private DNS
-zone, pointing at the device address. Clients in the network then connect by
-name. The flag is optional. Without it, clients use the address, as described in
+`--dns-name db1` publishes `db1.datum.internal` in the network's
+[private DNS](https://www.datum.net/docs/domain-dns/private-dns) zone, pointing at
+the device address. Clients in the network then connect by name. The flag is
+optional. Without it, clients use the address, as described in
 [step 3](#3-give-postgresql-a-tls-certificate).
 
 If the network has no gateway yet, add
