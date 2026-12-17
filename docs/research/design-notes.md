@@ -49,7 +49,7 @@ PostgreSQL over Connect without a TUN device. Both said yes.
     on the tunnel.
   - The test harness had to be a separate binary, because test hooks leak in
     through features.
-- **Go, gVisor.** connect-go's device is a wireguard-go `tun.Device`, so
+- **Go with the gVisor TCP/IP library.** connect-go's device is a wireguard-go `tun.Device`, so
   wireguard-go's gVisor netstack plugs straight in and returns a real
   listener. That became the helper.
 
@@ -98,8 +98,8 @@ up there first.
   - Restarting can only fight, so the supervisor parks until
     `pg_reload_conf()` or a restart.
 - **Close the device before the session manager.** A local test found the
-  helper could hang on exit with live sessions. gVisor blocked writing a reset
-  into a tunnel pump that had stopped reading. Closing the device first fixed
+  helper could hang on exit with live sessions. The TCP stack blocked
+  writing a reset into a tunnel pump that had stopped reading. Closing the device first fixed
   it, and exits now take about 0.1 s.
 - **Other exits restart with a backoff** of 1, 2, 4, 8, 16, then 30 s. Live
   runs saw exactly that ladder.

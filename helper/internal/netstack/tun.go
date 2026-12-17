@@ -179,6 +179,7 @@ func (tun *netTun) Read(buf [][]byte, sizes []int, offset int) (int, error) {
 	}
 
 	n, err := view.Read(buf[0][offset:])
+	view.Release() // PGC: Read copies the bytes. Return the view to its pool.
 	if err != nil {
 		return 0, err
 	}
@@ -198,15 +199,19 @@ func (tun *netTun) Write(buf [][]byte, offset int) (int, error) {
 			continue
 		}
 
-		pkb := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(packet)})
+		var protocol tcpip.NetworkProtocolNumber
 		switch packet[0] >> 4 {
 		case 4:
-			tun.ep.InjectInbound(header.IPv4ProtocolNumber, pkb)
+			protocol = header.IPv4ProtocolNumber
 		case 6:
-			tun.ep.InjectInbound(header.IPv6ProtocolNumber, pkb)
+			protocol = header.IPv6ProtocolNumber
 		default:
 			return 0, syscall.EAFNOSUPPORT
 		}
+		// PGC: InjectInbound borrows our reference for the duration of the call.
+		pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(packet)})
+		tun.ep.InjectInbound(protocol, pkt)
+		pkt.DecRef()
 	}
 	return len(buf), nil
 }
@@ -221,8 +226,9 @@ func (tun *netTun) WriteNotify() {
 	pkt.DecRef()
 
 	select { // PGC: upstream sends on incomingPacket, which Close closes (panic)
-	case tun.incomingPacket <- view:
+	case tun.incomingPacket <- view: // Read owns the view now.
 	case <-tun.done:
+		view.Release()
 	}
 }
 

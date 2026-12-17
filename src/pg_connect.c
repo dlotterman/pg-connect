@@ -43,7 +43,7 @@
 #define PGCS_WORDS 28
 #define STALE_MS 3000
 /* The package version; test/ci/check_versions.py keeps it equal to pg_connect.control. */
-#define PG_CONNECT_VERSION "0.1.1"
+#define PG_CONNECT_VERSION "0.1.2"
 
 PG_MODULE_MAGIC;
 PGDLLEXPORT void _PG_init(void);
@@ -209,7 +209,7 @@ pg_connect_stats(PG_FUNCTION_ARGS)
     uint64 now;
     bool fresh;
     int i;
-    /* Columns follow sql/pg_connect--0.1.1.sql; word numbers are contract section 2. */
+    /* Columns follow sql/pg_connect--0.1.2.sql; word numbers are contract section 2. */
     static const int numeric_columns[][2] = {
         {3, 0}, {6, 4}, {7, 5}, {8, 6}, {9, 7}, {10, 8}, {11, 9},
         {15, 14}, {16, 15}, {17, 16}, {18, 17}, {19, 18}, {20, 19}, {21, 20},

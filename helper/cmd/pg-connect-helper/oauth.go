@@ -20,7 +20,7 @@ const statsEvery = 5 * time.Minute
 // the first discovery/JWKS fetch runs in the background, and the verifier works
 // whether or not the tunnel is up (it uses the host network). stop closes
 // the listener, removes the socket and logs the final counters.
-func startOAuth(cfg *config.Config, log *slog.Logger) (stop func(), err error) {
+func startOAuth(cfg *config.Config, log *slog.Logger) (stop func(time.Duration), err error) {
 	roots, err := cfg.OAuthRootCAs()
 	if err != nil {
 		return nil, fmt.Errorf("oauth-ca-file: %w", err)
@@ -54,12 +54,12 @@ func startOAuth(cfg *config.Config, log *slog.Logger) (stop func(), err error) {
 		}
 	}()
 	log.Info("oauth: verifier listening", "socket", cfg.OAuthSocket, "issuer", cfg.OAuthIssuer, "identity_claim", cfg.OAuthIdentityClaim)
-	return func() {
+	return func(timeout time.Duration) {
 		close(done)
 		_ = ln.Close() // also unlinks the socket
 		select {
 		case <-served:
-		case <-time.After(3 * time.Second):
+		case <-time.After(timeout):
 		}
 		srv.LogSummary()
 	}, nil
@@ -84,6 +84,6 @@ func serveOAuth(args []string) int {
 		return exitSetup
 	}
 	<-term
-	stop()
+	stop(3 * time.Second)
 	return exitOK
 }

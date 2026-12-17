@@ -16,6 +16,10 @@ and the helper are versioned separately.
 
 ### Fixed
 
+- The helper returns packet buffers to the TCP/IP stack for reuse and closes
+  both sides of a session if a TCP half-close fails.
+- Helper shutdown now shares one cleanup deadline across outstanding
+  handshakes, the tunnel and the optional OAuth server.
 - Release builds now detect untracked files that Git does not ignore. Tarballs
   include only the SQL scripts installed by PGXS, even with `ALLOW_DIRTY=1`.
 - Release builds require the OAuth module on PostgreSQL 18 and later.
@@ -39,9 +43,14 @@ and the helper are versioned separately.
   serially and in parallel, so CI no longer passes over failed tests.
   `helper/scripts/test.sh` stops at the first failing format or vet check.
 
+### Added
+
+- Optional TCP allocation and PostgreSQL benchmarks cover connection setup,
+  query latency, bulk transfers and a slow reader alongside another peer.
+
 ### Changed
 
-- Prepare 0.1.1 with clearer registration and connection accounting code.
+- Prepare 0.1.2 with clearer registration and connection accounting code.
   The SQL API, launch protocol and status packet are unchanged.
 - Separate tunnel event handling from helper startup and shutdown. The C
   clock functions now say in their names how they handle a failed read.
