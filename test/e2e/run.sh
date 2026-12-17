@@ -1,7 +1,7 @@
 #!/bin/bash
 # End to end: the real pg_connect extension supervises the real pg-connect-helper inside
-# PostgreSQL 18, against the test-only masquetest harness. Local only; no Datum provider.
-#   prerequisites: helper/scripts/build.sh (helper/bin), image localhost/pgc-sup-pg18
+# PostgreSQL (18, or PG_MAJOR), against the test-only masquetest harness. Local only; no Datum provider.
+#   prerequisites: helper/scripts/build.sh (helper/bin), image localhost/pgc-sup-pg<N>
 #   (test/supervisor/run_matrix.sh builds it). Output: test/e2e/work/e2e.out (gitignored).
 # IMG selects another image. If it already holds pg-connect, as images built from the
 # Containerfile do, the test uses the installed extension and helper.
@@ -9,7 +9,8 @@ set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 W="$ROOT/test/e2e/work"; mkdir -p "$W"; rm -f "$W"/info "$W"/grant.json "$W"/provider-ca.pem
 exec > >(tee "$W/e2e.out") 2>&1
-PG=pgc-e2e-pg HARNESS=pgc-e2e-harness IMG=${IMG:-localhost/pgc-sup-pg18:oauth} GOIMG=docker.io/library/golang:1.27-bookworm
+PG_MAJOR=${PG_MAJOR:-18}
+PG=pgc-e2e-pg HARNESS=pgc-e2e-harness IMG=${IMG:-localhost/pgc-sup-pg$PG_MAJOR:oauth} GOIMG=docker.io/library/golang:1.27-bookworm
 export PGPASSWORD=e2e
 fails=0
 check() { if eval "$2"; then echo "PASS  $1"; else echo "FAIL  $1"; fails=$((fails+1)); fi; }
@@ -31,11 +32,11 @@ for i in $(seq 100); do [ -s "$W/info" ] && break; sleep 0.1; done
 AUTH=$(sed -n 's/^authority=//p' "$W/info"); VPC=$(sed -n 's/^vpc=//p' "$W/info")
 printf 'fd20:0:ff:a::/64 127.0.1.17\nfd20:0:ff:b::/64 127.0.1.18\n' > "$W/policy"
 
-echo "== start PostgreSQL 18 ($IMG) with pg_connect and the helper"
+echo "== start PostgreSQL $PG_MAJOR ($IMG) with pg_connect and the helper"
 podman run -d --name $PG --network container:$HARNESS -e POSTGRES_PASSWORD=e2e -v "$ROOT:/repo:ro" $IMG >/dev/null
 for i in $(seq 60); do podman exec $PG pg_isready -q -U postgres 2>/dev/null && break; sleep 0.5; done; sleep 1
-podman exec -u root $PG bash -ec '
-  if [ ! -e /usr/lib/postgresql/18/bin/pg-connect-helper ]; then
+podman exec -u root -e PG_MAJOR="$PG_MAJOR" $PG bash -ec '
+  if [ ! -e /usr/lib/postgresql/$PG_MAJOR/bin/pg-connect-helper ]; then
     rm -rf /build && mkdir /build && cp -r /repo/Makefile /repo/pg_connect.control /repo/src /repo/sql /build/
     cd /build && make -s -j1 with_llvm=no HELPER=/repo/helper/bin/pg-connect-helper install >/dev/null
   fi
@@ -56,7 +57,7 @@ hostssl all all 127.0.1.17/32  scram-sha-256
 host    all all 0.0.0.0/0      reject
 HBA'
 sql "alter system set shared_preload_libraries = 'pg_connect'"
-for kv in "enabled=on" "helper_path='/usr/lib/postgresql/18/bin/pg-connect-helper'" "authority='$AUTH'" "vpc='$VPC'" \
+for kv in "enabled=on" "helper_path='/usr/lib/postgresql/$PG_MAJOR/bin/pg-connect-helper'" "authority='$AUTH'" "vpc='$VPC'" \
   "ca_file='/var/lib/postgresql/pgc/provider-ca.pem'" "grant_file='/var/lib/postgresql/pgc/grant.json'" \
   "policy_file='/var/lib/postgresql/pgc/policy'" "drain_timeout_ms=3000"; do sql "alter system set pg_connect.$kv"; done
 sql "alter system set ssl=on"; sql "alter system set ssl_cert_file='/var/lib/postgresql/certs/server.crt'"

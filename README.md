@@ -73,7 +73,7 @@ high-availability support.
 | --- | --- |
 | Extension and worker | PostgreSQL 15 to 19 on Linux amd64 |
 | Full path over Datum Connect | PostgreSQL 18 on Linux, against the production service on 2026-12-16 |
-| Container image | Builds and starts on PostgreSQL 15 to 19; full path on PostgreSQL 18 with a local test provider |
+| Container image | Builds and starts on PostgreSQL 15 to 19; full path on PostgreSQL 18 and 19 with a local test provider |
 | Login with a Datum identity (OAuth) | PostgreSQL 18, for labs only until Datum offers a [per-database audience](docs/authentication.md#datum-identity-login-with-oauth-postgresql-18-lab-only) |
 
 ## Quick start
