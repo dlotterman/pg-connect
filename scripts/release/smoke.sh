@@ -8,6 +8,7 @@
 #   scripts/release/smoke.sh [release-output/<version>]
 # DISTRO selects the image variant, for example DISTRO=bookworm for Debian 12.
 set -euo pipefail
+# Searches of "podman logs" avoid grep -q: with pipefail, a broken pipe would hide a match.
 repo=$(cd "$(dirname "$0")/../.." && pwd)
 version=$(sed -n "s/^default_version = '\(.*\)'$/\1/p" "$repo/pg_connect.control")
 dir=${1:-$repo/release-output/$version}
@@ -56,8 +57,8 @@ CONF
     want "select extversion from pg_extension where extname = '"'"'pg_connect'"'"'" "$V"
     want "select pg_connect_ready()" f
     want "show shared_preload_libraries" pg_connect
-  ' && for i in $(seq 40); do podman logs "$c" 2>&1 | grep -q "pg-connect-helper starting\" version=$version" && break; sleep 0.5; done \
-    && podman logs "$c" 2>&1 | grep -q "pg-connect-helper starting\" version=$version"; then
+  ' && for i in $(seq 40); do podman logs "$c" 2>&1 | grep "pg-connect-helper starting\" version=$version" >/dev/null && break; sleep 0.5; done \
+    && podman logs "$c" 2>&1 | grep "pg-connect-helper starting\" version=$version" >/dev/null; then
     echo "PASS  PostgreSQL $n${DISTRO:+ on $DISTRO}: $(basename "$t")"
   else
     echo "FAIL  PostgreSQL $n${DISTRO:+ on $DISTRO}: $(basename "$t")"; podman logs "$c" 2>&1 | tail -15; fails=$((fails+1))

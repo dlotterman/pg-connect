@@ -22,7 +22,8 @@ check() { if eval "$2"; then echo "PASS  $1"; else echo "FAIL  $1"; fails=$((fai
 sql() { $podman exec "$name" psql -X -qAt -U postgres -c "$1"; }
 # The entrypoint's temporary server does not listen on TCP, so this waits for the real one.
 wait_up() { for _ in $(seq 120); do $podman exec "$name" pg_isready -q -h 127.0.0.1 && return 0; sleep 0.5; done; return 1; }
-logged() { for _ in $(seq 40); do $podman logs "$name" 2>&1 | grep -qF "$1" && return 0; sleep 0.5; done; return 1; }
+# grep reads to the end (no -q): with pipefail, a broken pipe in "podman logs" would hide a match.
+logged() { for _ in $(seq 40); do $podman logs "$name" 2>&1 | grep -F "$1" >/dev/null && return 0; sleep 0.5; done; return 1; }
 
 for n in "${@:-18}"; do
   img=localhost/pgc-container-pg$n
