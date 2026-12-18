@@ -54,6 +54,10 @@ for n in $majors; do
     objdump -T /stage/lib/*.so | grep -o "GLIBC_[0-9.]*" | sort -uV | tail -1 | cut -d_ -f2 > /stage/.glibc
     test -s /stage/.glibc
     pg_config --version > /stage/.pgversion; ldd --version | head -1 > /stage/.libc; gcc --version | head -1 > /stage/.cc'
+  # docs/releases.md promises this glibc; a newer symbol (strlcpy, __isoc23_strtoul) breaks Debian 12.
+  glibc=$(cat "$stage/.glibc"); max_glibc=2.33
+  [ "$(printf '%s\n' "$glibc" "$max_glibc" | sort -V | tail -1)" = "$max_glibc" ] ||
+    { echo "build.sh: the PostgreSQL $n modules need glibc $glibc, newer than $max_glibc" >&2; exit 1; }
   mkdir -p "$stage/bin"; install -m 0755 "$helper_bin" "$stage/bin/pg-connect-helper"
   cp LICENSE "$stage/"; cp helper/bin/THIRD_PARTY_LICENSES "$stage/"
   cat > "$stage/INSTALL" <<INS

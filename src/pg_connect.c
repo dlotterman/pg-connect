@@ -221,9 +221,9 @@ set_phase(const char *mode, const char *phase, const char *detail)
     if (snapshot == NULL)
         return;
     SpinLockAcquire(&snapshot->mutex);
-    strlcpy(snapshot->mode, mode, sizeof(snapshot->mode));
-    strlcpy(snapshot->phase, phase, sizeof(snapshot->phase));
-    strlcpy(snapshot->detail, detail ? detail : "", sizeof(snapshot->detail));
+    pgc_strlcpy(snapshot->mode, mode, sizeof(snapshot->mode));
+    pgc_strlcpy(snapshot->phase, phase, sizeof(snapshot->phase));
+    pgc_strlcpy(snapshot->detail, detail ? detail : "", sizeof(snapshot->detail));
     SpinLockRelease(&snapshot->mutex);
 }
 
@@ -270,11 +270,11 @@ pg_connect_status(PG_FUNCTION_ARGS)
     if (phase[0] == '\0')
     {
         nulls[0] = true;
-        strlcpy(phase, "not_running", sizeof(phase));
-        strlcpy(detail, "The supervisor isn't running: pg_connect.enabled is off, or the server is a standby.", sizeof(detail));
+        pgc_strlcpy(phase, "not_running", sizeof(phase));
+        pgc_strlcpy(detail, "The supervisor isn't running: pg_connect.enabled is off, or the server is a standby.", sizeof(detail));
     }
     else if (strcmp(phase, "running") == 0)
-        strlcpy(phase, ready ? "ready" : "starting", sizeof(phase));
+        pgc_strlcpy(phase, ready ? "ready" : "starting", sizeof(phase));
     if (!nulls[0])
         values[0] = CStringGetTextDatum(mode);
     values[1] = CStringGetTextDatum(phase);
@@ -668,7 +668,7 @@ pgc_helper_path(void)
 
     if (helper_path != NULL && helper_path[0] != '\0')
         return helper_path;
-    strlcpy(path, my_exec_path, sizeof(path));
+    pgc_strlcpy(path, my_exec_path, sizeof(path));
     get_parent_directory(path);
     join_path_components(path, path, "pg-connect-helper");
     return path;
@@ -1436,7 +1436,7 @@ show_idle(const char *idle, const char *detail)
         logged[0] = '\0';
     else if (strcmp(logged, detail) != 0)
     {
-        strlcpy(logged, detail, sizeof(logged));
+        pgc_strlcpy(logged, detail, sizeof(logged));
         ereport(LOG, (errmsg("pg_connect lifecycle event=held autostart=%s", autostart_options[autostart].name),
                       errdetail("%s", detail)));
     }

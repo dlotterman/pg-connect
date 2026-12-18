@@ -50,4 +50,25 @@ extern const char *pgc_helper_problem(void);
 extern const char *pgc_validate_authority(const char *value);
 extern const char *pgc_validate_vpc(const char *value);
 
+/*
+ * Release modules are built on a current Debian and must still load where glibc
+ * is older. glibc 2.38 added strlcpy and renamed strtoul to __isoc23_strtoul, so
+ * copy with PostgreSQL's own snprintf and parse decimal numbers here instead.
+ */
+static inline void
+pgc_strlcpy(char *dst, const char *src, size_t size)
+{
+    snprintf(dst, size, "%s", src);
+}
+
+static inline uint64
+pgc_parse_u64(const char *s)
+{
+    uint64 value = 0;
+
+    while (*s >= '0' && *s <= '9')
+        value = value * 10 + (uint64) (*s++ - '0');
+    return value;
+}
+
 #endif
