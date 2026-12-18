@@ -1009,8 +1009,11 @@ def t_sql_database(ctx):
     w = c.worker()
     time.sleep(3)
     assert c.worker() == w and alive(w), 'the supervisor keeps running'
-    tries = c.logtext().count('database "pgc" does not exist')
+    missing = lambda: c.logtext().count('database "pgc" does not exist')
+    tries = missing()
     assert 1 <= tries <= 2, f'{tries} reads of a missing database'
+    c.sql('SELECT pg_reload_conf()')
+    wait_until(lambda: missing() == tries + 1, 5, 'a reload reads again')
 
     c.sql('CREATE DATABASE pgc')
     wait_until(lambda: status_any(c)['state'] == 'not_installed', 10, 'not_installed after CREATE DATABASE')
@@ -1026,8 +1029,13 @@ def t_sql_database(ctx):
     wait_until(lambda: 'could not read its setup' in c.logtext(), 10, 'failed read')
     st = status_any(c)
     assert st['state'] == 'ready' and 'not currently accepting connections' in st['detail'], st
-    c.sql('ALTER DATABASE pgc WITH ALLOW_CONNECTIONS true')
-    wait_until(lambda: status_any(c)['detail'] is None, 10, 'read again after the retry')
+    # A reload doesn't wait out the retry delay. Allow connections behind the
+    # supervisor's back, so that only the reload wakes it.
+    failures = lambda: c.logtext().count('could not read its setup')
+    wait_until(lambda: failures() >= 3, 10, 'three failed reads')
+    c.sql("UPDATE pg_database SET datallowconn = true WHERE datname = 'pgc'")
+    c.sql('SELECT pg_reload_conf()')
+    wait_until(lambda: status_any(c)['detail'] is None, 2, 'read at once after a reload')
     assert c.helper_pids()[-1] == pid
 
     # A copy of the setup database, which needs no other session in it.
@@ -1035,16 +1043,42 @@ def t_sql_database(ctx):
     time.sleep(1)
     assert ready() and c.helper_pids()[-1] == pid
 
-    # Dropping the setup database stops the tunnel; the supervisor stays.
+    # Dropping the setup database stops the tunnel; the supervisor stays. The log
+    # settings don't matter: nothing about the missing database is logged.
+    c.sql("ALTER SYSTEM SET log_min_messages = 'panic'")
+    c.sql('SELECT pg_reload_conf()')
     c.sql('DROP DATABASE pgc')
     wait_until(lambda: status_any(c)['state'] == 'no_database', 10, 'no_database after DROP DATABASE')
     wait_until(lambda: not alive(pid), 10, 'helper stopped')
+    c.sql('ALTER SYSTEM RESET log_min_messages')
+    c.sql('SELECT pg_reload_conf()')
     assert c.worker() == w
 
     # Renaming the copy brings the setup back.
     c.sql('ALTER DATABASE copy RENAME TO pgc')
     wait_until(ready, 10, 'ready after the rename')
     assert c.worker() == w and len(c.helper_pids()) == 2
+    c.assert_no_zombies()
+
+
+def t_sql_reader_shm(ctx):
+    """A reader that can't get shared memory leaves the supervisor and the helper running, and is tried again."""
+    c = ctx.cluster(sql_mode=True, script='S;R;loop', conf='dynamic_shared_memory_type = mmap').start()
+    c.sql("SELECT pg_connect_public_key(); SELECT pg_connect_configure('gw.example:443', 'ns/vpc'); SELECT pg_connect_start()")
+    c.wait_ready()
+    w, pid = c.worker(), c.helper_pids()[-1]
+    shm = c.data / 'pg_dynshmem'
+    shm.chmod(0o500)
+    try:
+        c.sql("SELECT pg_connect_allow('fd30::/64')")
+        wait_until(lambda: 'Could not set up shared memory for a reader' in c.logtext(), 10, 'failed reader start')
+        time.sleep(1.5)
+        assert c.worker() == w and alive(w) and alive(pid) and c.ready()
+        assert 'fd30::/64' not in (c.hup_out.read_text() if c.hup_out.exists() else '')
+    finally:
+        shm.chmod(0o700)
+    wait_until(lambda: c.hup_out.exists() and 'fd30::/64' in c.hup_out.read_text(), 40, 'the retry applies the change')
+    assert c.helper_pids()[-1] == pid
     c.assert_no_zombies()
 
 

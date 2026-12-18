@@ -1388,43 +1388,63 @@ static bool
 start_reader(const char **detail)
 {
     Size size = MAXALIGN(sizeof(PgcReaderShared)) + PGC_READER_QUEUE;
-    dsm_segment *seg;
-    PgcReaderShared *shared;
-    shm_mq *mq;
-    BackgroundWorker worker;
-    BackgroundWorkerHandle *handle;
+    MemoryContext context = CurrentMemoryContext;
+    dsm_segment *volatile seg = NULL;
+    volatile bool started = false;
 
-    seg = dsm_create(size, DSM_CREATE_NULL_IF_MAXSEGMENTS);
-    if (seg == NULL)
+    /*
+     * dsm_create() raises an ERROR when the system is out of shared memory. Catch it:
+     * an uncaught ERROR would end the supervisor, and the helper with it.
+     */
+    PG_TRY();
     {
-        *detail = "No dynamic shared memory segment is free.";
-        return false;
+        PgcReaderShared *shared;
+        shm_mq *mq;
+        BackgroundWorker worker;
+        BackgroundWorkerHandle *handle;
+
+        seg = dsm_create(size, DSM_CREATE_NULL_IF_MAXSEGMENTS);
+        if (seg == NULL)
+            *detail = "No dynamic shared memory segment is free.";
+        else
+        {
+            shared = dsm_segment_address(seg);
+            memset(shared, 0, sizeof(PgcReaderShared));
+            mq = shm_mq_create((char *) shared + MAXALIGN(sizeof(PgcReaderShared)), PGC_READER_QUEUE);
+            shm_mq_set_receiver(mq, MyProc);
+
+            memset(&worker, 0, sizeof(worker));
+            worker.bgw_flags = BGWORKER_SHMEM_ACCESS | BGWORKER_BACKEND_DATABASE_CONNECTION;
+            worker.bgw_start_time = BgWorkerStart_RecoveryFinished;
+            worker.bgw_restart_time = BGW_NEVER_RESTART;
+            snprintf(worker.bgw_name, BGW_MAXLEN, "pg_connect reader");
+            snprintf(worker.bgw_type, BGW_MAXLEN, "pg_connect reader");
+            snprintf(worker.bgw_library_name, MAXPGPATH, "pg_connect");
+            snprintf(worker.bgw_function_name, BGW_MAXLEN, "pg_connect_reader_main");
+            worker.bgw_main_arg = UInt32GetDatum(dsm_segment_handle(seg));
+            worker.bgw_notify_pid = MyProcPid;
+            if (!RegisterDynamicBackgroundWorker(&worker, &handle))
+                *detail = "No background worker slot is free. Raise max_worker_processes.";
+            else
+            {
+                reader_seg = seg;
+                reader_handle = handle;
+                reader_mqh = shm_mq_attach(mq, seg, handle);
+                started = true;
+            }
+        }
     }
-    shared = dsm_segment_address(seg);
-    memset(shared, 0, sizeof(PgcReaderShared));
-    mq = shm_mq_create((char *) shared + MAXALIGN(sizeof(PgcReaderShared)), PGC_READER_QUEUE);
-    shm_mq_set_receiver(mq, MyProc);
-
-    memset(&worker, 0, sizeof(worker));
-    worker.bgw_flags = BGWORKER_SHMEM_ACCESS | BGWORKER_BACKEND_DATABASE_CONNECTION;
-    worker.bgw_start_time = BgWorkerStart_RecoveryFinished;
-    worker.bgw_restart_time = BGW_NEVER_RESTART;
-    snprintf(worker.bgw_name, BGW_MAXLEN, "pg_connect reader");
-    snprintf(worker.bgw_type, BGW_MAXLEN, "pg_connect reader");
-    snprintf(worker.bgw_library_name, MAXPGPATH, "pg_connect");
-    snprintf(worker.bgw_function_name, BGW_MAXLEN, "pg_connect_reader_main");
-    worker.bgw_main_arg = UInt32GetDatum(dsm_segment_handle(seg));
-    worker.bgw_notify_pid = MyProcPid;
-    if (!RegisterDynamicBackgroundWorker(&worker, &handle))
+    PG_CATCH();
     {
+        MemoryContextSwitchTo(context);
+        EmitErrorReport();
+        FlushErrorState();
+        *detail = "Could not set up shared memory for a reader; see the server log.";
+    }
+    PG_END_TRY();
+    if (!started && seg != NULL && reader_seg != seg)
         dsm_detach(seg);
-        *detail = "No background worker slot is free. Raise max_worker_processes.";
-        return false;
-    }
-    reader_seg = seg;
-    reader_handle = handle;
-    reader_mqh = shm_mq_attach(mq, seg, handle);
-    return true;
+    return started;
 }
 
 static void
@@ -1523,7 +1543,8 @@ collect_reader(void)
     else
     {
         snprintf(sql_problem_detail, sizeof(sql_problem_detail), "Could not read the setup from database \"%s\": %s",
-                 pgc_database, shared->sqlerrcode != 0 ? shared->message : "the reader stopped; see the server log");
+                 pgc_database, shared->sqlerrcode == 0 ? "the reader stopped; see the server log" :
+                 shared->message[0] != '\0' ? shared->message : psprintf("SQLSTATE %s", unpack_sql_state(shared->sqlerrcode)));
         outcome = READ_FAILED;
     }
     end_reader();
@@ -1731,6 +1752,9 @@ pg_connect_main(Datum arg)
             reload_requested = false;
             ProcessConfigFile(PGC_SIGHUP);
             changed = unpark = true;
+            /* A reload also reads the SQL setup again, at once. */
+            sql_dirty = true;
+            next_read = 0;
         }
         if (reader_mqh != NULL)
         {
