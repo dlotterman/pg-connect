@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -125,5 +126,144 @@ func TestManifests(t *testing.T) {
 	bs := b["spec"].(map[string]any)
 	if bs["connectorRef"] != "db1" || bs["gatewayRef"] != "gw" || bs["networkRef"] != "default" {
 		t.Errorf("binding %v", b)
+	}
+}
+
+// contractFile reads a file that the SQL functions are tested against too
+// (test/contract, mounted at PGC_CONTRACT_DIR in the test container).
+func contractFile(t *testing.T, name string, v any) {
+	t.Helper()
+	dir := os.Getenv("PGC_CONTRACT_DIR")
+	if dir == "" {
+		dir = filepath.Join("..", "..", "..", "test", "contract")
+	}
+	b, err := os.ReadFile(filepath.Join(dir, name))
+	if err != nil {
+		t.Fatalf("contract file: %v", err)
+	}
+	if err := json.Unmarshal(b, v); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The manifests pg_connect_registration() makes must stay the ones register makes.
+func TestRegistrationContract(t *testing.T) {
+	var c struct {
+		Args struct {
+			Name, Gateway, Network, Namespace string
+			PublicKey                         string `json:"public_key"`
+		}
+		Objects []map[string]any
+	}
+	contractFile(t, "registration.json", &c)
+	pub, err := ParsePublicKey(c.Args.PublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := c.Args
+	for i, m := range [][]byte{ConnectorManifest(a.Namespace, a.Name, pub), BindingManifest(a.Namespace, a.Name, a.Name, a.Gateway, a.Network)} {
+		var got map[string]any
+		if err := json.Unmarshal(m, &got); err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(got, c.Objects[i]) {
+			t.Errorf("object %d:\n got %v\nwant %v", i, got, c.Objects[i])
+		}
+	}
+}
+
+// register and pg_connect_configure_from() read the same settings from a binding.
+func TestBindingContract(t *testing.T) {
+	var c struct {
+		Binding  json.RawMessage
+		Settings struct{ Authority, VPC, Address string }
+	}
+	contractFile(t, "binding-ready.json", &c)
+	var b Binding
+	if err := json.Unmarshal(c.Binding, &b); err != nil {
+		t.Fatal(err)
+	}
+	s, err := b.Settings()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.Authority != c.Settings.Authority || s.VPC != c.Settings.VPC || s.Address.String() != c.Settings.Address {
+		t.Errorf("got %+v, want %+v", s, c.Settings)
+	}
+}
+
+// change sets the field at path in a decoded JSON document; a nil value removes it.
+func change(t *testing.T, doc any, path []any, value any) {
+	t.Helper()
+	for i, k := range path {
+		last := i == len(path)-1
+		switch d := doc.(type) {
+		case map[string]any:
+			if last {
+				if value == nil {
+					delete(d, k.(string))
+				} else {
+					d[k.(string)] = value
+				}
+				return
+			}
+			doc = d[k.(string)]
+		case []any:
+			n := int(k.(float64))
+			if last {
+				d[n] = value
+				return
+			}
+			doc = d[n]
+		default:
+			t.Fatalf("path %v leaves the document", path)
+		}
+	}
+}
+
+// register refuses every binding pg_connect_configure_from() refuses, and accepts the same valid ones.
+func TestBindingChangesContract(t *testing.T) {
+	var ready struct{ Binding json.RawMessage }
+	var c struct {
+		Invalid []struct {
+			Why   string
+			Path  []any
+			Value any
+		}
+		Valid []struct {
+			Why       string
+			Path      []any
+			Value     any
+			Authority string
+		}
+	}
+	contractFile(t, "binding-ready.json", &ready)
+	contractFile(t, "binding-changes.json", &c)
+	settings := func(path []any, value any) (Settings, error) {
+		var doc any
+		if err := json.Unmarshal(ready.Binding, &doc); err != nil {
+			t.Fatal(err)
+		}
+		change(t, doc, path, value)
+		raw, _ := json.Marshal(doc)
+		var b Binding
+		if err := json.Unmarshal(raw, &b); err != nil {
+			return Settings{}, err
+		}
+		return b.Settings()
+	}
+	if len(c.Invalid) == 0 || len(c.Valid) == 0 {
+		t.Fatal("no cases")
+	}
+	for _, x := range c.Invalid {
+		if s, err := settings(x.Path, x.Value); err == nil {
+			t.Errorf("%s: accepted, %+v", x.Why, s)
+		}
+	}
+	for _, x := range c.Valid {
+		s, err := settings(x.Path, x.Value)
+		if err != nil || s.Authority != x.Authority {
+			t.Errorf("%s: got %q, %v; want %q", x.Why, s.Authority, err, x.Authority)
+		}
 	}
 }

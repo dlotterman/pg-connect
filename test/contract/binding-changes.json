@@ -1,0 +1,292 @@
+{
+  "_comment": "Changes to the binding in binding-ready.json. register (helper/internal/enroll) and pg_connect_configure_from() (test/supervisor sql_registration) must both refuse each invalid one, and both accept each valid one with that authority. A null value removes the field; sql_error is part of the SQL error.",
+  "invalid": [
+    {
+      "why": "a path in the authority",
+      "path": [
+        "status",
+        "transport",
+        "authority"
+      ],
+      "value": "gw.example/path",
+      "sql_error": "invalid authority"
+    },
+    {
+      "why": "a scheme in the authority",
+      "path": [
+        "status",
+        "transport",
+        "authority"
+      ],
+      "value": "https://gw.example",
+      "sql_error": "invalid authority"
+    },
+    {
+      "why": "a user in the authority",
+      "path": [
+        "status",
+        "transport",
+        "authority"
+      ],
+      "value": "user@gw.example:443",
+      "sql_error": "invalid authority"
+    },
+    {
+      "why": "a query in the authority",
+      "path": [
+        "status",
+        "transport",
+        "authority"
+      ],
+      "value": "gw.example?x=1",
+      "sql_error": "invalid authority"
+    },
+    {
+      "why": "a port above 65535",
+      "path": [
+        "status",
+        "transport",
+        "authority"
+      ],
+      "value": "gw.example:65536",
+      "sql_error": "invalid authority"
+    },
+    {
+      "why": "port 0",
+      "path": [
+        "status",
+        "transport",
+        "authority"
+      ],
+      "value": "gw.example:0",
+      "sql_error": "invalid authority"
+    },
+    {
+      "why": "a port that isn't a number",
+      "path": [
+        "status",
+        "transport",
+        "authority"
+      ],
+      "value": "gw.example:https",
+      "sql_error": "invalid authority"
+    },
+    {
+      "why": "an empty host",
+      "path": [
+        "status",
+        "transport",
+        "authority"
+      ],
+      "value": ":443",
+      "sql_error": "invalid authority"
+    },
+    {
+      "why": "an unclosed IPv6 literal",
+      "path": [
+        "status",
+        "transport",
+        "authority"
+      ],
+      "value": "[fd00::1:443",
+      "sql_error": "invalid authority"
+    },
+    {
+      "why": "a blank in the authority",
+      "path": [
+        "status",
+        "transport",
+        "authority"
+      ],
+      "value": "gw example",
+      "sql_error": "invalid authority"
+    },
+    {
+      "why": "an authority that is a number",
+      "path": [
+        "status",
+        "transport",
+        "authority"
+      ],
+      "value": 123,
+      "sql_error": "binding field status.transport.authority has JSON type number"
+    },
+    {
+      "why": "an authority that is an object",
+      "path": [
+        "status",
+        "transport",
+        "authority"
+      ],
+      "value": {
+        "host": "gw"
+      },
+      "sql_error": "binding field status.transport.authority has JSON type object"
+    },
+    {
+      "why": "a gVPC without a namespace",
+      "path": [
+        "status",
+        "transport",
+        "vpcSelector"
+      ],
+      "value": "vpc-1",
+      "sql_error": "invalid vpc"
+    },
+    {
+      "why": "a gVPC with two slashes",
+      "path": [
+        "status",
+        "transport",
+        "vpcSelector"
+      ],
+      "value": "a/b/c",
+      "sql_error": "invalid vpc"
+    },
+    {
+      "why": "a gVPC that is an array",
+      "path": [
+        "status",
+        "transport",
+        "vpcSelector"
+      ],
+      "value": [
+        "default/vpc-1"
+      ],
+      "sql_error": "binding field status.transport.vpcSelector has JSON type array"
+    },
+    {
+      "why": "a prefix that is a number",
+      "path": [
+        "status",
+        "networkPlan",
+        "expectedPrefix"
+      ],
+      "value": 96,
+      "sql_error": "binding field status.networkPlan.expectedPrefix has JSON type number"
+    },
+    {
+      "why": "an IPv4 prefix",
+      "path": [
+        "status",
+        "networkPlan",
+        "expectedPrefix"
+      ],
+      "value": "10.0.0.0/8",
+      "sql_error": "not an IPv6 prefix"
+    },
+    {
+      "why": "a prefix that isn't an address",
+      "path": [
+        "status",
+        "networkPlan",
+        "expectedPrefix"
+      ],
+      "value": "bogus",
+      "sql_error": "not an IPv6 prefix"
+    },
+    {
+      "why": "a generation that is a string",
+      "path": [
+        "metadata",
+        "generation"
+      ],
+      "value": "2",
+      "sql_error": "binding field metadata.generation has JSON type string"
+    },
+    {
+      "why": "conditions that are an object",
+      "path": [
+        "status",
+        "conditions"
+      ],
+      "value": {
+        "Ready": "True"
+      },
+      "sql_error": "binding field status.conditions has JSON type object"
+    },
+    {
+      "why": "a condition status that is a boolean",
+      "path": [
+        "status",
+        "conditions",
+        0,
+        "status"
+      ],
+      "value": true,
+      "sql_error": "malformed condition"
+    },
+    {
+      "why": "a transport that isn't MASQUE",
+      "path": [
+        "status",
+        "transport",
+        "type"
+      ],
+      "value": "wireguard",
+      "sql_error": "is not MASQUE"
+    },
+    {
+      "why": "a Ready condition that is False",
+      "path": [
+        "status",
+        "conditions",
+        0,
+        "status"
+      ],
+      "value": "False",
+      "sql_error": "is not Ready"
+    },
+    {
+      "why": "a Ready status older than the spec",
+      "path": [
+        "metadata",
+        "generation"
+      ],
+      "value": 3,
+      "sql_error": "older version of its spec"
+    },
+    {
+      "why": "no authority",
+      "path": [
+        "status",
+        "transport",
+        "authority"
+      ],
+      "value": null,
+      "sql_error": "lacks transport.authority"
+    }
+  ],
+  "valid": [
+    {
+      "why": "an authority without a port",
+      "path": [
+        "status",
+        "transport",
+        "authority"
+      ],
+      "value": "gw1.connect.example",
+      "authority": "gw1.connect.example"
+    },
+    {
+      "why": "an IPv6 literal with a port",
+      "path": [
+        "status",
+        "transport",
+        "authority"
+      ],
+      "value": "[fd00::1]:443",
+      "authority": "[fd00::1]:443"
+    },
+    {
+      "why": "an IPv6 literal without brackets",
+      "path": [
+        "status",
+        "transport",
+        "authority"
+      ],
+      "value": "fd00::1",
+      "authority": "fd00::1"
+    }
+  ]
+}

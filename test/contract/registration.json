@@ -1,0 +1,43 @@
+{
+  "_comment": "pg_connect_registration() and pg-connect-helper register must make these objects. Checked by helper/internal/enroll and test/supervisor (sql_registration).",
+  "args": {
+    "name": "db1",
+    "gateway": "gw1",
+    "network": "default",
+    "namespace": "default",
+    "public_key": "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c"
+  },
+  "objects": [
+    {
+      "apiVersion": "connect.datumapis.com/v1alpha1",
+      "kind": "Connector",
+      "metadata": {
+        "name": "db1",
+        "namespace": "default",
+        "labels": {
+          "app.kubernetes.io/managed-by": "pg-connect"
+        }
+      },
+      "spec": {
+        "publicKey": "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c",
+        "classRef": "connect-masque-v1"
+      }
+    },
+    {
+      "apiVersion": "connect.datumapis.com/v1alpha1",
+      "kind": "ConnectNetworkBinding",
+      "metadata": {
+        "name": "db1",
+        "namespace": "default",
+        "labels": {
+          "app.kubernetes.io/managed-by": "pg-connect"
+        }
+      },
+      "spec": {
+        "connectorRef": "db1",
+        "gatewayRef": "gw1",
+        "networkRef": "default"
+      }
+    }
+  ]
+}

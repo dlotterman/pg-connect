@@ -14,6 +14,27 @@ extension and the helper are versioned separately.
 
 ## [Unreleased]
 
+### Added
+
+- `pg_connect_registration()` returns the `Connector` and `ConnectNetworkBinding`
+  for the device key, for `datumctl apply`. `pg_connect_configure_from()` sets up
+  the gateway from a Ready binding. Together they register a database without
+  `pg-connect-helper register`.
+- Guides for letting a role that isn't a superuser run the tunnel with
+  `GRANT EXECUTE`.
+
+### Changed
+
+- Only a superuser can pass `source` to `pg_connect_allow()` or turn the TLS check
+  off with `pg_connect_configure()`. Other roles with `EXECUTE` get a new address
+  from the automatic range, and can turn the TLS check on.
+- `pg_connect_configure()` and `pg_connect.authority` refuse an authority that the
+  helper refuses, such as one with a path, a user, or a port outside 1 to 65535.
+  Before, such a value replaced a running helper with one that couldn't start.
+- `register` applies the helper's checks to the authority and gVPC in a binding.
+- The upgrade guide uses `ALTER EXTENSION pg_connect UPDATE` without a version, and
+  `test/ci/check_versions.py` fails on a guide that names another version.
+
 ## [0.2.0] - 2026-12-18
 
 ### Added

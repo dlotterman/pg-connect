@@ -61,7 +61,7 @@ the launch word and status socket in supervised mode.
 
 | Mode | Purpose |
 | --- | --- |
-| [`register`](../docs/configuration.md#register-the-database-pg-connect-helper-register) | Enroll a device with the Datum API, optionally publish its DNS name, and print the `pg_connect_configure()` statement, or write PostgreSQL settings. |
+| [`register`](../docs/configuration.md#register-with-pg-connect-helper-register) | Enroll a device with the Datum API, optionally publish its DNS name, and print the `pg_connect_configure()` statement, or write PostgreSQL settings. |
 | [`keygen`](../docs/configuration.md#register-for-a-setup-in-postgresqlconf) | Create a device key file and print its public half, for a setup in `postgresql.conf`. The worker also uses it to create the key of a SQL setup. |
 | [`unregister`](../docs/configuration.md#remove-a-device-pg-connect-helper-unregister) | Delete the Connector, binding, and DNS name that `register` created. |
 | `pgc-supervised-v2` | Serve the tunnel under the worker. Send startup events and statistics on descriptor 3, and take settings from descriptor 4. |

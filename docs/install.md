@@ -98,13 +98,15 @@ module. In each database that already has the extension, run the following
 as the extension owner or a superuser.
 
 ```sql
-ALTER EXTENSION pg_connect UPDATE TO '0.2.0';
+ALTER EXTENSION pg_connect UPDATE;
 SELECT extversion, pg_connect_version()
 FROM pg_extension WHERE extname = 'pg_connect';
 ```
 
-Both versions should be `0.2.0`. The update keeps the existing functions and
-grants, and adds the [SQL setup](configuration.md#set-up-with-sql) functions. A
+Both versions should be `0.3.0`. The update moves through every version in between,
+keeps the existing functions and grants, and adds the new functions: the
+[SQL setup](configuration.md#set-up-with-sql) in 0.2.0, and
+[registration from SQL](configuration.md#register-from-sql) in 0.3.0. A
 worker set up in `postgresql.conf` keeps using those settings. To move to a SQL
 setup, see [Move a setup to SQL](#move-a-setup-to-sql).
 
@@ -141,7 +143,7 @@ As a database superuser, run the following in the `postgres` database:
 
 ```sql
 CREATE EXTENSION pg_connect;
-SELECT pg_connect_version();         -- 0.2.0
+SELECT pg_connect_version();         -- 0.3.0
 SELECT * FROM pg_connect_status();   -- sql | not_configured | ...
 ```
 

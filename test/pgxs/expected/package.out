@@ -3,7 +3,7 @@ CREATE EXTENSION pg_connect;
 SELECT extversion FROM pg_extension WHERE extname = 'pg_connect';
  extversion 
 ------------
- 0.2.0
+ 0.3.0
 (1 row)
 
 SELECT pg_connect_version() = extversion AS module_matches FROM pg_extension WHERE extname = 'pg_connect';
@@ -73,20 +73,22 @@ SELECT stale, generation IS NULL AS generation_null, observed_at IS NULL AS obse
 -- Every function but pg_connect_version() is revoked from PUBLIC.
 SELECT proname, EXISTS (SELECT 1 FROM aclexplode(proacl) a WHERE a.grantee = 0) AS public_grant
   FROM pg_proc WHERE proname LIKE 'pg\_connect\_%' AND proname <> 'pg_connect_version' ORDER BY 1;
-        proname        | public_grant 
------------------------+--------------
- pg_connect_allow      | f
- pg_connect_configure  | f
- pg_connect_deny       | f
- pg_connect_peers      | f
- pg_connect_public_key | f
- pg_connect_ready      | f
- pg_connect_rotate_key | f
- pg_connect_start      | f
- pg_connect_stats      | f
- pg_connect_status     | f
- pg_connect_stop       | f
-(11 rows)
+          proname          | public_grant 
+---------------------------+--------------
+ pg_connect_allow          | f
+ pg_connect_configure      | f
+ pg_connect_configure_from | f
+ pg_connect_deny           | f
+ pg_connect_peers          | f
+ pg_connect_public_key     | f
+ pg_connect_ready          | f
+ pg_connect_registration   | f
+ pg_connect_rotate_key     | f
+ pg_connect_start          | f
+ pg_connect_stats          | f
+ pg_connect_status         | f
+ pg_connect_stop           | f
+(13 rows)
 
 CREATE ROLE pgc_regress_nobody;
 SET ROLE pgc_regress_nobody;
@@ -120,4 +122,18 @@ BEGIN
     END IF;
 END
 $$;
+DROP EXTENSION pg_connect;
+-- The upgrade from the last release, as docs/install.md gives it, adds the new functions
+-- and leaves them revoked from PUBLIC.
+CREATE EXTENSION pg_connect VERSION '0.2.0';
+ALTER EXTENSION pg_connect UPDATE;
+SELECT p::regprocedure AS function, has_function_privilege('public', p, 'EXECUTE') AS public_grant
+  FROM unnest(ARRAY['pg_connect_registration(text, text, text, text, text)', 'pg_connect_configure_from(jsonb)']) AS p
+  ORDER BY p;
+                     function                      | public_grant 
+---------------------------------------------------+--------------
+ pg_connect_configure_from(jsonb)                  | f
+ pg_connect_registration(text,text,text,text,text) | f
+(2 rows)
+
 DROP EXTENSION pg_connect;

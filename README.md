@@ -149,6 +149,9 @@ The command creates the device in Datum, publishes `db1.datum.internal` in the
 network's private DNS, and prints a `pg_connect_configure()` statement. Its last line
 on stderr gives the device's address and the network's routes.
 
+With `datumctl` instead, you can
+[register from SQL](docs/configuration.md#register-from-sql).
+
 ### 5. Admit peers
 
 Run the statement that `register` printed. Then admit the network's prefix, which
