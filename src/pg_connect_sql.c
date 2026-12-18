@@ -24,6 +24,7 @@
 #include "access/heapam.h"
 #include "access/htup_details.h"
 #include "access/table.h"
+#include "access/xlog.h"
 #include "access/xact.h"
 #include "catalog/dependency.h"
 #include "catalog/namespace.h"
@@ -66,6 +67,7 @@
 enum
 {
     SET_AUTHORITY, SET_VPC, SET_STARTED, SET_PRIVATE, SET_PUBLIC, SET_NEXT_PRIVATE, SET_NEXT_PUBLIC, SET_NEXT_SOURCE,
+    SET_STARTED_TIMELINE, SET_STARTED_INSTANCE,
     SET_COLUMNS
 };
 enum { PEER_PREFIX, PEER_SOURCE, PEER_COLUMNS };
@@ -551,6 +553,10 @@ pg_connect_start(PG_FUNCTION_ARGS)
     end_scan(&scan);
     table_close(peers, AccessShareLock);
     s.values[SET_STARTED] = BoolGetDatum(true);
+    /* Where it ran: a promoted standby or a restored copy doesn't start by itself. */
+    s.values[SET_STARTED_TIMELINE] = Int64GetDatum((int64) GetWALInsertionTimeLine());
+    s.nulls[SET_STARTED_TIMELINE] = false;
+    set_text(&s, SET_STARTED_INSTANCE, pgc_instance);
     store_settings(rel, &s);
     end_change(rel);
     pending.start = true;
@@ -786,7 +792,7 @@ pgc_sql_read(PgcSqlConfig *config)
     if (missing || missing_peers)
     {
         memset(config, 0, sizeof(*config));
-        config->authority = config->vpc = config->private_key = config->policy = "";
+        config->authority = config->vpc = config->private_key = config->policy = config->started_instance = "";
     }
     else if (settings != NULL && peers != NULL)
     {
@@ -794,7 +800,7 @@ pgc_sql_read(PgcSqlConfig *config)
         TableScan scan;
         HeapTuple tuple;
         StringInfoData policy;
-        char *authority, *vpc, *key;
+        char *authority, *vpc, *key, *instance;
         MemoryContext previous;
         /* One snapshot, so that a commit between the two scans can't mix two setups. */
         Snapshot snapshot = RegisterSnapshot(GetLatestSnapshot());
@@ -803,6 +809,7 @@ pgc_sql_read(PgcSqlConfig *config)
         authority = get_text(&s, SET_AUTHORITY);
         vpc = get_text(&s, SET_VPC);
         key = get_text(&s, SET_PRIVATE);
+        instance = get_text(&s, SET_STARTED_INSTANCE);
         initStringInfo(&policy);
         appendStringInfoString(&policy, "# from pg_connect_allow()\n");     /* never empty */
         begin_scan_at(&scan, peers, snapshot);
@@ -824,6 +831,9 @@ pgc_sql_read(PgcSqlConfig *config)
         config->vpc = pstrdup(vpc ? vpc : "");
         config->private_key = pstrdup(key ? key : "");
         config->policy = pstrdup(policy.data);
+        config->started_instance = pstrdup(instance ? instance : "");
+        config->started_timeline = s.nulls[SET_STARTED_TIMELINE] ? 0 : (uint32) DatumGetInt64(s.values[SET_STARTED_TIMELINE]);
+        config->timeline = GetWALInsertionTimeLine();
         MemoryContextSwitchTo(previous);
     }
     done = missing || missing_peers || (settings != NULL && peers != NULL);
@@ -840,8 +850,9 @@ pgc_sql_read(PgcSqlConfig *config)
 
 /*
  * The reader's result, one message: 'B' when a table is locked (read again later), or
- * 'S' followed by the installed and started flags and the four strings, each ending
- * in NUL. The private key passes only through this queue, never the log.
+ * 'S' followed by the installed and started flags and seven strings, each ending in
+ * NUL: authority, vpc, key, policy, the instance and timeline where pg_connect_start()
+ * last ran, and the current timeline. The private key passes only through this queue, never the log.
  */
 static PgcReaderShared *reader_shared = NULL;
 static emit_log_hook_type previous_log_hook = NULL;
@@ -909,6 +920,11 @@ pg_connect_reader_main(Datum arg)
         appendBinaryStringInfo(&message, config.vpc, strlen(config.vpc) + 1);
         appendBinaryStringInfo(&message, config.private_key, strlen(config.private_key) + 1);
         appendBinaryStringInfo(&message, config.policy, strlen(config.policy) + 1);
+        appendBinaryStringInfo(&message, config.started_instance, strlen(config.started_instance) + 1);
+        appendStringInfo(&message, "%u", config.started_timeline);
+        appendStringInfoChar(&message, '\0');
+        appendStringInfo(&message, "%u", config.timeline);
+        appendStringInfoChar(&message, '\0');
     }
     (void) shm_mq_send(mqh, message.len, message.data, false, true);
     explicit_bzero(message.data, message.len);
@@ -937,6 +953,7 @@ int
 pgc_sql_parse(const char *data, Size length, PgcSqlConfig *config)
 {
     const char *end = data + length;
+    char *started_timeline, *timeline;
 
     if (length == 1 && data[0] == 'B')
         return 0;
@@ -949,7 +966,12 @@ pgc_sql_parse(const char *data, Size length, PgcSqlConfig *config)
     if ((config->authority = next_string(&data, end)) == NULL ||
         (config->vpc = next_string(&data, end)) == NULL ||
         (config->private_key = next_string(&data, end)) == NULL ||
-        (config->policy = next_string(&data, end)) == NULL || data != end)
+        (config->policy = next_string(&data, end)) == NULL ||
+        (config->started_instance = next_string(&data, end)) == NULL ||
+        (started_timeline = next_string(&data, end)) == NULL ||
+        (timeline = next_string(&data, end)) == NULL || data != end)
         return -1;
+    config->started_timeline = (uint32) strtoul(started_timeline, NULL, 10);
+    config->timeline = (uint32) strtoul(timeline, NULL, 10);
     return 1;
 }

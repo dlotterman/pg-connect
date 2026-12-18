@@ -27,6 +27,10 @@ extension and the helper are versioned separately.
   Connect.
 - `pg_connect_status()` says whether the setup comes from files or SQL, what the
   worker is doing, and why.
+- `pg_connect.autostart` (`same_server`, `always`, `off`) and `pg_connect.instance`
+  keep a restored copy or a promoted standby from starting the tunnel by itself and
+  taking it from the server it came from. The status is then `held`, and
+  `pg_connect_start()` moves the tunnel to that server.
 - `pg_connect.database` names the database that holds the SQL setup (`postgres`).
   The worker doesn't stay connected to it: a short-lived worker reads the setup after
   each change, so `DROP DATABASE` and `CREATE DATABASE ... TEMPLATE` work on it, and
