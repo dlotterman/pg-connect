@@ -183,8 +183,10 @@ explains them.
 ## Move a setup to SQL
 
 A worker set up in `postgresql.conf` keeps that setup until you remove the tunnel
-settings. The SQL setup makes its own key, so Datum sees it as a new device. To move
-without an outage, register the new device under a new name and switch clients over:
+settings. The SQL setup makes its own key, so Datum sees it as a new device with a
+new address. The move is staged: you prepare the SQL setup while the old tunnel
+runs, and then plan a short interruption for the server restart and for clients to
+reach the new address.
 
 1. In the database that `pg_connect.database` names, create or
    [update](#upgrade-from-an-earlier-version) the extension, and get the new
@@ -212,12 +214,32 @@ without an outage, register the new device under a new name and switch clients o
 
    While the tunnel settings are in `postgresql.conf`, the worker ignores these
    rows.
-4. Remove `authority`, `vpc`, `key_file`, `grant_file`, and `policy_file` from
-   `postgresql.conf`, including the file that `register` wrote, and restart
-   PostgreSQL. The worker now uses the SQL setup and the new device's address.
-5. Remove the old device with `unregister --name db1`. If it had a DNS name, run
-   `register` for the new device again with `--dns-name`, so the name follows the
-   new address. Delete the old key file and the policy file.
+4. At the planned time, remove `authority`, `vpc`, `key_file`, `grant_file`, and
+   `policy_file` from `postgresql.conf`, including the file that `register` wrote,
+   and restart PostgreSQL. The tunnel's sessions end. Check that
+   `pg_connect_status()` returns `sql` and `ready`, and that `address` in
+   `pg_connect_stats()` is the new device's address.
+5. Move the clients to the new address. If they use a DNS name, remove the old
+   device first, because its record still holds the name. Then register the new
+   device again with the name:
+
+   ```sh
+   pg-connect-helper unregister --project my-project --name db1 \
+       --credentials-file "$HOME/datum.json"
+   pg-connect-helper register --project my-project --name db1-sql \
+       --credentials-file "$HOME/datum.json" --public-key PUBLIC_KEY --dns-name db1
+   ```
+
+   Clients that use the name can't reach the database between the two commands,
+   and they can keep the old address for up to 30 seconds, the record's TTL.
+   Clients that use `hostaddr` need the new address instead.
+6. When the clients work, unregister the old device if you haven't yet, and delete
+   the old key file and the policy file.
+
+To roll back before step 6, put the settings back in `postgresql.conf` and restart
+PostgreSQL. The old device and its key work again as long as they still exist. If
+you already removed the old device in step 5, register its key again with
+`register --key-file`.
 
 This sequence hasn't been tested as a whole.
 
@@ -232,23 +254,23 @@ This sequence hasn't been tested as a whole.
 
    Drop it in the other databases where you created it too. In a setup in
    `postgresql.conf`, dropping the extension doesn't stop the worker.
-2. Turn the worker off: remove `pg_connect` from `shared_preload_libraries` (or
-   set `pg_connect.enabled = off`) and restart PostgreSQL.
-3. Remove the installed files:
-
-   ```sh
-   sudo make PG_CONFIG=/usr/lib/postgresql/18/bin/pg_config with_llvm=no uninstall
-   ```
-
-4. If you no longer need the device, remove the Connect objects that `register`
-   created:
+2. Remove `pg_connect` from `shared_preload_libraries`, and restart PostgreSQL.
+   Don't use `pg_connect.enabled = off` here: with that setting, PostgreSQL still
+   loads the library, and it doesn't start after you remove the files in step 4.
+3. If you no longer need the device, remove the Connect objects that `register`
+   created. Run this before you remove the files, or from another machine that
+   has the helper:
 
    ```sh
    pg-connect-helper unregister --project my-project --name db1 \
        --credentials-file "$HOME/datum.json"
    ```
 
-   Run this from any machine that has the helper.
+4. Remove the installed files:
+
+   ```sh
+   sudo make PG_CONFIG=/usr/lib/postgresql/18/bin/pg_config with_llvm=no uninstall
+   ```
 
 5. In a setup in `postgresql.conf`, delete the key file, the policy file, and the
    settings file that you included.
