@@ -16,7 +16,7 @@ a Datum identity over OAuth.
 
 ## Passwords with SCRAM, per peer
 
-Give each group of peers its own prefix. Each gets its own loopback address:
+Give each group of peers its own prefix. Each prefix gets its own loopback address:
 
 ```sql
 SELECT pg_connect_allow('fd12:3456:789a::7:0:0/96');    -- Compute workload "reports": 127.0.1.17
@@ -54,9 +54,10 @@ one device only if the prefix covers one device: an instance's `/96`, or a joine
 device's `/128`. [First connection](first-connection.md#5-admit-peers) explains
 which source addresses peers use.
 
-When you change the admitted prefixes, sessions whose peer now maps to a different
-address are reset, so they log in again under the new rules. A peer matches its
-longest prefix, so to shut a peer out, no prefix may cover it: see
+When you change the admitted prefixes, the helper resets sessions whose peer now
+maps to a different address, so they log in again under the new rules. A peer
+matches its longest prefix, so to shut a peer out, remove every prefix that covers
+it. See
 [cut off a peer](operations.md#cut-off-a-peer).
 
 ## Datum identity login with OAuth (PostgreSQL 18+, lab only)

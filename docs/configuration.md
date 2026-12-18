@@ -5,7 +5,7 @@
 This page is the reference for setting up pg-connect: the SQL functions, the
 `register` command, and the `pg_connect.*` settings.
 
-The worker belongs to the cluster, so the library must be preloaded. That is the only
+The worker belongs to the cluster, so you must preload the library. That is the only
 required line in `postgresql.conf`. If `shared_preload_libraries` already has a list,
 append `pg_connect` to it:
 
@@ -13,19 +13,19 @@ append `pg_connect` to it:
 shared_preload_libraries = 'pg_connect'
 ```
 
-The tunnel is then set up in one of two ways:
+Then set up the tunnel in one of two ways:
 
-- **With SQL functions** (recommended). The gateway, the device key and the peers
+- **A SQL setup** (recommended). The gateway, the device key, and the peers
   live in the extension's tables, and change without a restart or a file on the
   server. See [Set up with SQL](#set-up-with-sql).
-- **In `postgresql.conf`**, if any of `authority`, `vpc`, `key_file`, `grant_file`
-  and `policy_file` is set. The worker then ignores the tables. See
+- **A setup in `postgresql.conf`**, if you set any of `authority`, `vpc`,
+  `key_file`, `grant_file`, or `policy_file`. The worker then ignores the tables. See
   [Set up in postgresql.conf](#set-up-in-postgresqlconf).
 
 ## Set up with SQL
 
-Leave the tunnel settings out of `postgresql.conf`. As a superuser, run these in the
-database that `pg_connect.database` names, `postgres` by default.
+Leave the tunnel settings out of `postgresql.conf`. As a superuser, run the following
+statements in the database that `pg_connect.database` names, `postgres` by default.
 The worker doesn't stay connected to that database: a short-lived worker reads the
 setup after each change. You can drop the database or copy it as a template. If
 it's missing, `pg_connect_status()` says so and the tunnel stays stopped.
@@ -40,9 +40,10 @@ SELECT pg_connect_start();
 SELECT * FROM pg_connect_status();
 ```
 
-Each change takes effect when its transaction commits. A change rolled back to a
-savepoint is taken back, and a transaction that changed the setup, including
-`DROP EXTENSION pg_connect`, can't be prepared with `PREPARE TRANSACTION`.
+Each change takes effect when its transaction commits. Rolling back to a savepoint
+undoes the changes made after it. You can't run `PREPARE TRANSACTION` in a
+transaction that changed the setup, including one that ran
+`DROP EXTENSION pg_connect`.
 
 | Function | What it does |
 | --- | --- |
@@ -54,20 +55,22 @@ savepoint is taken back, and a transaction that changed the setup, including
 | `pg_connect_start()`, `pg_connect_stop()` | Start or stop the tunnel. It stays started across server restarts; see [Restored copies and failover](#restored-copies-and-failover). `pg_connect_start()` also resumes a parked or held worker, on the server where it runs. |
 | `pg_connect_rotate_key([apply])` | Creates a new key and returns its public key. Register it, then call `pg_connect_rotate_key(true)` to switch; that starts a new helper. |
 
-The other settings, such as `ca_file`, `http` and the limits, still come from
+The other settings, such as `ca_file`, `http`, and the limits, still come from
 `postgresql.conf`.
 
-The device key is stored in the table `pgconnect.settings`. No role but a superuser can
-read it, `pg_read_all_data` included, and no function returns it. Logical replication
+The table `pgconnect.settings` holds the device key. Only a superuser can read it:
+`pg_read_all_data` doesn't grant access, and no function returns it. Logical replication
 doesn't carry it and `pg_dump` doesn't dump it, so a restored dump needs a new key.
 Physical backups and replicas hold it, like the rest of the data directory.
 `DROP EXTENSION pg_connect` stops the tunnel and deletes the key.
 
 ### Require TLS
 
-A setup with SQL refuses every peer whose session doesn't start with TLS. The tunnel
+A SQL setup refuses every peer whose session doesn't start with TLS. The tunnel
 ends at the Connect gateway, so a session without TLS would pass the gateway in clear
 text. A general `host` rule in `pg_hba.conf` doesn't require TLS, so the helper checks.
+
+The check affects clients as follows:
 
 - Clients connect with `sslmode=require` or stronger, as for any server with TLS.
   Use `sslmode=verify-full` where the certificate and the name allow it: the
@@ -80,8 +83,8 @@ text. A general `host` rule in `pg_hba.conf` doesn't require TLS, so the helper 
   during SSL exchange`, and the server log says to turn on `ssl`.
 - A client with `sslmode=disable` sends its user name and database name before the
   refusal, in clear text. Set clients to use TLS.
-- A client that would prefer GSSAPI encryption is told it isn't available, and asks
-  for TLS next. `gssencmode=require` fails.
+- The helper tells a client that prefers GSSAPI encryption that it isn't available,
+  and the client asks for TLS next. `gssencmode=require` fails.
 - A query cancel request without TLS passes: it holds only a process ID and a key.
 
 Turning the check back on closes the sessions that started while it was off.
@@ -133,15 +136,15 @@ recovery stays on the same timeline, so only a different `instance` holds it. Se
 directory.
 
 A held tunnel has the state `held` in `pg_connect_status()`, and the server log says
-why. Run `pg_connect_start()` to move the tunnel to this server. Files setups always
-start the tunnel.
+why. Run `pg_connect_start()` to move the tunnel to this server. Setups in
+`postgresql.conf` always start the tunnel.
 
 ## Register the database: `pg-connect-helper register`
 
 `register` makes the database a device on the network. It needs a
-[Datum credential](#datum-credentials) and no other program. For a setup with SQL,
+[Datum credential](#datum-credentials) and no other program. For a SQL setup,
 pass the key from `pg_connect_public_key()`. `register` then prints the
-`pg_connect_configure()` statement to run. It can run on any Linux machine, so the
+`pg_connect_configure()` statement to run. `register` runs on any Linux machine, so the
 Datum credential never needs to be on the database server:
 
 ```sh
@@ -152,20 +155,20 @@ pg-connect-helper register --project my-project --name db1 \
 
 Registration does the following:
 
-1. Select the network's only `managed-network-v1` gateway. Use
+1. Selects the network's only `managed-network-v1` gateway. Use
    `--gateway NAME` to choose one and `--create-gateway` to create it if
    missing. The network and namespace both default to `default`. Override
    them with `--network` and `--namespace`.
-2. Create or reuse the Connector for the public key. An existing Connector must
+2. Creates or reuses the Connector for the public key. An existing Connector must
    have the same public key.
-3. Apply the network binding and wait for a Ready status that matches the
+3. Applies the network binding and waits for a Ready status that matches the
    current configuration. Moving to a different gateway can change the
-   address. A binding stuck at `ConnectorNotFound` is deleted and recreated.
-4. If you supply `--dns-name db1`, publish an AAAA record for
-   `db1.datum.internal` in the network's private zone. The record set is
+   address. It deletes and recreates a binding stuck at `ConnectorNotFound`.
+4. Publishes an AAAA record for `db1.datum.internal` in the network's private
+   zone, if you pass `--dns-name db1`. The record set is
    `pg-connect-<name>` with a 30-second TTL. Registration refuses a name
    another record set already publishes.
-5. Print the settings: the `pg_connect_configure()` statement, or, with
+5. Prints the settings: the `pg_connect_configure()` statement, or, with
    `--key-file`, [the settings for `postgresql.conf`](#register-for-a-setup-in-postgresqlconf).
    The `Ready` line on stderr gives the device address and the network's routes.
 
@@ -202,7 +205,7 @@ datumctl auth get-token | pg-connect-helper register --token-file - ...
 account file, or `https://api.datum.net`. The commands use the standard
 `HTTPS_PROXY` and `NO_PROXY` variables.
 
-Both credentials were tested against the Datum API on 2026-12-17. An access token
+Both credentials ran against the Datum API on 2026-12-17. An access token
 covered the full cycle: `register`, the tunnel, and `unregister`. The service
 account test covered login only, with an account that had no roles.
 
@@ -226,7 +229,7 @@ Set these in `postgresql.conf` or with `ALTER SYSTEM`. Only a superuser can chan
 them. Prefix each name below with `pg_connect.`. Invalid setting values can prevent
 PostgreSQL from starting.
 
-A setup with SQL needs none of them. `authority`, `vpc`, `key_file`, `grant_file`
+A SQL setup needs none of them. `authority`, `vpc`, `key_file`, `grant_file`,
 and `policy_file` are only for a [setup in postgresql.conf](#set-up-in-postgresqlconf):
 setting any of them makes the worker ignore the SQL setup. The other settings apply
 to both, and the [file checks](#checks-at-every-helper-start) run later.
@@ -238,14 +241,14 @@ to both, and the [file checks](#checks-at-every-helper-start) run later.
 | `autostart` | `same_server` | `same_server`, `always`, `off`; SQL setups only | Live |
 | `instance` | `''` | up to 63 letters, digits, `.`, `_`, `:`, `-`; empty means the timeline decides | Live |
 | `helper_path` | `''` | absolute path; empty means `pg-connect-helper` next to `postgres` | Restart |
-| `authority` | `''` | non-empty, no whitespace; required in `postgresql.conf` setups | New helper |
+| `authority` | `''` | non-empty, no whitespace; required in a setup in `postgresql.conf` | New helper |
 | `endpoint` | `''` | no whitespace; empty means the authority | New helper |
 | `server_name` | `''` | TLS name verified on the provider's certificate; empty means the authority's host | New helper |
-| `vpc` | `''` | `namespace/name`; required in `postgresql.conf` setups | New helper |
+| `vpc` | `''` | `namespace/name`; required in a setup in `postgresql.conf` | New helper |
 | `ca_file` | `''` | absolute path; empty means system roots | New helper |
 | `key_file` | `''` | absolute path | New helper |
 | `grant_file` | `''` | absolute path | New helper |
-| `policy_file` | `''` | absolute path; required in `postgresql.conf` setups | Live |
+| `policy_file` | `''` | absolute path; required in a setup in `postgresql.conf` | Live |
 | `backend_address` | `''` (= `127.0.0.1:` and the server's `port`) | IPv4 `127.x.y.z:port`, port 1-65535 | New helper |
 | `listen_port` | `5432` | 1-65535 | New helper |
 | `http` | `auto` | `auto`, `h3`, `h2` | New helper |
@@ -262,9 +265,9 @@ to both, and the [file checks](#checks-at-every-helper-start) run later.
 | `oauth_socket` | `''` (= `$PGDATA/pg_connect_oauth.sock`) | absolute path, at most 107 bytes | New helper |
 | `oauth_timeout_ms` | `2000` | 50-60000 ms | Live |
 
-Exactly one of `key_file` and `grant_file` must be set in a `postgresql.conf` setup. Time settings
-accept PostgreSQL units (`3s`). On shutdown the supervisor sends SIGTERM and waits
-`drain_timeout_ms` + 2 s before SIGKILL. If you lowered `drain_timeout_ms` while the
+A setup in `postgresql.conf` must set exactly one of `key_file` and `grant_file`.
+Time settings accept PostgreSQL units (`3s`). On shutdown, the supervisor sends
+SIGTERM and waits `drain_timeout_ms` + 2 s before SIGKILL. If you lowered `drain_timeout_ms` while the
 helper was running, the supervisor still allows for the highest value it sent.
 
 ### Apply a change
@@ -350,15 +353,20 @@ here gives `helper_exit` with code 2. PostgreSQL stays running in both cases.
 
 ## Status functions
 
-`pg_connect_ready()` is true once the current helper generation sent `S` then `R`.
-`pg_connect_stats()` returns one row with the latest valid statistics. Until the
-current generation sends a sample, every column except `stale` is NULL. `stale` is
-true when no packet has arrived for more than 3 seconds, and the last values stay
-visible. `pg_connect_status()` returns the mode (`files` or `sql`), what the worker is
-doing (`ready`, `starting`, `retrying`, `parked`, `refused`, `stopped`, `not_installed`,
-`not_configured`, `held`, `reading`, `no_database` or `read_failed`), and why. Only superusers can call these functions until you
-grant access. In a `postgresql.conf` setup, dropping the extension doesn't stop the
-worker.
+These functions report what the worker and the helper are doing:
+
+- `pg_connect_ready()` is true once the current helper generation sent `S` then `R`.
+- `pg_connect_stats()` returns one row with the latest valid statistics. Until the
+  current generation sends a sample, every column except `stale` is NULL. `stale`
+  is true when no packet has arrived for more than 3 seconds, and the last values
+  stay visible.
+- `pg_connect_status()` returns the mode (`files` or `sql`), the state, and why.
+  The states are `ready`, `starting`, `retrying`, `parked`, `refused`, `stopped`,
+  `not_installed`, `not_configured`, `held`, `reading`, `no_database`, and
+  `read_failed`.
+
+Only superusers can call these functions until you grant access. In a setup in
+`postgresql.conf`, dropping the extension doesn't stop the worker.
 
 ## Set up in postgresql.conf
 
@@ -374,18 +382,18 @@ pg_connect.policy_file = '/etc/postgresql/pg-connect.policy'
 client_connection_check_interval = 1000
 ```
 
-The library checks at server start that `authority`, `vpc` and `policy_file` are set,
-and exactly one of `key_file` and `grant_file`. A missing or invalid setting stops
+At server start, the library checks that `authority`, `vpc`, `policy_file`, and
+exactly one of `key_file` and `grant_file` are set. A missing or invalid setting stops
 the server from starting, with a message that names it. The first start needs a
 server restart; later, most settings [change without one](#apply-a-change).
 
 ### Register for a setup in postgresql.conf
 
-Run `register` as the PostgreSQL OS user, with `--key-file`. It loads the device key
-or creates an Ed25519 seed in a mode `0600` file, and writes `key_file`, `authority`
-and `vpc` to `--conf-out` by atomic rename, or prints them to stdout if you omit the
-flag. Choose separate paths for the key and the configuration file; the user needs
-write access to both directories.
+Run `register` as the PostgreSQL OS user, with `--key-file`. `register` loads the
+device key from that file, or creates an Ed25519 seed in it with mode `0600`. It
+writes `key_file`, `authority`, and `vpc` to the `--conf-out` file by atomic rename.
+Without `--conf-out`, it prints them to stdout. Choose separate paths for the key
+and the configuration file; the user needs write access to both directories.
 
 ```sh
 pg-connect-helper register --project my-project --name db1 \

@@ -22,7 +22,7 @@ FROM pg_connect_stats();
 ```
 
 - `pg_connect_status()` says what the worker is doing and why: for example
-  `ready`, `stopped`, `held` or `not_configured`.
+  `ready`, `stopped`, `held`, or `not_configured`.
   [Configuration](configuration.md#status-functions) lists the states.
 - `pg_connect_ready()` is true once the current helper has sent `S` then `R`:
   it is up and serves its address. It is not re-checked after that. A helper
@@ -156,7 +156,7 @@ In a setup in `postgresql.conf`, edit the policy file, and then run
 
 To change the gateway in a SQL setup, run the `pg_connect_configure()` statement that
 `register` prints. This starts a new helper. To turn the TLS check off or on, run
-`pg_connect_configure(require_tls => ...)`; this is live.
+`pg_connect_configure(require_tls => ...)`. The running helper applies that change.
 
 For the other settings, change the setting in `postgresql.conf` or with
 `ALTER SYSTEM`, and run `SELECT pg_reload_conf();`. Only `enabled` and `helper_path` need a server restart. Some
@@ -166,8 +166,8 @@ settings restart the helper, which disconnects tunnelled sessions;
 The helper reads the key and CA files only when it starts. If you replace one of them
 under the same name, [restart the helper](#exit-codes-and-what-the-supervisor-does).
 
-To stop the tunnel in a SQL setup, run `SELECT pg_connect_stop();`. It stays stopped
-across restarts until `pg_connect_start()`.
+To stop the tunnel in a SQL setup, run `SELECT pg_connect_stop();`. The tunnel stays
+stopped across restarts until you run `pg_connect_start()`.
 
 ## Rotate the key
 
@@ -187,8 +187,8 @@ In a SQL setup:
    SELECT pg_connect_rotate_key();   -- returns the new public key
    ```
 
-2. For the same name, remove the device first. This deletes its Connector, binding,
-   and DNS record, and the tunnel goes down:
+2. If you keep the same name, remove the device first. `unregister` deletes its
+   Connector, binding, and DNS record, and the tunnel goes down:
 
    ```sh
    pg-connect-helper unregister --project my-project --name db1 \
@@ -204,8 +204,8 @@ In a SQL setup:
        --public-key NEW_PUBLIC_KEY --dns-name db1
    ```
 
-4. Switch to the new key, and run the statement that `register` printed. In one
-   transaction, the new helper starts with both:
+4. Switch to the new key, and run the statement that `register` printed. Run both
+   in one transaction, so that one new helper starts with the new key and gateway:
 
    ```sql
    BEGIN;
@@ -216,7 +216,7 @@ In a SQL setup:
 
 5. Compare the address in the `Ready` line with the old one. If it changed, pass
    `--dns-name` so the record follows it, or update the clients' `hostaddr`.
-6. For a new name, unregister the old device once the clients have moved.
+6. If you chose a new name, unregister the old device once the clients have moved.
 
 In a setup in `postgresql.conf`, register with a new `--key-file` after step 2,
 restart PostgreSQL because `key_file` changed, and then delete the old key file.

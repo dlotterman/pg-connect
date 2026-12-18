@@ -136,8 +136,8 @@ owner. On hosts that enforce SELinux, use `:ro,Z` instead of `:ro`.
    PUBLIC_KEY=$(podman exec db1 psql -U postgres -Atc 'SELECT pg_connect_public_key()')
    ```
 
-2. `register` runs on the host, so that the Datum credential never enters the
-   container. Copy the helper out of the image:
+2. Copy the helper out of the image. `register` runs on the host, so that the
+   Datum credential never enters the container:
 
    ```sh
    podman run --rm pg-connect:18 cat /usr/lib/postgresql/18/bin/pg-connect-helper > pg-connect-helper
@@ -179,7 +179,7 @@ podman exec db1 psql -U postgres -xc 'SELECT state, transport, address FROM pg_c
 
 When the tunnel is up, the status is `ready`, `state` is `up` or `fallback`, and
 `address` is the address that `register` printed. Otherwise, the `detail` column
-says why; also look for `pg_connect lifecycle` in `podman logs db1`, and see
+says why. Also look for `pg_connect lifecycle` in `podman logs db1`, and see
 [Troubleshooting](first-connection.md#10-troubleshooting).
 
 To create a login for your application and connect to the database, continue with
@@ -197,8 +197,8 @@ gets the next loopback address, so add a `pg_hba.conf` rule for it to
 [step 2](#2-prepare-the-configuration), and run `SELECT pg_reload_conf()`.
 
 **Update the image.** Rebuild with `--pull` to pick up the latest PostgreSQL minor
-version, and replace the container. The volumes keep the data, including the device
-key and the setup, and the settings.
+version, and replace the container. The volumes keep the data, which includes the
+device key and the SQL setup, and the configuration files.
 
 ```sh
 podman build --pull -f Containerfile -t pg-connect:18 .
