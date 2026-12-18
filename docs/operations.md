@@ -172,12 +172,15 @@ stopped across restarts until you run `pg_connect_start()`.
 ## Rotate the key
 
 `register` refuses to change the key of an existing Connector, so a new key
-means a new Connector. Choose one of these:
+means a new Connector. The worker runs one helper at a time, and switching to the
+new key replaces it, so the tunnel's sessions end either way. Plan a short
+interruption, and choose one of these:
 
-- **Same device name, short outage.** The old key stops working when you delete
-  its Connector. The address can stay the same.
-- **New device name, no outage.** The new device gets a new address, and you can
-  switch clients over before you delete the old device.
+- **Same device name.** The tunnel is down from the moment you remove the old
+  device until the switch. The address can stay the same, and so can the DNS name.
+- **New device name.** The tunnel is down only while the helper switches. The new
+  device gets a new address, and the DNS name moves to it only after you remove the
+  old device.
 
 In a SQL setup:
 
@@ -187,7 +190,7 @@ In a SQL setup:
    SELECT pg_connect_rotate_key();   -- returns the new public key
    ```
 
-2. If you keep the same name, remove the device first. `unregister` deletes its
+2. If you keep the same name, remove the device. `unregister` deletes its
    Connector, binding, and DNS record, and the tunnel goes down:
 
    ```sh
@@ -195,8 +198,9 @@ In a SQL setup:
        --credentials-file "$HOME/datum.json"
    ```
 
-3. Register the new public key, under the same name or a new one. If the device had
-   a DNS name, include `--dns-name`:
+3. Register the new public key. Under the same name, include `--dns-name` if the
+   device had one. Under a new name, leave it out: the old device's record still
+   holds the name, and `register` refuses it.
 
    ```sh
    pg-connect-helper register --project my-project --name db1 \
@@ -214,9 +218,19 @@ In a SQL setup:
    COMMIT;
    ```
 
-5. Compare the address in the `Ready` line with the old one. If it changed, pass
-   `--dns-name` so the record follows it, or update the clients' `hostaddr`.
-6. If you chose a new name, unregister the old device once the clients have moved.
+   Check that `pg_connect_status()` returns `ready`, and compare `address` in
+   `pg_connect_stats()` with the old address. If it changed, update the clients'
+   `hostaddr`.
+5. Under a new name, remove the old device, and then register the new device again
+   with `--dns-name` so the name follows the new address. Clients that use the name
+   can't reach the database between the two commands, and they can keep the old
+   address for up to 30 seconds, the record's TTL.
+
+To roll back before step 4, keep the current key: remove the new device with
+`unregister`. If you already removed the old device in step 2, register the
+current key again with `register --public-key` and the key from
+`pg_connect_public_key()`. Step 4 deletes the old key, so after it you can only
+rotate again.
 
 In a setup in `postgresql.conf`, register with a new `--key-file` after step 2,
 restart PostgreSQL because `key_file` changed, and then delete the old key file.

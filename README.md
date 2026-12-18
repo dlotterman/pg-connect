@@ -148,34 +148,45 @@ The command creates the device in Datum, publishes `db1.datum.internal` in the
 network's private DNS, and prints a `pg_connect_configure()` statement. Its last line
 on stderr gives the device's address and the network's routes.
 
-### 5. Admit peers and start
+### 5. Admit peers
 
 Run the statement that `register` printed. Then admit the network's prefix, which
-is the first route that `register` printed, and start the tunnel:
+is the first route that `register` printed:
 
 ```sql
 SELECT pg_connect_configure(authority => 'GATEWAY', vpc => 'NAMESPACE/NETWORK');
 SELECT pg_connect_allow('fd12:3456:789a::/48');   -- returns 127.0.1.17
-SELECT pg_connect_start();
 ```
 
-Sessions from those peers come from `127.0.1.17`. If you can edit `pg_hba.conf`,
-give that address its own rule, before any broader one:
+Note the address that `pg_connect_allow()` returns. Sessions from those peers come
+from that loopback address. Peers that match the same prefix share one
+`pg_hba.conf` identity and one limit of 8 sessions (`max_connections_per_peer`).
+After you know your peers' addresses,
+[narrow the prefixes](docs/first-connection.md#5-admit-peers).
+
+### 6. Allow the peers in pg_hba.conf
+
+Before you start the tunnel, decide which logins the peers get. Otherwise, the
+server's existing rules for loopback addresses apply to them. If you can edit
+`pg_hba.conf`, give the address its own rule, before any broader one:
 
 ```conf
 hostssl all all 127.0.1.17/32 scram-sha-256
 host    all all 127.0.1.0/24  reject
 ```
 
-Peers that match the same prefix share one `pg_hba.conf` identity and one limit of
-8 sessions (`max_connections_per_peer`). After you know your peers' addresses,
-[narrow the prefixes](docs/first-connection.md#5-admit-peers).
-
-### 6. Check the tunnel
-
-Check that the tunnel is up:
+Then reload the configuration:
 
 ```sql
+SELECT pg_reload_conf();
+```
+
+### 7. Start the tunnel and check it
+
+Start the tunnel, and check that it's up:
+
+```sql
+SELECT pg_connect_start();
 SELECT * FROM pg_connect_status();
 SELECT coalesce(pg_connect_ready() AND NOT stale AND listener_bound
                 AND state IN ('up', 'fallback'), false) AS tunnel_healthy
@@ -186,7 +197,7 @@ When `tunnel_healthy` is `t`, the database is on the network. If it stays `f`,
 the `detail` column of `pg_connect_status()` says why; see
 [Troubleshooting](docs/first-connection.md#10-troubleshooting).
 
-### 7. Connect
+### 8. Connect
 
 From a workload on the same network, use any PostgreSQL client:
 

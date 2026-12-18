@@ -121,6 +121,7 @@ owner. On hosts that enforce SELinux, use `:ro,Z` instead of `:ro`.
    echo "include '/etc/pg-connect/server.conf'" |
        podman exec -i db1 sh -c 'cat >> "$PGDATA/postgresql.conf"'
    podman restart db1
+   until podman exec db1 pg_isready -q -h 127.0.0.1; do sleep 1; done
    ```
 
    The line is stored in the data volume, so you add it only once. These steps
@@ -144,15 +145,18 @@ owner. On hosts that enforce SELinux, use `:ro,Z` instead of `:ro`.
    chmod +x pg-connect-helper
    ```
 
-3. Register the public key, and pass the statement that `register` prints to the
-   server. In this example, `datum.json` is a service account file with mode 0600:
+3. Register the public key, save the statement that `register` prints, and run
+   it only if registration succeeds. In this example, `datum.json` is a service
+   account file with mode 0600:
 
    ```sh
    ./pg-connect-helper register --project my-project --name db1 \
        --credentials-file "$HOME/datum.json" \
-       --public-key "$PUBLIC_KEY" --dns-name db1 |
-       podman exec -i db1 psql -U postgres -v ON_ERROR_STOP=1
+       --public-key "$PUBLIC_KEY" --dns-name db1 > db1-settings.sql &&
+       podman exec -i db1 psql -U postgres -v ON_ERROR_STOP=1 < db1-settings.sql
    ```
+
+   `db1-settings.sql` holds no secrets.
 
    If the network has no Connect gateway, add
    `--gateway connect-gw --create-gateway --timeout 15m`.
