@@ -303,9 +303,11 @@ generation. The install script revokes public access to every function but `pg_c
 ### SQL setup
 
 If none of `pg_connect.authority`, `vpc`, `key_file`, `grant_file` and
-`policy_file` is set, the setup comes from SQL. The worker connects to the
-database that `pg_connect.database` names, `postgres` by default, and reads two
-tables of the extension, `pgconnect.settings` and `pgconnect.peers`. It sends the
+`policy_file` is set, the setup comes from SQL. The worker holds no database
+connection. To read the setup, it starts a short-lived reader worker that
+connects to the database that `pg_connect.database` names, `postgres` by default,
+reads two tables of the extension, `pgconnect.settings` and `pgconnect.peers`,
+passes them back through a shared-memory queue, and exits. The worker sends the
 gateway as `authority` and `vpc`, the device key as `key`, and the peers as
 `policy-text`. All other settings still come from `postgresql.conf`.
 
@@ -322,6 +324,15 @@ gateway as `authority` and `vpc`, the device key as `key`, and the peers as
   is refused after a change or `DROP EXTENSION pg_connect`.
 - `pg_connect_allow()` hands out each loopback address automatically only once.
 - `DROP EXTENSION` stops the tunnel.
+- The reader needs a free `max_worker_processes` slot for the moment it runs.
+- `CREATE`, `ALTER` and `DROP DATABASE` of any database also wake the worker.
+  `DROP DATABASE` and `CREATE DATABASE ... TEMPLATE` work on the setup database.
+- A missing database stops the tunnel with the status `no_database`. The worker
+  reads again when a database is created or renamed, an extension changes, or the
+  server reloads its configuration.
+- Any other failed read is logged, keeps the setup already read, and is tried
+  again after 1 second, doubling up to 30. With no setup read yet, the status is
+  `read_failed`.
 
 ## 7. OAuth verification
 
