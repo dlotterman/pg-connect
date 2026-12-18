@@ -8,6 +8,7 @@ package splice
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"net"
@@ -27,7 +28,7 @@ type SYN interface {
 	Local() netip.AddrPort
 	Remote() netip.AddrPort
 	Reject()
-	Accept(netstack.Keepalive) (net.Conn, error)
+	Accept(ka netstack.Keepalive, handshake time.Duration) (net.Conn, error)
 }
 
 type Options struct {
@@ -63,6 +64,7 @@ type Manager struct {
 	accepted, refusedPolicy, dialFail atomic.Uint64
 	bytesToBackend, bytesToPeer       atomic.Uint64
 	closedReload, closedAddr          atomic.Uint64
+	handshakeTimeouts                 atomic.Uint64
 
 	logRefused, logDial throttle
 }
@@ -96,6 +98,7 @@ type Stats struct {
 	BytesToBackend, BytesToPeer        uint64
 	ClosedByReload, ClosedByAddrChange uint64
 	PolicyGeneration, PolicyRules      uint64
+	HandshakeTimeouts                  uint64 // not in the status packet; for logs and tests
 }
 
 func (m *Manager) Stats() Stats {
@@ -108,6 +111,7 @@ func (m *Manager) Stats() Stats {
 	t := m.o.Policy.Table()
 	st.Accepted = m.accepted.Load()
 	st.RefusedPolicy = m.refusedPolicy.Load()
+	st.HandshakeTimeouts = m.handshakeTimeouts.Load()
 	st.RefusedGlobal = m.o.Limiter.Refused(admission.RefusedGlobal)
 	st.RefusedPerPeer = m.o.Limiter.Refused(admission.RefusedRule)
 	st.RefusedPending = m.o.Limiter.Refused(admission.RefusedPending)
@@ -336,12 +340,21 @@ func (m *Manager) HandleSYN(s SYN) {
 	}
 	defer m.remove(ss)
 
-	c, err := s.Accept(m.keepalive())
+	// The peer's handshake gets the setup timeout too: a peer that sent one SYN
+	// must not hold a session slot and a PostgreSQL backend for minutes.
+	c, err := s.Accept(m.keepalive(), time.Duration(m.setupTimeout.Load()))
 	if err != nil {
 		if Exhausted(err) {
 			m.bo.Failed()
 		}
 		_ = b.Close()
+		if errors.Is(err, netstack.ErrHandshakeTimeout) {
+			m.handshakeTimeouts.Add(1)
+			if ok, n := m.logRefused.allow(); ok {
+				m.o.Log.Warn("peer did not complete the handshake in time", "peer", peer, "suppressed", n)
+			}
+			return
+		}
 		m.o.Log.Error("accept failed", "peer", peer, "err", err)
 		return
 	}

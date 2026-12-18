@@ -165,7 +165,7 @@ The [file checks](#checks-at-every-helper-start) run later.
 | `max_connections` | `64` | 1-1024 | Live |
 | `max_pending` | `16` | 1-1024 | Live |
 | `max_connections_per_peer` | `8` | 1-1024 per matching policy rule | Live |
-| `setup_timeout_ms` | `10000` | 1-120000 ms | Live |
+| `setup_timeout_ms` | `10000` | 1-120000 ms; bounds the backend dial and the peer's handshake | Live |
 | `drain_timeout_ms` | `10000` | 1-120000 ms | Live |
 | `keepalive_ms` | `5000` | 1000-120000 ms | Live |
 | `oauth_issuer` | `''` | `https://...`, no query/fragment/userinfo | New helper |
