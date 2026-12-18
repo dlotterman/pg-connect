@@ -155,6 +155,7 @@ Each step is one pull request that leaves the extension working:
      `pg_connect.database`, a missing database is a status rather than a worker that
      restarts every second, and no reading error can reach the supervisor.
 3. `pg_connect.autostart` and `pg_connect.instance`, the TLS check, and `register` output as SQL.
+   - Step 3a: `pg_connect.autostart` and `pg_connect.instance`. Built; see below.
 4. The guides, with SQL as the main path.
 
 ## Built in step 2
@@ -178,8 +179,6 @@ Each step is one pull request that leaves the extension working:
 - The flags that tell the worker about a change follow savepoints: a rolled-back
   `pg_connect_start()` doesn't unpark, and a rolled-back `pg_connect_stop()` doesn't
   cancel an earlier start.
-- Until step 3, `pg_connect_start()` is remembered with no timeline or instance: a
-  promoted standby or a restored copy starts the tunnel, and takes over the session.
 
 ## Built in step 2b
 
@@ -204,6 +203,29 @@ Each step is one pull request that leaves the extension working:
   read is tried again after 1 second, doubling up to 30.
 - A reader is short-lived and needs a `max_worker_processes` slot. While
   it runs, `DROP DATABASE` waits for it, as for any session.
+
+## Built in step 3a
+
+- `pg_connect_start()` stores the timeline (`GetWALInsertionTimeLine()`),
+  `pg_connect.instance` and a boot value in three new columns of
+  `pgconnect.settings`. The reader sends them, and this server's timeline, to the
+  worker, which decides.
+- Every test reads what the setup itself recorded. A first version also let any
+  `pg_connect_start()` since the server started count, from a counter in shared
+  memory. That let one setup authorize another: a setup database saved under
+  another name and renamed back after a start in a new one started by itself on the
+  wrong server (*measured* in a review, local test provider, PostgreSQL 19).
+- With `off`, the boot value decides: a random 64-bit number that shared memory gets
+  each time it is set up, so a restart and a crash restart both change it.
+- The worker formats a held reason into a static buffer. It asks every 200 ms while
+  the tunnel is idle, and an allocation each time would grow the worker's memory for
+  as long as a copy stays held.
+- Both settings apply on reload. The status `held` names the timelines or the
+  instance values, and the log says it once per reason.
+- Archive recovery with nothing to restore ends on a new timeline, as a
+  point-in-time restore does: the tunnel was held, and `pg_connect_start()` moved
+  it (*measured*, local test provider, PostgreSQL 15-19). A failover was not tested
+  with a real standby; it changes the timeline the same way.
 
 ## Not in this design
 

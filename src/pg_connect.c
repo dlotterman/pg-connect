@@ -62,6 +62,14 @@ PGDLLEXPORT void pg_connect_main(Datum arg);
 /* GUCs. Strings default to "" and are validated by validate_config(). */
 static bool enabled = true;
 char *pgc_database = NULL;
+char *pgc_instance = NULL;
+/* pg_connect.autostart: when the SQL setup's tunnel starts by itself. */
+enum { AUTOSTART_SAME_SERVER, AUTOSTART_ALWAYS, AUTOSTART_OFF };
+static int autostart = AUTOSTART_SAME_SERVER;
+static const struct config_enum_entry autostart_options[] = {
+    {"same_server", AUTOSTART_SAME_SERVER, false}, {"always", AUTOSTART_ALWAYS, false},
+    {"off", AUTOSTART_OFF, false}, {NULL, 0, false}
+};
 static char *helper_path = NULL;
 static char *authority = NULL;
 static char *endpoint = NULL;
@@ -110,6 +118,8 @@ typedef struct StatusSnapshot
     /* SQL setup changes and pg_connect_start() calls since server start. */
     uint64 changes;
     uint64 starts;
+    /* Random, and new each time shared memory is set up, as after a crash. Never 0. */
+    uint64 boot;
     Latch *latch;               /* the supervisor's, while it runs */
 } StatusSnapshot;
 static StatusSnapshot *snapshot = NULL;
@@ -148,6 +158,9 @@ snapshot_startup(void)
     {
         memset(snapshot, 0, sizeof(StatusSnapshot));
         SpinLockInit(&snapshot->mutex);
+        while (snapshot->boot == 0)
+            if (!pg_strong_random(&snapshot->boot, sizeof(snapshot->boot)))
+                elog(FATAL, "pg_connect could not generate a random number");
     }
     LWLockRelease(AddinShmemInitLock);
 }
@@ -179,6 +192,12 @@ pgc_preloaded(void)
     return snapshot != NULL;
 }
 
+uint64
+pgc_boot(void)
+{
+    return snapshot != NULL ? snapshot->boot : 0;
+}
+
 void
 pgc_wake_supervisor(bool start)
 {
@@ -206,6 +225,21 @@ set_phase(const char *mode, const char *phase, const char *detail)
     strlcpy(snapshot->phase, phase, sizeof(snapshot->phase));
     strlcpy(snapshot->detail, detail ? detail : "", sizeof(snapshot->detail));
     SpinLockRelease(&snapshot->mutex);
+}
+
+/* set_phase() with a formatted detail, without allocating: the supervisor runs for months. */
+static void
+set_phasef(const char *mode, const char *phase, const char *format, ...) pg_attribute_printf(3, 4);
+static void
+set_phasef(const char *mode, const char *phase, const char *format, ...)
+{
+    char detail[sizeof(((StatusSnapshot *) NULL)->detail)];
+    va_list args;
+
+    va_start(args, format);
+    vsnprintf(detail, sizeof(detail), format, args);
+    va_end(args);
+    set_phase(mode, phase, detail);
 }
 
 PG_FUNCTION_INFO_V1(pg_connect_status);
@@ -471,6 +505,15 @@ validate_issuer(const char *v)
     return NULL;
 }
 
+/* Letters, digits and . _ : - only, so that the value reads plainly in the status and log. */
+static const char *
+validate_instance(const char *v)
+{
+    if (strlen(v) > 63 || strspn(v, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._:-") != strlen(v))
+        return "Use up to 63 letters, digits, dots, underscores, colons or hyphens.";
+    return NULL;
+}
+
 static const char *
 validate_audience(const char *v)
 {
@@ -510,6 +553,7 @@ DEFINE_CHECK_HOOK(check_path, validate_path)
 DEFINE_CHECK_HOOK(check_address, validate_address)
 DEFINE_CHECK_HOOK(check_token, validate_token)
 DEFINE_CHECK_HOOK(check_vpc, validate_vpc)
+DEFINE_CHECK_HOOK(check_instance, validate_instance)
 DEFINE_CHECK_HOOK(check_issuer, validate_issuer)
 DEFINE_CHECK_HOOK(check_audience, validate_audience)
 DEFINE_CHECK_HOOK(check_claim, validate_claim)
@@ -975,7 +1019,7 @@ check_data_file(const char *event, const char *name, const char *path, bool priv
         elog(LOG, "pg_connect lifecycle event=%s generation=%lld reason=bad_file file=%s; the file must be an absolute regular file (no symlink) owned by the postgres OS user, under 64 KiB%s",
              event, (long long) generation, name, private_mode ? ", mode 0600" : "");
         if (strcmp(event, "start_refused") == 0)
-            set_phase(current_mode(), "refused", psprintf("pg_connect.%s is not usable; see the server log", name));
+            set_phasef(current_mode(), "refused", "pg_connect.%s is not usable; see the server log", name);
         return false;
     }
     return true;
@@ -1030,7 +1074,7 @@ check_helper_executable(void)
     if (problem == NULL)
         return true;
     elog(LOG, "pg_connect lifecycle event=start_refused generation=%lld reason=%s; %s", (long long) generation, reason, problem);
-    set_phase(current_mode(), "refused", psprintf("%s: %s", pgc_helper_path(), problem));
+    set_phasef(current_mode(), "refused", "%s: %s", pgc_helper_path(), problem);
     return false;
 }
 
@@ -1332,6 +1376,71 @@ fail:
 
 /* ---- SQL setup (sql mode) --------------------------------------------- */
 
+/*
+ * The detail for idle_reason() when it has to be formatted. A static buffer, because the
+ * supervisor asks every 200 ms for as long as the tunnel stays idle.
+ */
+static char idle_detail[512];
+
+/*
+ * "held" when pg_connect.autostart keeps a started tunnel from starting by itself on
+ * this server, with *detail saying why; NULL when it may start. Connect gives the
+ * session to the newest client with the key, so a restored copy that started by
+ * itself would take the tunnel from the server it was copied from.
+ *
+ * Each test reads what pg_connect_start() recorded in this setup, so that starting one
+ * setup never lets another start, such as a saved database renamed into its place.
+ */
+static const char *
+held_reason(const char **detail)
+{
+    if (autostart == AUTOSTART_ALWAYS)
+        return NULL;
+    if (autostart == AUTOSTART_OFF)
+    {
+        if (sql_setup.started_boot != 0 && sql_setup.started_boot == pgc_boot())
+            return NULL;
+        *detail = "pg_connect.autostart is off. Run pg_connect_start() after each server start.";
+        return "held";
+    }
+    if (pgc_instance[0] != '\0')
+    {
+        if (strcmp(sql_setup.started_instance, pgc_instance) == 0)
+            return NULL;
+        snprintf(idle_detail, sizeof(idle_detail),
+                 "pg_connect_start() last ran with pg_connect.instance '%s', and this server has '%s'. "
+                 "Run pg_connect_start() to move the tunnel to this server.",
+                 sql_setup.started_instance, pgc_instance);
+        *detail = idle_detail;
+        return "held";
+    }
+    if (sql_setup.started_timeline != 0 && sql_setup.started_timeline == sql_setup.timeline)
+        return NULL;
+    snprintf(idle_detail, sizeof(idle_detail),
+             "pg_connect_start() last ran on timeline %u, and this server is on timeline %u, "
+             "as after a promotion or a restore. Run pg_connect_start() to move the tunnel to this server.",
+             sql_setup.started_timeline, sql_setup.timeline);
+    *detail = idle_detail;
+    return "held";
+}
+
+/* Show why the tunnel is idle, and log it once when the tunnel is held. */
+static void
+show_idle(const char *idle, const char *detail)
+{
+    static char logged[512];
+
+    if (strcmp(idle, "held") != 0)
+        logged[0] = '\0';
+    else if (strcmp(logged, detail) != 0)
+    {
+        strlcpy(logged, detail, sizeof(logged));
+        ereport(LOG, (errmsg("pg_connect lifecycle event=held autostart=%s", autostart_options[autostart].name),
+                      errdetail("%s", detail)));
+    }
+    set_phase("sql", idle, detail);
+}
+
 /* NULL when a helper should run; otherwise the phase, with *detail saying why. */
 static const char *
 idle_reason(const char **detail)
@@ -1348,7 +1457,8 @@ idle_reason(const char **detail)
     }
     if (!sql_setup.installed)
     {
-        *detail = psprintf("Run CREATE EXTENSION pg_connect in database \"%s\".", pgc_database);
+        snprintf(idle_detail, sizeof(idle_detail), "Run CREATE EXTENSION pg_connect in database \"%s\".", pgc_database);
+        *detail = idle_detail;
         return "not_installed";
     }
     if (sql_setup.private_key[0] == '\0')
@@ -1366,7 +1476,7 @@ idle_reason(const char **detail)
         *detail = "Run pg_connect_start().";
         return "stopped";
     }
-    return NULL;
+    return held_reason(detail);
 }
 
 static void
@@ -1376,7 +1486,7 @@ forget_sql_setup(void)
         MemoryContextDelete(sql_context);
     sql_context = NULL;
     memset(&sql_setup, 0, sizeof(sql_setup));
-    sql_setup.authority = sql_setup.vpc = sql_setup.private_key = sql_setup.policy = "";
+    sql_setup.authority = sql_setup.vpc = sql_setup.private_key = sql_setup.policy = sql_setup.started_instance = "";
     sql_loaded = false;
 }
 
@@ -1542,9 +1652,12 @@ collect_reader(void)
     }
     else
     {
+        char code[32];
+
+        snprintf(code, sizeof(code), "SQLSTATE %s", unpack_sql_state(shared->sqlerrcode));
         snprintf(sql_problem_detail, sizeof(sql_problem_detail), "Could not read the setup from database \"%s\": %s",
                  pgc_database, shared->sqlerrcode == 0 ? "the reader stopped; see the server log" :
-                 shared->message[0] != '\0' ? shared->message : psprintf("SQLSTATE %s", unpack_sql_state(shared->sqlerrcode)));
+                 shared->message[0] != '\0' ? shared->message : code);
         outcome = READ_FAILED;
     }
     end_reader();
@@ -1569,7 +1682,7 @@ apply_settings(bool unpark)
             stop_helper_with(false);
         }
         parked = false;
-        set_phase("sql", idle, detail);
+        show_idle(idle, detail);
         return;
     }
     if (helper > 0)
@@ -1622,6 +1735,10 @@ _PG_init(void)
                              NULL, &enabled, true, PGC_POSTMASTER, GUC_SUPERUSER_ONLY, NULL, NULL, NULL);
     DefineCustomStringVariable("pg_connect.database", "Database whose pg_connect tables hold the SQL setup.",
                                NULL, &pgc_database, "postgres", PGC_POSTMASTER, GUC_SUPERUSER_ONLY, NULL, NULL, NULL);
+    DefineCustomEnumVariable("pg_connect.autostart", "When the tunnel set up with SQL starts by itself: same_server, always or off.",
+                             NULL, &autostart, AUTOSTART_SAME_SERVER, autostart_options, PGC_SIGHUP, GUC_SUPERUSER_ONLY, NULL, NULL, NULL);
+    DefineCustomStringVariable("pg_connect.instance", "Names this server for pg_connect.autostart = same_server; empty means the timeline decides.",
+                               NULL, &pgc_instance, "", PGC_SIGHUP, GUC_SUPERUSER_ONLY, check_instance, NULL, NULL);
     DefineCustomStringVariable("pg_connect.helper_path", "Absolute administrator-installed pg-connect-helper executable; empty means pg-connect-helper next to postgres.",
                                NULL, &helper_path, "", PGC_POSTMASTER, GUC_SUPERUSER_ONLY, check_path, NULL, NULL);
     DefineCustomStringVariable("pg_connect.authority", "Provider :authority (host[:port]) of the Datum Connect gateway.",
@@ -1718,7 +1835,7 @@ pg_connect_main(Datum arg)
     MemoryContextSwitchTo(TopMemoryContext);
     initStringInfo(&config_sent);
     memset(&sql_setup, 0, sizeof(sql_setup));
-    sql_setup.authority = sql_setup.vpc = sql_setup.private_key = sql_setup.policy = "";
+    sql_setup.authority = sql_setup.vpc = sql_setup.private_key = sql_setup.policy = sql_setup.started_instance = "";
     publish_readiness(false);
     pqsignal(SIGTERM, handle_signal);
     pqsignal(SIGINT, handle_signal);
@@ -1900,9 +2017,11 @@ pg_connect_main(Datum arg)
                 if (monotonic_ms_or_fatal() - started >= 60000)
                     delay = 1;
                 next_start = monotonic_ms_or_fatal() + (int64) delay * 1000;
-                set_phase(current_mode(), "retrying", WIFEXITED(status) ?
-                          psprintf("The helper exited with code %d (%s); see the server log.", WEXITSTATUS(status), exit_meaning(WEXITSTATUS(status))) :
-                          "The helper stopped; see the server log.");
+                if (WIFEXITED(status))
+                    set_phasef(current_mode(), "retrying", "The helper exited with code %d (%s); see the server log.",
+                               WEXITSTATUS(status), exit_meaning(WEXITSTATUS(status)));
+                else
+                    set_phase(current_mode(), "retrying", "The helper stopped; see the server log.");
                 elog(LOG, "pg_connect retry in %u seconds", delay);
                 delay = Min(delay * 2, 30);
             }
@@ -1924,7 +2043,7 @@ pg_connect_main(Datum arg)
             const char *idle = idle_reason(&detail);
 
             if (idle != NULL)
-                set_phase("sql", idle, detail);
+                show_idle(idle, detail);
             else
             {
                 start_helper();
