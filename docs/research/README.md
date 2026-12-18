@@ -23,6 +23,8 @@ These notes record findings from building pg-connect. The
   files or restarts, with the tests behind its key storage.
 - [Run from SQL without a superuser](sql-admin.md): the 0.3.0 design for a delegated
   administrator role and registration from SQL.
+- [FreeBSD and Alpine Linux](platforms.md): a first check on another kernel, C
+  library and compiler, with the local test provider, from December 18, 2026.
 
 The live test scripts that produced these results are in
 [`test/live/`](../../test/live/). They need a Datum project you own.

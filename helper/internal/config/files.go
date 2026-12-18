@@ -31,7 +31,8 @@ func ReadFile(path string, secret bool) ([]byte, error) {
 	// O_NONBLOCK so that a FIFO cannot hang the open; it is refused below.
 	fd, err := syscall.Open(path, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
 	if err != nil {
-		if errors.Is(err, syscall.ELOOP) {
+		// Linux reports a symlink refused by O_NOFOLLOW as ELOOP, FreeBSD as EMLINK.
+		if errors.Is(err, syscall.ELOOP) || errors.Is(err, syscall.EMLINK) {
 			return nil, fmt.Errorf("%s: is a symlink (O_NOFOLLOW)", path)
 		}
 		return nil, fmt.Errorf("%s: %w", path, pathErr(err))

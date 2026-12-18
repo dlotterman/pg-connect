@@ -80,6 +80,7 @@ high-availability support.
 | Release tarball on a cloud VM | PostgreSQL 18 on Debian 12 with no public address, set up with SQL, with Compute clients in three regions, against Datum Connect on 2026-12-18 |
 | Full path over Datum Connect | PostgreSQL 18 on Linux, with a setup in `postgresql.conf`, against the production service on 2026-12-16 |
 | Container image | Builds and starts on PostgreSQL 15 to 19; full path on PostgreSQL 18 and 19 with a local test provider |
+| FreeBSD and Alpine Linux | FreeBSD 15.2 and Alpine 3.23 (musl) on amd64 with PostgreSQL 18: build, regression test, and the full path with a local test provider. Not yet against Datum Connect. See [the results](docs/research/platforms.md) |
 | Login with a Datum identity (OAuth) | PostgreSQL 18, for labs only until Datum offers a [per-database audience](docs/authentication.md#datum-identity-login-with-oauth-postgresql-18-lab-only) |
 
 ## Quick start

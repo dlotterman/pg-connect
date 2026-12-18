@@ -22,6 +22,9 @@ extension and the helper are versioned separately.
   `pg-connect-helper register`.
 - Guides for letting a role that isn't a superuser run the tunnel with
   `GRANT EXECUTE`.
+- FreeBSD build instructions, and the loopback aliases FreeBSD needs for the
+  helper's source addresses. When a source address isn't local, the helper's
+  `backend dial failed` log line says how to add it.
 
 ### Changed
 
@@ -34,6 +37,15 @@ extension and the helper are versioned separately.
 - `register` applies the helper's checks to the authority and gVPC in a binding.
 - The upgrade guide uses `ALTER EXTENSION pg_connect UPDATE` without a version, and
   `test/ci/check_versions.py` fails on a guide that names another version.
+- The worker sends each settings message with `MSG_EOR`, and refuses one longer
+  than the socket carries whole (64 KiB by default on FreeBSD) instead of sending
+  part of it. A reload that is too long leaves the running helper as it was.
+
+### Fixed
+
+- The extension and the helper build on FreeBSD.
+- On FreeBSD, settings messages that queued up before the helper read them
+  arrived as one, and the helper refused that reload.
 
 ## [0.2.0] - 2026-12-18
 

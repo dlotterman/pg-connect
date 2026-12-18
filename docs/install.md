@@ -21,8 +21,10 @@ On the build machine:
 
 On the database server:
 
-- Linux. The helper connects to PostgreSQL from `127.0.1.x` source addresses,
-  which Linux routes to loopback by default. Other platforms aren't tested.
+- Linux or FreeBSD. The helper connects to PostgreSQL from `127.0.1.x` source
+  addresses. Linux routes them to loopback by default. On FreeBSD,
+  [add them to `lo0`](#add-loopback-addresses-on-freebsd). Other platforms aren't
+  tested.
 - A system CA bundle (for example, the `ca-certificates` package). The helper
   checks the Connect gateway's public TLS certificate against it.
 - Outbound UDP 443 (HTTP/3) or TCP 443 (HTTP/2) to the Connect gateway. The
@@ -31,7 +33,9 @@ On the database server:
   addresses.
 
 The worker is tested on PostgreSQL 15 to 19. The full path over Datum Connect is
-tested on PostgreSQL 18.
+tested on PostgreSQL 18. FreeBSD 15.2 and Alpine Linux 3.23 are tested on
+PostgreSQL 18 with a local test provider only; see
+[the results](research/platforms.md).
 
 ## Install a release
 
@@ -75,6 +79,50 @@ directory:
 ```sh
 make PG_CONFIG=/usr/lib/postgresql/18/bin/pg_config with_llvm=no DESTDIR=/tmp/pg-connect-stage install
 ```
+
+### Build on FreeBSD
+
+Install PostgreSQL and GNU Make, and build with `gmake`:
+
+```sh
+pkg install postgresql18-server postgresql18-client gmake
+gmake PG_CONFIG=/usr/local/bin/pg_config with_llvm=no HELPER_BUILD=no
+gmake PG_CONFIG=/usr/local/bin/pg_config with_llvm=no HELPER_BUILD=no \
+    HELPER=/path/to/pg-connect-helper install
+```
+
+The tested helper was built on Linux for FreeBSD. From the `helper` directory:
+
+```sh
+GOOS=freebsd GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -o pg-connect-helper ./cmd/pg-connect-helper
+```
+
+### Add loopback addresses on FreeBSD
+
+FreeBSD has only `127.0.0.1` on the loopback interface. Add every source address
+the helper connects from: each `source` in your policy, and each address that
+`pg_connect_allow()` picks from the automatic range, which starts at
+`127.0.1.17`. Without them, the helper logs `backend dial failed` with
+`can't assign requested address`.
+
+1. Add the addresses at boot. This example adds `127.0.1.17` to `127.0.1.24`;
+   cover as many addresses as you have peers:
+
+    ```sh
+    sysrc ifconfig_lo0_aliases="inet 127.0.1.17-24/32"
+    ```
+
+2. Add them now:
+
+    ```sh
+    service netif restart lo0
+    ```
+
+3. Check that they're there:
+
+    ```sh
+    ifconfig lo0
+    ```
 
 ## Where the files go
 

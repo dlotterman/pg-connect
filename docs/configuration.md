@@ -40,6 +40,9 @@ SELECT pg_connect_start();
 SELECT * FROM pg_connect_status();
 ```
 
+On FreeBSD, each address that `pg_connect_allow()` returns must be on the loopback
+interface; see [Add loopback addresses on FreeBSD](install.md#add-loopback-addresses-on-freebsd).
+
 Each change takes effect when its transaction commits. Rolling back to a savepoint
 undoes the changes made after it. You can't run `PREPARE TRANSACTION` in a
 transaction that changed the setup, including one that ran

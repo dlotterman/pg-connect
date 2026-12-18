@@ -62,7 +62,7 @@ func supMain(args []string) int {
 	if !raw && len(cmdline) > 1 {
 		msg := config.Encode(cmdline[2:])
 		configure = func() {
-			if err := unix.Send(cfds[0], msg, unix.MSG_NOSIGNAL); err != nil {
+			if err := unix.Send(cfds[0], msg, unix.MSG_NOSIGNAL|unix.MSG_EOR); err != nil {
 				fmt.Fprintln(os.Stderr, "send configuration:", err)
 			}
 		}

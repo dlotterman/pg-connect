@@ -78,9 +78,27 @@ type env struct {
 
 const defaultPolicy = "fd20:0:ff:a::/64 127.0.1.17\nfd20:0:ff:b::/64 127.0.1.18\n"
 
+// requireSources skips the test where the policies' source addresses aren't
+// local: Linux routes all of 127.0.0.0/8 to the loopback interface, FreeBSD
+// has only the addresses configured on lo0.
+func requireSources(t *testing.T) {
+	t.Helper()
+	for _, a := range []string{"127.0.1.17", "127.0.1.18", "127.0.1.50", "127.0.1.99"} {
+		l, err := net.Listen("tcp", a+":0")
+		if errors.Is(err, syscall.EADDRNOTAVAIL) {
+			t.Skipf("%s is not a local address: ifconfig lo0 alias %s/32", a, a)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		l.Close()
+	}
+}
+
 // newEnv starts a loopback backend that echoes, and a Manager serving svcAddr.
 func newEnv(t *testing.T, lim admission.Limits, setup time.Duration) *env {
 	t.Helper()
+	requireSources(t)
 	e := &env{t: t, backends: make(chan net.Conn, 64)}
 	var err error
 	e.backend, err = net.Listen("tcp", "127.0.0.1:0")

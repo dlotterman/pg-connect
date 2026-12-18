@@ -36,6 +36,7 @@
 #include <sys/stat.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
+#include <netinet/in.h>
 #include <arpa/inet.h>
 #include <time.h>
 #include "parent_death.h"
@@ -44,11 +45,16 @@
 #if defined(__linux__)
 #include <sys/xattr.h>
 #endif
+#if defined(__FreeBSD__)
+#include <sys/sysctl.h>
+#endif
 #include <sys/wait.h>
 #include <unistd.h>
 
 #define LAUNCH_NAME "pgc-supervised-v2"
 #define CONFIG_HEADER "PGCC0001"
+/* The helper refuses longer configuration messages (contract section 1). */
+#define CONFIG_MAX_BYTES (128 * 1024)
 #define PGCS_LENGTH 232
 #define PGCS_WORDS 28
 #define STALE_MS 3000
@@ -1222,15 +1228,45 @@ build_config(StringInfo message)
     return fixed;
 }
 
-/* Never blocks. A message is queued whole or not at all. */
+/*
+ * The longest message the configuration socket carries whole. FreeBSD splits a
+ * SOCK_SEQPACKET message longer than net.local.seqpacket.maxseqpacket (64 KiB by
+ * default), and the helper would read the first part as the whole message.
+ */
+static size_t
+config_limit(void)
+{
+#if defined(__FreeBSD__)
+    unsigned long max;
+    size_t len = sizeof(max);
+
+    if (sysctlbyname("net.local.seqpacket.maxseqpacket", &max, &len, NULL, 0) == 0 &&
+        max < CONFIG_MAX_BYTES)
+        return max;
+#endif
+    return CONFIG_MAX_BYTES;
+}
+
+/* Never blocks. A message is queued whole or not at all. MSG_EOR ends the record:
+ * without it FreeBSD joins messages that wait in the queue. */
 static bool
 send_config(int fd)
 {
     ssize_t n;
+    size_t limit = config_limit();
 
+    if ((size_t) config_sent.len > limit)
+    {
+        elog(WARNING, "pg_connect settings are %d bytes, more than the %zu bytes the helper's configuration socket carries; remove peer rules",
+             config_sent.len, limit);
+        errno = EMSGSIZE;
+        return false;
+    }
     do
-        n = send(fd, config_sent.data, config_sent.len, MSG_DONTWAIT | MSG_NOSIGNAL);
+        n = send(fd, config_sent.data, config_sent.len, MSG_DONTWAIT | MSG_NOSIGNAL | MSG_EOR);
     while (n < 0 && errno == EINTR);
+    if (n >= 0 && n != config_sent.len)
+        errno = EMSGSIZE;
     if (n != config_sent.len)
         return false;
     drain_limit_ms = Max(drain_limit_ms, drain_timeout_ms);
@@ -1283,6 +1319,9 @@ reconfigure_helper(void)
     }
     else if (send_config(helper_config))
         elog(LOG, "pg_connect lifecycle event=reload_forwarded generation=%lld pid=%d", (long long) generation, (int) helper);
+    else if (errno == EMSGSIZE)
+        elog(WARNING, "pg_connect lifecycle event=reload_refused generation=%lld reason=too_large; the helper keeps its settings",
+             (long long) generation);
     else if (errno != EPIPE && errno != ECONNRESET && errno != ECONNREFUSED)
     {
         /* A full queue: the helper no longer reads its settings. */
