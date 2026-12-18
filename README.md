@@ -23,13 +23,17 @@ Connector, like any other device that joins a gVPC from outside the platform. Se
 
 - **Managed by PostgreSQL.** A background worker starts, monitors, and stops the
   tunnel with the server. There is no separate service to deploy.
+- **Set up from SQL.** The device key, the gateway, and the admitted peers live in
+  the database. After you preload the library, setup and changes need no file on
+  the server and no restart.
 - **Unprivileged.** The tunnel and its TCP/IP stack run in userspace, as the
   PostgreSQL OS user. They need no root access, TUN device, or kernel routes.
-- **Access control by network address.** A policy file decides which source
-  prefixes can connect, and maps each one to a loopback address that
-  `pg_hba.conf` can match.
+- **Access control by network address.** You admit source prefixes with
+  `pg_connect_allow()`, and each one gets a loopback address that `pg_hba.conf`
+  can match.
 - **Standard PostgreSQL security.** TLS runs end to end between the client and
-  PostgreSQL, which still handles login and permissions.
+  PostgreSQL, which still handles login and permissions. pg-connect refuses
+  sessions that don't start TLS.
 - **Observable from SQL.** SQL functions report readiness, tunnel health, and
   traffic.
 
@@ -72,26 +76,28 @@ high-availability support.
 | Area | Tested with |
 | --- | --- |
 | Extension and worker | PostgreSQL 15 to 19 on Linux amd64 |
-| Full path over Datum Connect | PostgreSQL 18 on Linux, against the production service on 2026-12-16 |
+| SQL setup | PostgreSQL 15 to 19 with a test helper, and the full path on PostgreSQL 18 with a local test provider. Ran against Datum Connect on PostgreSQL 18 on 2026-12-17, before the reader worker, `pg_connect.autostart`, and the TLS check were added |
+| Full path over Datum Connect | PostgreSQL 18 on Linux, with a setup in `postgresql.conf`, against the production service on 2026-12-16 |
 | Container image | Builds and starts on PostgreSQL 15 to 19; full path on PostgreSQL 18 and 19 with a local test provider |
 | Login with a Datum identity (OAuth) | PostgreSQL 18, for labs only until Datum offers a [per-database audience](docs/authentication.md#datum-identity-login-with-oauth-postgresql-18-lab-only) |
 
 ## Quick start
 
-These steps install pg-connect on an existing PostgreSQL 18 server. To start from
-the official PostgreSQL container image instead, see
+These steps install pg-connect on an existing PostgreSQL 18 server and set it up
+with SQL. To start from the official PostgreSQL container image instead, see
 [Run in a container](docs/container.md).
 
 ### Before you begin
 
 You need the following:
 
-- PostgreSQL 15 or later with its server headers, and [TLS turned on](docs/first-connection.md#3-give-postgresql-a-tls-certificate).
+- PostgreSQL 15 or later with its server headers, and [TLS turned on](docs/first-connection.md#4-give-postgresql-a-tls-certificate).
 - A C compiler, Make, and Go 1.27.4 or later.
 - A Datum project with Connect enabled, and a
   [Connect gateway](docs/first-connection.md#1-what-you-need-in-datum) for its network.
 - A [Datum credential](docs/configuration.md#datum-credentials) for the project: a
-  service account file or an access token. Only registration uses it.
+  service account file or an access token. Only registration uses it, and it can
+  stay on your workstation.
 
 For the full list, see [Installation](docs/install.md#prerequisites).
 
@@ -105,75 +111,93 @@ make PG_CONFIG=/usr/lib/postgresql/18/bin/pg_config with_llvm=no
 sudo make PG_CONFIG=/usr/lib/postgresql/18/bin/pg_config with_llvm=no install
 ```
 
-### 2. Register the database
+### 2. Preload the library
 
-As the PostgreSQL OS user, run `register` once. In this example, `datum.json` is a
-service account file with mode 0600:
+Add this line to `postgresql.conf`, appending to any existing list, and restart
+PostgreSQL:
 
-```sh
-/usr/lib/postgresql/18/bin/pg-connect-helper register --project my-project --name db1 \
-    --credentials-file /var/lib/postgresql/datum.json \
-    --key-file /var/lib/postgresql/pg-connect.key \
-    --conf-out /etc/postgresql/pg-connect.conf --dns-name db1
+```conf
+shared_preload_libraries = 'pg_connect'
 ```
 
-The command creates the device key, writes the connection settings to
-`pg-connect.conf`, and publishes `db1.datum.internal` in the network's private
-DNS. It then prints the device's address and the network's routes. Delete
-`datum.json` from the server afterwards, because the running database doesn't use
-it. To keep the credential off the server entirely, see
-[Register from another machine](docs/configuration.md#register-from-another-machine).
+The rest of the setup is SQL.
 
-### 3. Admit peers
+### 3. Create the device key
 
-Each line of the policy file maps a source prefix to a loopback address. To admit
-the whole network, use the first route that `register` printed:
+As a superuser, run the following in the `postgres` database:
 
-```sh
-echo 'fd12:3456:789a::/48 127.0.1.17' | sudo -u postgres tee /etc/postgresql/pg-connect.policy
+```sql
+CREATE EXTENSION pg_connect;
+SELECT pg_connect_public_key();
 ```
 
-In `pg_hba.conf`, before any broader rule, require TLS and a password for that
-address:
+The private key stays in the database, and only a superuser can read it.
+
+### 4. Register the database
+
+On any Linux machine with the helper and your Datum credential, register the public
+key. In this example, `datum.json` is a service account file with mode 0600:
+
+```sh
+pg-connect-helper register --project my-project --name db1 \
+    --credentials-file "$HOME/datum.json" \
+    --public-key PUBLIC_KEY --dns-name db1
+```
+
+The command creates the device in Datum, publishes `db1.datum.internal` in the
+network's private DNS, and prints a `pg_connect_configure()` statement. Its last line
+on stderr gives the device's address and the network's routes.
+
+### 5. Admit peers
+
+Run the statement that `register` printed. Then admit the network's prefix, which
+is the first route that `register` printed:
+
+```sql
+SELECT pg_connect_configure(authority => 'GATEWAY', vpc => 'NAMESPACE/NETWORK');
+SELECT pg_connect_allow('fd12:3456:789a::/48');   -- returns 127.0.1.17
+```
+
+Note the address that `pg_connect_allow()` returns. Sessions from those peers come
+from that loopback address. Peers that match the same prefix share one
+`pg_hba.conf` identity and one limit of 8 sessions (`max_connections_per_peer`).
+After you know your peers' addresses,
+[narrow the prefixes](docs/first-connection.md#5-admit-peers).
+
+### 6. Allow the peers in pg_hba.conf
+
+Before you start the tunnel, decide which logins the peers get. Otherwise, the
+server's existing rules for loopback addresses apply to them. If you can edit
+`pg_hba.conf`, give the address its own rule, before any broader one:
 
 ```conf
 hostssl all all 127.0.1.17/32 scram-sha-256
 host    all all 127.0.1.0/24  reject
 ```
 
-Peers that match the same policy line share one `pg_hba.conf` identity and one
-limit of 8 sessions (`max_connections_per_peer`). After you know your peers'
-addresses, [narrow the policy](docs/first-connection.md#4-admit-peers-in-the-policy-file).
-
-### 4. Turn on the worker
-
-Add these settings to `postgresql.conf`, and then restart PostgreSQL:
-
-```conf
-shared_preload_libraries = 'pg_connect'   # append to any existing list
-include '/etc/postgresql/pg-connect.conf'
-pg_connect.enabled = on
-pg_connect.helper_path = '/usr/lib/postgresql/18/bin/pg-connect-helper'
-pg_connect.policy_file = '/etc/postgresql/pg-connect.policy'
-```
-
-### 5. Check the tunnel
-
-The worker starts from `postgresql.conf`. The extension adds the SQL functions
-that report on it. As a superuser, create the extension in the database that you
-use for monitoring:
+Then reload the configuration:
 
 ```sql
-CREATE EXTENSION pg_connect;
+SELECT pg_reload_conf();
+```
+
+### 7. Start the tunnel and check it
+
+Start the tunnel, and check that it's up:
+
+```sql
+SELECT pg_connect_start();
+SELECT * FROM pg_connect_status();
 SELECT coalesce(pg_connect_ready() AND NOT stale AND listener_bound
                 AND state IN ('up', 'fallback'), false) AS tunnel_healthy
 FROM pg_connect_stats();
 ```
 
 When `tunnel_healthy` is `t`, the database is on the network. If it stays `f`,
-see [Troubleshooting](docs/first-connection.md#9-troubleshooting).
+the `detail` column of `pg_connect_status()` says why; see
+[Troubleshooting](docs/first-connection.md#10-troubleshooting).
 
-### 6. Connect
+### 8. Connect
 
 From a workload on the same network, use any PostgreSQL client:
 
@@ -215,9 +239,10 @@ The worker launches a helper process, which uses connect-go to open a tunnel to 
 Connect gateway. The tunnel carries IP packets over HTTP/3 or HTTP/2 (MASQUE
 CONNECT-IP, [RFC 9484](https://datatracker.ietf.org/doc/rfc9484/)). The helper
 runs a userspace TCP/IP stack on the device's IPv6 address. When a peer
-connects, the helper checks its source address against the policy before it
-answers. For an admitted peer, the helper opens a loopback connection to
-PostgreSQL from the address that the policy names.
+connects, the helper checks its source address against the admitted prefixes before
+it answers. For an admitted peer, the helper opens a loopback connection to
+PostgreSQL from the prefix's loopback address, and checks that the session starts
+TLS.
 
 Admission and login are separate checks: the helper decides who can reach
 PostgreSQL, and PostgreSQL decides who can log in.
@@ -231,9 +256,9 @@ boundaries.
 | [Installation](docs/install.md) | Build, install, upgrade, and uninstall |
 | [Run in a container](docs/container.md) | Build an image from the official PostgreSQL image, and run it |
 | [First connection](docs/first-connection.md) | Go from a Datum project to a working `psql` session |
-| [Configuration](docs/configuration.md) | Every setting and `register` option |
+| [Configuration](docs/configuration.md) | The SQL functions, every setting, and every `register` option |
 | [Authentication](docs/authentication.md) | Set login rules for each peer, with SCRAM or a Datum identity |
-| [Operations](docs/operations.md) | Monitor, change the policy, rotate keys, and cut off a peer |
+| [Operations](docs/operations.md) | Monitor, change the admitted peers, rotate keys, and cut off a peer |
 | [Architecture](docs/architecture.md) | Processes, data path, credentials, and trust boundaries |
 
 The [documentation index](docs/README.md) also lists the helper contract and the
@@ -244,7 +269,7 @@ research notes.
 - [Meet me in the Galactic VPC](https://www.datum.net/blog/galactic-vpc-backbone):
   what a gVPC is, and the ways to connect to one.
 - [It's not magic, it's just IPv6](https://www.datum.net/blog/ipv6-datum-compute):
-  how Datum assigns the addresses that you use in the policy file.
+  how Datum assigns the addresses that you admit with `pg_connect_allow()`.
 - [gVPC addressing](https://www.datum.net/docs/galactic-vpc/networks/addressing)
   and [private DNS](https://www.datum.net/docs/domain-dns/private-dns): reference
   for network prefixes and `datum.internal` names.
