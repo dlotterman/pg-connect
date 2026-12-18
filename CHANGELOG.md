@@ -72,6 +72,11 @@ extension and the helper are versioned separately.
 - **Breaking:** `register` calls the Datum API itself and no longer needs
   `datumctl`. Pass `--credentials-file` (a service account) or `--token-file`. The
   `--datumctl` option is removed. The helper gains no new Go modules.
+- The README, the guides and the container guide set up the tunnel with SQL. The
+  only line pg-connect needs in `postgresql.conf` is `shared_preload_libraries`,
+  and the container needs no key or policy file. The setup in `postgresql.conf` is
+  described as the alternative, and [Installation](docs/install.md) shows how to
+  move from it.
 - The README and guides explain that pg-connect is built on connect-go and how it
   relates to Datum Connect, Connectors, gVPC, and Galactic. They link to Datum's
   documentation, source code, and blog posts.

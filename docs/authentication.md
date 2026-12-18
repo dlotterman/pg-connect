@@ -4,8 +4,9 @@
 
 A peer passes two separate checks:
 
-1. **Admission.** The helper admits the peer only if its source address matches
-   a rule in the policy file. It then connects to PostgreSQL from that rule's
+1. **Admission.** The helper admits the peer only if its source address is in a
+   prefix admitted with `pg_connect_allow()`, or a rule of the policy file in a
+   setup in `postgresql.conf`. It then connects to PostgreSQL from that prefix's
    loopback address.
 2. **Login.** PostgreSQL authenticates the user as usual, with
    `pg_hba.conf` matching on that loopback address.
@@ -15,25 +16,23 @@ a Datum identity over OAuth.
 
 ## Passwords with SCRAM, per peer
 
-Give each group of peers its own loopback source in the policy file:
+Give each group of peers its own prefix. Each gets its own loopback address:
 
-```text
-# Compute workload "reports" in one region
-fd12:3456:789a::7:0:0/96  127.0.1.17
-# a joined admin machine
-fd12:3456:789a::3:0:1/128 127.0.1.20
-# everything else on the network
-fd12:3456:789a::/48       127.0.1.18
+```sql
+SELECT pg_connect_allow('fd12:3456:789a::7:0:0/96');    -- Compute workload "reports": 127.0.1.17
+SELECT pg_connect_allow('fd12:3456:789a::/48');         -- everything else: 127.0.1.18
+SELECT pg_connect_allow('fd12:3456:789a::3:0:1/128');   -- a joined admin machine: 127.0.1.19
 ```
 
-Then write `pg_hba.conf` rules for those sources, before any broader `host`
-rules:
+The addresses come from `127.0.1.17` upward, in the order you admit prefixes, and
+`pg_connect_peers()` lists them. Then write `pg_hba.conf` rules for those addresses,
+before any broader `host` rules:
 
 ```conf
 # TYPE  DATABASE  USER     ADDRESS         METHOD
 hostssl reports   reporter 127.0.1.17/32   scram-sha-256
-hostssl all       admin    127.0.1.20/32   scram-sha-256
 hostssl app       app      127.0.1.18/32   scram-sha-256
+hostssl all       admin    127.0.1.19/32   scram-sha-256
 host    all       all      127.0.1.0/24    reject
 ```
 
@@ -44,18 +43,21 @@ host    all       all      127.0.1.0/24    reject
 - Clients should use `sslmode=verify-full`, and can add
   `channel_binding=require` to tie SCRAM to the TLS session. The tests use
   both.
-- Do not map a peer to `127.0.0.1`. The policy refuses it, so local
-  connections stay distinct from tunnelled ones.
+- pg-connect never uses `127.0.0.1`, so local connections stay distinct from
+  tunnelled ones.
+- If you can't edit `pg_hba.conf`, the server's general `host` rules apply to the
+  loopback addresses. A SQL setup refuses sessions that don't start TLS, so a
+  general `host` rule still gets only encrypted sessions through the tunnel.
 
-A loopback source tells PostgreSQL which policy rule admitted a connection.
-It names one device only if the rule covers one device: an instance's `/96`, or
-a joined device's `/128`. [First connection](first-connection.md#4-admit-peers-in-the-policy-file)
-explains which source addresses peers use.
+A loopback address tells PostgreSQL which prefix admitted a connection. It names
+one device only if the prefix covers one device: an instance's `/96`, or a joined
+device's `/128`. [First connection](first-connection.md#5-admit-peers) explains
+which source addresses peers use.
 
-After you change the policy, run `SELECT pg_reload_conf()`. Sessions whose peer
-now maps to a different source are reset, so they log in again under the new
-rules. A peer matches its longest prefix, so to shut a peer out, no rule may
-cover it: see [cut off a peer](operations.md#cut-off-a-peer).
+When you change the admitted prefixes, sessions whose peer now maps to a different
+address are reset, so they log in again under the new rules. A peer matches its
+longest prefix, so to shut a peer out, no prefix may cover it: see
+[cut off a peer](operations.md#cut-off-a-peer).
 
 ## Datum identity login with OAuth (PostgreSQL 18+, lab only)
 
