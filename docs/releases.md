@@ -34,7 +34,7 @@ glibc or another architecture, [build from source](install.md).
    checksum:
 
    ```sh
-   version=0.1.2 pg=18
+   version=0.2.0 pg=18
    name=pg-connect-$version-pg$pg-linux-amd64
    url=https://github.com/dlotterman/pg-connect/releases/download/v$version
    curl -fLO "$url/$name.tar.gz" -fLO "$url/SHA256SUMS"
@@ -96,7 +96,7 @@ helper.
 3. Tag the merge commit, and push the tag:
 
    ```sh
-   git tag -a v0.1.2 -m "pg-connect 0.1.2" && git push origin v0.1.2
+   git tag -a v0.2.0 -m "pg-connect 0.2.0" && git push origin v0.2.0
    ```
 
    The workflow stops if the tag, the version, and the changelog disagree.
