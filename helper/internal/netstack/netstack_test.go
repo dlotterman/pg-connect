@@ -84,7 +84,7 @@ func TestSYNHandlerAcceptAndKeepalive(t *testing.T) {
 	sa, ca := netip.MustParseAddr("fd00:0:1::1"), netip.MustParseAddr("fd20:0:ff:a::1")
 	srv, cli := pairStacks(t, sa, ca)
 	srv.SetSYNHandler(8, func(s *SYN) {
-		c, err := s.Accept(Keepalive{Idle: 5 * time.Second, Interval: 5 * time.Second, Count: 3})
+		c, err := s.Accept(Keepalive{Idle: 5 * time.Second, Interval: 5 * time.Second, Count: 3}, 0)
 		if err != nil {
 			t.Error(err)
 			return
@@ -121,7 +121,7 @@ func TestVanishedPeerEndsConnection(t *testing.T) {
 			ended := make(chan time.Duration, 1)
 			var cutAt atomic.Int64
 			srv.SetSYNHandler(8, func(s *SYN) {
-				c, err := s.Accept(ka)
+				c, err := s.Accept(ka, 0)
 				if err != nil {
 					t.Error(err)
 					return
@@ -177,7 +177,7 @@ func TestAddressChangeKeepsHandler(t *testing.T) {
 	srv, cli := pairStacks(t, a1, ca)
 	var accepted atomic.Int32
 	srv.SetSYNHandler(8, func(s *SYN) {
-		c, err := s.Accept(Keepalive{})
+		c, err := s.Accept(Keepalive{}, 0)
 		if err != nil {
 			return
 		}
@@ -229,7 +229,7 @@ func TestAbortSendsRST(t *testing.T) {
 	sa, ca := netip.MustParseAddr("fd00:0:1::1"), netip.MustParseAddr("fd20:0:ff:a::1")
 	srv, cli := pairStacks(t, sa, ca)
 	srv.SetSYNHandler(8, func(s *SYN) {
-		c, err := s.Accept(Keepalive{})
+		c, err := s.Accept(Keepalive{}, 0)
 		if err != nil {
 			return
 		}
@@ -258,7 +258,7 @@ func TestCloseInterruptsHandshake(t *testing.T) {
 	accepted := make(chan error, 1)
 	srv.SetSYNHandler(1, func(s *SYN) {
 		cut.Store(true)
-		c, err := s.Accept(Keepalive{})
+		c, err := s.Accept(Keepalive{}, 0)
 		if c != nil {
 			c.Close()
 		}

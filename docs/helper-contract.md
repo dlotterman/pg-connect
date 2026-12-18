@@ -85,7 +85,7 @@ descriptor numbers is on the command line, where other users can read it.
 | `max-connections` | `pg_connect.max_connections` | 64 | Yes | Global open sessions |
 | `max-pending` | `pg_connect.max_pending` | 16 | Yes | Backend dials in progress |
 | `max-connections-per-peer` | `pg_connect.max_connections_per_peer` | 8 | Yes | Per policy rule |
-| `setup-timeout-ms` | `pg_connect.setup_timeout_ms` | 10000 | Yes | Backend dial deadline |
+| `setup-timeout-ms` | `pg_connect.setup_timeout_ms` | 10000 | Yes | Backend dial and peer handshake deadline |
 | `drain-timeout-ms` | `pg_connect.drain_timeout_ms` | 10000 | Yes | SIGTERM drain |
 | `oauth-issuer` | `pg_connect.oauth_issuer` | `''` | | See section 7 |
 | `oauth-audience` | `pg_connect.oauth_audience` | `''` | | Required with an issuer |
@@ -261,7 +261,9 @@ before closing the device.
 
 - The backend is dialed **before** the peer's handshake completes, so a dead
   backend also gives the peer an RST. A SYN can wait up to
-  `setup_timeout_ms`.
+  `setup_timeout_ms` for the dial. The peer then has another
+  `setup_timeout_ms` to complete its handshake; if it doesn't, the helper
+  resets the connection and closes the backend connection.
 - When one side finishes sending, the helper forwards the TCP half-close
   and keeps copying the reply. A failed half-close ends both sides so the
   reverse copy cannot get stuck waiting for a reply.
