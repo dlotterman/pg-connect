@@ -23,6 +23,11 @@ first. Then run the format, vet, and race checks from the repository root.
 helper/scripts/test.sh
 ```
 
+On FreeBSD, the `splice` tests connect from `127.0.1.17`, `127.0.1.18`,
+`127.0.1.50` and `127.0.1.99`, and skip unless those addresses are on `lo0`. For
+the steps used to check FreeBSD and Alpine Linux, see
+[FreeBSD and Alpine Linux](../docs/research/platforms.md#how-to-repeat-it).
+
 ## What CI runs
 
 On each pull request and each push to `main`, GitHub Actions runs the quick checks,

@@ -47,7 +47,11 @@ The worker sends every setting over fd 4, a `SOCK_SEQPACKET` socket. Nothing but
 descriptor numbers is on the command line, where other users can read it.
 
 - A message is the 8-byte ASCII header `PGCC0001`, then NUL-terminated strings:
-  name, value, name, value. It is at most 128 KiB.
+  name, value, name, value. It is at most 128 KiB, and at most
+  `net.local.seqpacket.maxseqpacket` bytes (64 KiB by default) on FreeBSD, which
+  splits longer messages. The worker refuses to send a longer message.
+- The worker sends each message with `MSG_EOR`. FreeBSD keeps the boundary between
+  queued messages only when the sender marks it.
 - Each message carries the whole configuration. Settings with an empty value are
   left out, which means the default.
 - The worker queues the first message before it forks. If none arrives within 5

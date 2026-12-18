@@ -126,17 +126,14 @@ func TestChannel(t *testing.T) {
 	}
 	send := func(b []byte) {
 		t.Helper()
-		if err := unix.Send(w, b, 0); err != nil {
+		// As the worker does: without MSG_EOR, FreeBSD joins queued messages.
+		if err := unix.Send(w, b, unix.MSG_EOR); err != nil {
 			t.Fatal(err)
 		}
 	}
 	send(Encode(base()))
 	if c, err := ch.Receive(time.Second); err != nil || c.MaxConnections != 64 {
 		t.Fatalf("%v %+v", err, c)
-	}
-	send(make([]byte, MaxConfigMessage+1))
-	if _, err := ch.Receive(time.Second); !errors.Is(err, ErrInvalid) {
-		t.Fatalf("oversized: %v", err)
 	}
 
 	bad := make(chan error, 1)
@@ -155,5 +152,26 @@ func TestChannel(t *testing.T) {
 	}
 	if _, err := ch.Receive(0); err != io.EOF {
 		t.Fatalf("after close: %v", err)
+	}
+}
+
+func TestChannelOversized(t *testing.T) {
+	w, fd := channelPair(t, unix.SOCK_SEQPACKET)
+	ch, err := TakeChannel(fd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := make([]byte, MaxConfigMessage+1)
+	n, err := unix.SendmsgN(w, b, nil, nil, unix.MSG_DONTWAIT|unix.MSG_EOR)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != len(b) {
+		// FreeBSD sends at most net.local.seqpacket.maxseqpacket (64 KiB by
+		// default) bytes as one message; the worker refuses longer settings.
+		t.Skipf("the socket took %d of %d bytes", n, len(b))
+	}
+	if _, err := ch.Receive(time.Second); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("oversized: %v", err)
 	}
 }

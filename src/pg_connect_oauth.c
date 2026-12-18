@@ -345,6 +345,25 @@ safe_reason(const char *reason)
 
 /* ---- The exchange ---------------------------------------------------------- */
 
+/* The user of the process at the other end of a connected Unix socket. */
+static bool
+peer_uid(int fd, uid_t *uid)
+{
+#if defined(SO_PEERCRED)
+    struct ucred cred;
+    socklen_t len = sizeof(cred);
+
+    if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &len) != 0)
+        return false;
+    *uid = cred.uid;
+    return true;
+#else
+    gid_t gid;
+
+    return getpeereid(fd, uid, &gid) == 0;
+#endif
+}
+
 /*
  * One request/reply. Returns 1 when the helper answered (reply in *r), 0 when the
  * exchange failed (a LOG line says why). Never blocks past the deadline.
@@ -357,8 +376,7 @@ exchange(const ValidatorConfig *cfg, const char *request, size_t reqlen, char *r
     int64 deadline = now_ms() + cfg->timeout_ms;
     int fd, rc;
     size_t sent = 0, got = 0;
-    struct ucred cred;
-    socklen_t credlen = sizeof(cred);
+    uid_t peer;
 
     memset(&addr, 0, sizeof(addr));
     addr.sun_family = AF_UNIX;
@@ -392,7 +410,7 @@ exchange(const ValidatorConfig *cfg, const char *request, size_t reqlen, char *r
         return 0;
     }
     /* Only talk to a helper running as the server's own user. */
-    if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &credlen) != 0 || cred.uid != geteuid())
+    if (!peer_uid(fd, &peer) || peer != geteuid())
     {
         elog(LOG, "pg_connect_oauth: the socket %s is not owned by the server's user; refusing to send a token (failing closed)", cfg->socket);
         close(fd);

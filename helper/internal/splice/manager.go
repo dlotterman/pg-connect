@@ -9,12 +9,14 @@ package splice
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
 	"net/netip"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"pg-connect/helper/internal/admission"
@@ -325,7 +327,14 @@ func (m *Manager) HandleSYN(s SYN) {
 	if err != nil {
 		m.dialFail.Add(1)
 		if ok, n := m.logDial.allow(); ok {
-			m.o.Log.Error("backend dial failed", "peer", peer, "source", rule.Source, "err", err, "suppressed", n)
+			args := []any{"peer", peer, "source", rule.Source, "err", err, "suppressed", n}
+			if errors.Is(err, syscall.EADDRNOTAVAIL) {
+				// Linux routes all of 127.0.0.0/8 to the loopback interface; FreeBSD and
+				// others have only the addresses configured on it.
+				args = append(args, "hint", fmt.Sprintf("the source address isn't on a local interface: "+
+					"add it to the loopback interface, for example ifconfig lo0 alias %s/32 on FreeBSD", rule.Source))
+			}
+			m.o.Log.Error("backend dial failed", args...)
 		}
 		s.Reject()
 		return
