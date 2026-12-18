@@ -26,7 +26,7 @@ const usage = `usage:
                                             settings over descriptor 4)
   pg-connect-helper run --authority H[:P] --vpc NS/NAME --policy FILE
         (--key-file FILE | --grant-file FILE) [--endpoint H:P] [--server-name NAME] [--ca-file FILE]
-        [--backend 127.0.0.1:5432] [--listen-port 5432] [--http auto|h3|h2]
+        [--backend 127.0.0.1:5432] [--listen-port 5432] [--http auto|h3|h2] [--require-tls off|on]
         [--max-connections 64] [--max-pending 16] [--max-connections-per-peer 8]
         [--setup-timeout-ms 10000] [--drain-timeout-ms 10000] [--keepalive-ms 5000]
         [--oauth-issuer URL --oauth-audience AUD --oauth-socket PATH
@@ -38,12 +38,13 @@ const usage = `usage:
   pg-connect-helper keygen --key-file FILE|-
                                            (create the device key and print its public half;
                                             with -, print the private key first and store nothing)
-  pg-connect-helper register --project P --name NAME --key-file FILE [--public-key HEX]
+  pg-connect-helper register --project P --name NAME (--key-file FILE [--public-key HEX] | --public-key HEX)
         (--credentials-file FILE | --token-file FILE|-) [--api-url URL]
         [--gateway G [--create-gateway]] [--network default] [--namespace default]
         [--conf-out FILE] [--dns-name NAME] [--timeout 5m]
                                            (one-time enrollment with the Datum API: key, Connector,
-                                            binding; prints the pg_connect settings)
+                                            binding; prints the pg_connect settings, or with
+                                            --public-key alone the pg_connect_configure() statement)
   pg-connect-helper unregister --project P --name NAME (--credentials-file FILE | --token-file FILE|-)
         [--api-url URL] [--namespace default] [--timeout 2m]
                                            (delete the Connector, binding and DNS name that register made)

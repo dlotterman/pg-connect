@@ -299,6 +299,18 @@ func TestRegisterFlags(t *testing.T) {
 	if register([]string{"--project", "p", "--name", "n", "--key-file", "/a'b"}, &out, &errb) != exitConfig {
 		t.Fatal("quoted --key-file accepted")
 	}
+	pub := strings.Repeat("ab", 32)
+	errb.Reset()
+	if register([]string{"--project", "p", "--name", "n", "--public-key", pub, "--conf-out", "/tmp/x.conf"}, &out, &errb) != exitConfig ||
+		!strings.Contains(errb.String(), "--conf-out needs --key-file") {
+		t.Fatalf("--conf-out without --key-file accepted: %s", errb.String())
+	}
+	// --public-key alone passes the flag checks and stops at the missing credential.
+	errb.Reset()
+	if register([]string{"--project", "p", "--name", "n", "--public-key", pub}, &out, &errb) != exitConfig ||
+		!strings.Contains(errb.String(), "give one Datum credential") {
+		t.Fatalf("--public-key without --key-file: %s", errb.String())
+	}
 }
 
 func zone(name, network, domain string) map[string]any {

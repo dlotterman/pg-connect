@@ -69,7 +69,9 @@ CREATE TABLE pgconnect.settings (
     -- Where and in which server boot pg_connect_start() last ran, for pg_connect.autostart.
     started_timeline bigint,
     started_instance text,
-    started_boot bigint
+    started_boot bigint,
+    -- Refuse a peer whose session doesn't start with TLS.
+    require_tls boolean NOT NULL DEFAULT true
 );
 CREATE TABLE pgconnect.peers (
     prefix cidr NOT NULL,
@@ -88,11 +90,12 @@ LANGUAGE C VOLATILE PARALLEL UNSAFE;
 COMMENT ON FUNCTION pg_connect_public_key() IS
   'Public key of this server''s device key, as hex; creates the key on first use. Register it with Datum Connect';
 
-CREATE FUNCTION pg_connect_configure(authority text, vpc text) RETURNS void
+CREATE FUNCTION pg_connect_configure(authority text DEFAULT NULL, vpc text DEFAULT NULL,
+                                     require_tls boolean DEFAULT NULL) RETURNS void
 AS 'MODULE_PATHNAME', 'pg_connect_configure'
 LANGUAGE C VOLATILE PARALLEL UNSAFE;
-COMMENT ON FUNCTION pg_connect_configure(text, text) IS
-  'Set the gateway authority (host[:port]) and the gVPC (namespace/name) that registration printed';
+COMMENT ON FUNCTION pg_connect_configure(text, text, boolean) IS
+  'Set the gateway authority (host[:port]) and the gVPC (namespace/name) that registration printed, and whether peers must use TLS; NULL keeps a value';
 
 CREATE FUNCTION pg_connect_allow(prefix cidr, source inet DEFAULT NULL) RETURNS inet
 AS 'MODULE_PATHNAME', 'pg_connect_allow'
@@ -134,6 +137,6 @@ LANGUAGE C VOLATILE PARALLEL SAFE;
 COMMENT ON FUNCTION pg_connect_status() IS
   'What the supervisor is doing: mode files or sql, state, and why';
 
-REVOKE ALL ON FUNCTION pg_connect_public_key(), pg_connect_configure(text, text), pg_connect_allow(cidr, inet),
+REVOKE ALL ON FUNCTION pg_connect_public_key(), pg_connect_configure(text, text, boolean), pg_connect_allow(cidr, inet),
     pg_connect_deny(cidr), pg_connect_peers(), pg_connect_start(), pg_connect_stop(),
     pg_connect_rotate_key(boolean), pg_connect_status() FROM PUBLIC;

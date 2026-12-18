@@ -77,7 +77,7 @@ func serve(args []string, supervised bool) int {
 	}
 
 	// Files: every guard runs here, before S.
-	pol, err := policy.Load(cfg.ReadPolicy)
+	pol, err := policy.Load(cfg.ReadPolicy, cfg.RequireTLS)
 	if err != nil {
 		return fail("policy", err)
 	}

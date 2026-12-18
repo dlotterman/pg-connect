@@ -67,7 +67,7 @@
 enum
 {
     SET_AUTHORITY, SET_VPC, SET_STARTED, SET_PRIVATE, SET_PUBLIC, SET_NEXT_PRIVATE, SET_NEXT_PUBLIC, SET_NEXT_SOURCE,
-    SET_STARTED_TIMELINE, SET_STARTED_INSTANCE, SET_STARTED_BOOT,
+    SET_STARTED_TIMELINE, SET_STARTED_INSTANCE, SET_STARTED_BOOT, SET_REQUIRE_TLS,
     SET_COLUMNS
 };
 enum { PEER_PREFIX, PEER_SOURCE, PEER_COLUMNS };
@@ -307,6 +307,8 @@ load_settings_at(Relation rel, Settings *s, Snapshot snapshot)
         s->nulls[i] = true;
     s->values[SET_STARTED] = BoolGetDatum(false);
     s->nulls[SET_STARTED] = false;
+    s->values[SET_REQUIRE_TLS] = BoolGetDatum(true);
+    s->nulls[SET_REQUIRE_TLS] = false;
     begin_scan_at(&scan, rel, snapshot);
     tuple = systable_getnext(scan.scan);
     if (tuple != NULL)
@@ -509,22 +511,30 @@ PG_FUNCTION_INFO_V1(pg_connect_configure);
 Datum
 pg_connect_configure(PG_FUNCTION_ARGS)
 {
-    char *authority = PG_ARGISNULL(0) ? "" : text_to_cstring(PG_GETARG_TEXT_PP(0));
-    char *vpc = PG_ARGISNULL(1) ? "" : text_to_cstring(PG_GETARG_TEXT_PP(1));
+    char *authority = PG_ARGISNULL(0) ? NULL : text_to_cstring(PG_GETARG_TEXT_PP(0));
+    char *vpc = PG_ARGISNULL(1) ? NULL : text_to_cstring(PG_GETARG_TEXT_PP(1));
     const char *detail;
     Relation rel;
     Settings s;
 
-    if (authority[0] == '\0' || vpc[0] == '\0')
-        ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE), errmsg("authority and vpc are required")));
-    if ((detail = pgc_validate_authority(authority)) != NULL)
+    /* A NULL argument keeps the stored value. */
+    if ((authority != NULL && authority[0] == '\0') || (vpc != NULL && vpc[0] == '\0'))
+        ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE), errmsg("authority and vpc can't be empty")));
+    if (authority != NULL && (detail = pgc_validate_authority(authority)) != NULL)
         ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE), errmsg("invalid authority \"%s\"", authority), errdetail("%s", detail)));
-    if ((detail = pgc_validate_vpc(vpc)) != NULL)
+    if (vpc != NULL && (detail = pgc_validate_vpc(vpc)) != NULL)
         ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE), errmsg("invalid vpc \"%s\"", vpc), errdetail("%s", detail)));
     rel = begin_change("pg_connect_configure()");
     load_settings(rel, &s);
-    set_text(&s, SET_AUTHORITY, authority);
-    set_text(&s, SET_VPC, vpc);
+    if (authority != NULL)
+        set_text(&s, SET_AUTHORITY, authority);
+    if (vpc != NULL)
+        set_text(&s, SET_VPC, vpc);
+    if (s.nulls[SET_AUTHORITY] || s.nulls[SET_VPC])
+        ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE), errmsg("authority and vpc are required"),
+                        errhint("Pass the values that registration printed.")));
+    if (!PG_ARGISNULL(2))
+        s.values[SET_REQUIRE_TLS] = BoolGetDatum(PG_GETARG_BOOL(2));
     store_settings(rel, &s);
     end_change(rel);
     PG_RETURN_VOID();
@@ -838,6 +848,7 @@ pgc_sql_read(PgcSqlConfig *config)
         config->started_timeline = s.nulls[SET_STARTED_TIMELINE] ? 0 : (uint32) DatumGetInt64(s.values[SET_STARTED_TIMELINE]);
         config->started_boot = s.nulls[SET_STARTED_BOOT] ? 0 : (uint64) DatumGetInt64(s.values[SET_STARTED_BOOT]);
         config->timeline = GetWALInsertionTimeLine();
+        config->require_tls = DatumGetBool(s.values[SET_REQUIRE_TLS]);
         MemoryContextSwitchTo(previous);
     }
     done = missing || missing_peers || (settings != NULL && peers != NULL);
@@ -854,7 +865,7 @@ pgc_sql_read(PgcSqlConfig *config)
 
 /*
  * The reader's result, one message: 'B' when a table is locked (read again later), or
- * 'S' followed by the installed and started flags and eight strings, each ending in
+ * 'S' followed by the installed, started and require_tls flags and eight strings, each ending in
  * NUL: authority, vpc, key, policy, the instance, timeline and boot where
  * pg_connect_start() last ran, and the current timeline. The private key passes only through this queue, never the log.
  */
@@ -920,6 +931,7 @@ pg_connect_reader_main(Datum arg)
         appendStringInfoChar(&message, 'S');
         appendStringInfoChar(&message, config.installed ? 1 : 0);
         appendStringInfoChar(&message, config.started ? 1 : 0);
+        appendStringInfoChar(&message, config.require_tls ? 1 : 0);
         appendBinaryStringInfo(&message, config.authority, strlen(config.authority) + 1);
         appendBinaryStringInfo(&message, config.vpc, strlen(config.vpc) + 1);
         appendBinaryStringInfo(&message, config.private_key, strlen(config.private_key) + 1);
@@ -963,12 +975,13 @@ pgc_sql_parse(const char *data, Size length, PgcSqlConfig *config)
 
     if (length == 1 && data[0] == 'B')
         return 0;
-    if (length < 3 || data[0] != 'S')
+    if (length < 4 || data[0] != 'S')
         return -1;
     memset(config, 0, sizeof(*config));
     config->installed = data[1] != 0;
     config->started = data[2] != 0;
-    data += 3;
+    config->require_tls = data[3] != 0;
+    data += 4;
     if ((config->authority = next_string(&data, end)) == NULL ||
         (config->vpc = next_string(&data, end)) == NULL ||
         (config->private_key = next_string(&data, end)) == NULL ||

@@ -906,6 +906,9 @@ def t_sql_setup(ctx):
     assert re.fullmatch('[0-9a-f]{64}', pub) and c.sql('SELECT pg_connect_public_key()') == pub
     sql_error(c, "SELECT pg_connect_configure('gw example', 'ns/vpc')", 'invalid authority')
     sql_error(c, "SELECT pg_connect_configure('gw.example:443', 'vpc')", 'invalid vpc')
+    sql_error(c, "SELECT pg_connect_configure('', 'ns/vpc')", "can't be empty")
+    sql_error(c, 'SELECT pg_connect_configure(require_tls => false)', 'authority and vpc are required')
+    sql_error(c, "SELECT pg_connect_configure('gw.example:443')", 'authority and vpc are required')
     c.sql("SELECT pg_connect_configure('gw.example:443', 'ns/vpc')")
     assert c.sql("SELECT pg_connect_allow('fd20::/64')") == '127.0.1.17'
     assert c.sql("SELECT pg_connect_allow('fd21::/64', '127.0.1.40')") == '127.0.1.40'
@@ -929,7 +932,21 @@ def t_sql_setup(ctx):
     for rule in ('fd20::/64 127.0.1.17', 'fd21::/64 127.0.1.40', 'fd22::/64 127.0.1.41'):
         assert rule in text, (rule, text)
     assert not any(x.startswith(('policy=', 'key-file=')) for x in settings), settings
+    assert settings[-1] == 'require-tls=on', 'the TLS check is on by default'
     pid = c.helper_pids()[0]
+
+    # The TLS check changes on the running helper; NULL arguments keep the gateway.
+    c.sql('SELECT pg_connect_configure(require_tls => false)')
+    wait_until(lambda: c.updates() == 1, 5, 'live update for require_tls')
+    sent = c.hup_out.read_text().splitlines()
+    assert sent[-1] == 'SET require-tls=off' and 'SET authority=gw.example:443' in sent, sent
+    c.sql("SELECT pg_connect_configure(vpc => 'ns/vpc')")
+    time.sleep(1)
+    assert c.updates() == 1, 'an unchanged setup sends nothing'
+    c.sql('SELECT pg_connect_configure(require_tls => true)')
+    wait_until(lambda: c.updates() == 2, 5, 'live update back to require_tls')
+    assert c.hup_out.read_text().splitlines()[-1] == 'SET require-tls=on' and c.helper_pids() == [pid]
+    c.hup_out.unlink()
 
     # Peers change while sessions stay open; a rolled-back change sends nothing.
     assert c.sql("SELECT pg_connect_allow('fd24::/64')") == '127.0.1.42'

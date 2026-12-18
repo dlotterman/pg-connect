@@ -17,6 +17,7 @@ typedef struct PgcSqlConfig
     uint32 started_timeline;    /* the timeline it ran on; 0 if unknown */
     uint64 started_boot;        /* pgc_boot() where it ran; 0 if unknown */
     uint32 timeline;            /* this server's timeline */
+    bool require_tls;           /* refuse a peer whose session doesn't start with TLS */
 } PgcSqlConfig;
 
 /*

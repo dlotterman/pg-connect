@@ -18,18 +18,19 @@ func TestParseDefaultsAndValues(t *testing.T) {
 	if c.Backend.String() != "127.0.0.1:5432" || c.ListenPort != 5432 || c.HTTP != "auto" ||
 		c.MaxConnections != 64 || c.MaxPending != 16 || c.MaxPerPeer != 8 ||
 		c.SetupTimeout != 10*time.Second || c.DrainTimeout != 10*time.Second || c.Keepalive != 5*time.Second ||
-		c.Endpoint != "" || c.CAFile != "" {
+		c.Endpoint != "" || c.CAFile != "" || c.RequireTLS {
 		t.Fatalf("defaults: %+v", c)
 	}
 	c, err = Parse(base("--endpoint", "10.1.2.3:4433", "--ca-file", "/etc/ca", "--backend", "127.0.0.2:6000",
 		"--listen-port", "15432", "--http", "h2", "--max-connections", "10", "--max-pending", "3",
-		"--max-connections-per-peer", "2", "--setup-timeout-ms", "500", "--drain-timeout-ms", "0", "--keepalive-ms", "2000"))
+		"--max-connections-per-peer", "2", "--setup-timeout-ms", "500", "--drain-timeout-ms", "0", "--keepalive-ms", "2000",
+		"--require-tls", "on"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if c.Backend.String() != "127.0.0.2:6000" || c.ListenPort != 15432 || c.HTTP != "h2" || c.MaxConnections != 10 ||
 		c.MaxPending != 3 || c.MaxPerPeer != 2 || c.SetupTimeout != 500*time.Millisecond || c.DrainTimeout != 0 ||
-		c.Keepalive != 2*time.Second || c.Endpoint != "10.1.2.3:4433" || c.CAFile != "/etc/ca" {
+		c.Keepalive != 2*time.Second || c.Endpoint != "10.1.2.3:4433" || c.CAFile != "/etc/ca" || !c.RequireTLS {
 		t.Fatalf("values: %+v", c)
 	}
 }
@@ -63,6 +64,7 @@ func TestParseRejects(t *testing.T) {
 		"setup huge":        base("--setup-timeout-ms", "120001"),
 		"keepalive too low": base("--keepalive-ms", "999"),
 		"http value":        base("--http", "h4"),
+		"require-tls value": base("--require-tls", "true"),
 		"status-fd":         base("--status-fd", "3"),
 		"no credential":     {"--authority", "a", "--vpc", "n/v", "--policy", "/p"},
 		"no authority":      {"--vpc", "n/v", "--policy", "/p", "--key-file", "/k"},

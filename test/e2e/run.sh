@@ -161,6 +161,28 @@ sql "select pg_connect_start()" >/dev/null
 check "ready with the key from SQL" wait_ready
 check "status: sql/ready" '[ "$(st)" = sql/ready ]'
 check "peer A reaches the database over a dck1 key" '[ "$(tpsql 6432 "select inet_client_addr()")" = "127.0.1.17" ]'
+# The TLS check, against real libpq: opts replace the TLS options of tpsql. A refused
+# psql exits non-zero, so grep reads its output, not a pipe (pipefail).
+cpsql() { podman exec -e PGPASSWORD=e2e -e PGCONNECT_TIMEOUT=10 $PG psql -X -qAt \
+  "host=db.test hostaddr=127.0.0.1 port=6432 user=postgres dbname=postgres $1" -c "$2" 2>&1; }
+g_tls=$(gen)
+check "require_tls: a session without TLS is refused with the helper's error" \
+  'grep -q "pg-connect accepts only encrypted connections" <<<"$(cpsql "sslmode=disable" "select 1")"'
+check "require_tls: sslmode=prefer gets TLS" '[ "$(cpsql "sslmode=prefer" "select ssl from pg_stat_ssl where pid = pg_backend_pid()")" = t ]'
+check "require_tls: direct TLS (sslnegotiation=direct) passes" \
+  '[ "$(cpsql "sslmode=require sslnegotiation=direct" "select ssl from pg_stat_ssl where pid = pg_backend_pid()")" = t ]'
+sql "select pg_connect_configure(require_tls => false)" >/dev/null; sleep 1
+check "require_tls => false: clear text reaches pg_hba.conf, same helper" \
+  'grep -q "no encryption" <<<"$(cpsql "sslmode=disable" "select 1")" && [ "$(gen)" = "$g_tls" ]'
+# A session admitted with the check off wasn't looked at, even with TLS: turning the
+# check on closes it. The backend sees the client gone at its next connection check.
+podman exec -d -e PGPASSWORD=e2e $PG psql -X -q "host=db.test hostaddr=127.0.0.1 port=6432 user=postgres dbname=postgres sslmode=require application_name=unchecked options=-cclient_connection_check_interval=200" -c "select pg_sleep(60)"
+n_unchecked() { sql "select count(*) from pg_stat_activity where application_name = 'unchecked'"; }
+for i in $(seq 50); do [ "$(n_unchecked)" = 1 ] && break; sleep 0.2; done
+sql "select pg_connect_configure(require_tls => true)" >/dev/null; sleep 1
+check "require_tls => true closes the session admitted without the check" \
+  'for i in $(seq 50); do [ "$(n_unchecked)" = 0 ] && break; sleep 0.2; done; [ "$(n_unchecked)" = 0 ] && [ "$(gen)" = "$g_tls" ]'
+check "require_tls => true: refused again" 'grep -q "pg-connect accepts only encrypted connections" <<<"$(cpsql "sslmode=disable" "select 1")"'
 check "peer B (not allowed yet) is refused" '! tpsql 6433 "select 1" 2>/dev/null'
 g3=$(gen)
 sql "select pg_connect_allow('fd20:0:ff:b::/64', '127.0.1.17')" >/dev/null; sleep 1

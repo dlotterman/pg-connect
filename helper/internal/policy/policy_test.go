@@ -69,7 +69,7 @@ func TestLiveReload(t *testing.T) {
 	text := "fd20::/64 127.0.1.1\n"
 	var rerr error
 	read := func() ([]byte, error) { return []byte(text), rerr }
-	l, err := Load(read)
+	l, err := Load(read, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -81,7 +81,7 @@ func TestLiveReload(t *testing.T) {
 		t.Fatal("lookup")
 	}
 	text = "fd20::/64 127.0.1.2\nfd21::/64 127.0.1.3\n"
-	if err := l.Reload(read); err != nil {
+	if err := l.Reload(read, false); err != nil {
 		t.Fatal(err)
 	}
 	if l.Table().Gen != 2 || l.Table().Len() != 2 {
@@ -89,12 +89,12 @@ func TestLiveReload(t *testing.T) {
 	}
 	// A bad file keeps the old table and does not bump the generation.
 	text = "fd20::/64 127.0.0.1\n"
-	if err := l.Reload(read); err == nil {
+	if err := l.Reload(read, false); err == nil {
 		t.Fatal("bad file accepted")
 	}
 	rerr = errors.New("read failed")
 	text = "fd20::/64 127.0.1.9\n"
-	if err := l.Reload(read); err == nil {
+	if err := l.Reload(read, false); err == nil {
 		t.Fatal("read error ignored")
 	}
 	if l.Table().Gen != 2 || l.Table().Len() != 2 {
@@ -104,7 +104,7 @@ func TestLiveReload(t *testing.T) {
 		t.Fatalf("old table lost: %v", r)
 	}
 	// A first load that fails is an error.
-	if _, err := Load(func() ([]byte, error) { return []byte("bogus"), nil }); err == nil {
+	if _, err := Load(func() ([]byte, error) { return []byte("bogus"), nil }, false); err == nil {
 		t.Fatal("bad first load accepted")
 	}
 }
