@@ -161,6 +161,21 @@ sql "select pg_connect_start()" >/dev/null
 check "ready with the key from SQL" wait_ready
 check "status: sql/ready" '[ "$(st)" = sql/ready ]'
 check "peer A reaches the database over a dck1 key" '[ "$(tpsql 6432 "select inet_client_addr()")" = "127.0.1.17" ]'
+# The TLS check, against real libpq: opts replace the TLS options of tpsql. A refused
+# psql exits non-zero, so grep reads its output, not a pipe (pipefail).
+cpsql() { podman exec -e PGPASSWORD=e2e -e PGCONNECT_TIMEOUT=10 $PG psql -X -qAt \
+  "host=db.test hostaddr=127.0.0.1 port=6432 user=postgres dbname=postgres $1" -c "$2" 2>&1; }
+g_tls=$(gen)
+check "require_tls: a session without TLS is refused with the helper's error" \
+  'grep -q "pg-connect accepts only encrypted connections" <<<"$(cpsql "sslmode=disable" "select 1")"'
+check "require_tls: sslmode=prefer gets TLS" '[ "$(cpsql "sslmode=prefer" "select ssl from pg_stat_ssl where pid = pg_backend_pid()")" = t ]'
+check "require_tls: direct TLS (sslnegotiation=direct) passes" \
+  '[ "$(cpsql "sslmode=require sslnegotiation=direct" "select ssl from pg_stat_ssl where pid = pg_backend_pid()")" = t ]'
+sql "select pg_connect_configure(require_tls => false)" >/dev/null; sleep 1
+check "require_tls => false: clear text reaches pg_hba.conf, same helper" \
+  'grep -q "no encryption" <<<"$(cpsql "sslmode=disable" "select 1")" && [ "$(gen)" = "$g_tls" ]'
+sql "select pg_connect_configure(require_tls => true)" >/dev/null; sleep 1
+check "require_tls => true: refused again" 'grep -q "pg-connect accepts only encrypted connections" <<<"$(cpsql "sslmode=disable" "select 1")"'
 check "peer B (not allowed yet) is refused" '! tpsql 6433 "select 1" 2>/dev/null'
 g3=$(gen)
 sql "select pg_connect_allow('fd20:0:ff:b::/64', '127.0.1.17')" >/dev/null; sleep 1

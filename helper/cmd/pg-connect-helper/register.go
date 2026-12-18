@@ -21,7 +21,9 @@ import (
 // register enrolls this database as a Connect device, once, at setup time:
 // it creates (or reuses) the key file, the Connector and the binding, waits
 // for the binding to be Ready, and prints (or writes) the pg_connect settings
-// it implies. It calls the Datum API itself, with a service account file or an
+// it implies. With --public-key and no --key-file it prints the
+// pg_connect_configure() statement instead, for a key that pg_connect keeps in
+// a table. It calls the Datum API itself, with a service account file or an
 // access token; the running helper never needs Datum API access. With
 // --public-key it can run on any machine, and the database server then holds
 // no Datum credential at all.
@@ -30,8 +32,8 @@ func register(args []string, stdout, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 	project := fs.String("project", "", "Datum project (required)")
 	name := fs.String("name", "", "name of the Connector and its binding (required)")
-	keyFile := fs.String("key-file", "", "absolute path of the device key on the database server; created (0600) if missing, unless --public-key is set (required)")
-	publicKey := fs.String("public-key", "", "register this device key (64 hex characters, from keygen) instead of reading --key-file")
+	keyFile := fs.String("key-file", "", "absolute path of the device key on the database server; created (0600) if missing, unless --public-key is set (required without --public-key)")
+	publicKey := fs.String("public-key", "", "register this device key (64 hex characters, from pg_connect_public_key() or keygen) instead of reading --key-file; without --key-file, print SQL")
 	gateway := fs.String("gateway", "", "ConnectGateway to bind through; default: the only gateway for the network")
 	createGW := fs.Bool("create-gateway", false, "create --gateway if it does not exist (counts against the gateway quota)")
 	network := fs.String("network", "default", "network to join")
@@ -43,11 +45,17 @@ func register(args []string, stdout, stderr io.Writer) int {
 	if err := fs.Parse(args); err != nil {
 		return exitConfig
 	}
-	if fs.NArg() != 0 || *project == "" || *name == "" || *keyFile == "" {
-		fmt.Fprintln(stderr, "register: --project, --name and --key-file are required, and nothing else")
+	if fs.NArg() != 0 || *project == "" || *name == "" || (*keyFile == "" && *publicKey == "") {
+		fmt.Fprintln(stderr, "register: --project, --name and --key-file or --public-key are required, and nothing else")
 		return exitConfig
 	}
-	if !filepath.IsAbs(*keyFile) || strings.ContainsAny(*keyFile, "'\\\n") {
+	// Without a key file, the key is in pg_connect's table: print SQL, not settings.
+	sqlSetup := *keyFile == ""
+	if sqlSetup && *confOut != "" {
+		fmt.Fprintln(stderr, "register: --conf-out needs --key-file; without it, register prints SQL to run")
+		return exitConfig
+	}
+	if !sqlSetup && (!filepath.IsAbs(*keyFile) || strings.ContainsAny(*keyFile, "'\\\n")) {
 		fmt.Fprintln(stderr, "register: --key-file must be an absolute path without quotes or backslashes")
 		return exitConfig
 	}
@@ -96,6 +104,15 @@ func register(args []string, stdout, stderr io.Writer) int {
 		*namespace, *name, *project, time.Now().UTC().Format(time.RFC3339), s.Address, s.Prefix, s.Location)
 	if fqdn != "" {
 		header += fmt.Sprintf("\nPrivate DNS name: %s (AAAA %s); the server certificate needs it as a subject alternative name.", fqdn, s.Address)
+	}
+	if sqlSetup {
+		fmt.Fprint(stdout, s.SQL(header))
+		fmt.Fprintf(stderr, "register: Ready: address %s, routes %s; run the statement in pg_connect.database, then admit peers with pg_connect_allow()\n",
+			s.Address, strings.Join(s.Routes, ","))
+		if fqdn != "" {
+			fmt.Fprintf(stderr, "register: clients in the network can use host=%s (put it in the server certificate)\n", fqdn)
+		}
+		return exitOK
 	}
 	conf := s.Conf(*keyFile, header)
 	if *confOut != "" {

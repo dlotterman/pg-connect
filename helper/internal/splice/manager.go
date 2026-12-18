@@ -36,6 +36,7 @@ type Options struct {
 	Port         uint16        // the service port on the gVPC address
 	SetupTimeout time.Duration // initial value, see SetTimeouts
 	Keepalive    time.Duration // initial value, see SetTimeouts
+	RequireTLS   bool          // initial value, see SetRequireTLS
 	Policy       *policy.Live
 	Limiter      *admission.Limiter
 	Log          *slog.Logger
@@ -48,6 +49,7 @@ type Manager struct {
 	bo     Backoff
 
 	setupTimeout, keepaliveEvery atomic.Int64 // time.Duration
+	requireTLS                   atomic.Bool
 
 	// dial is replaceable by in-package tests.
 	dial func(ctx context.Context, src netip.Addr, backend netip.AddrPort) (net.Conn, error)
@@ -65,8 +67,9 @@ type Manager struct {
 	bytesToBackend, bytesToPeer       atomic.Uint64
 	closedReload, closedAddr          atomic.Uint64
 	handshakeTimeouts                 atomic.Uint64
+	refusedNoTLS                      atomic.Uint64
 
-	logRefused, logDial throttle
+	logRefused, logDial, logNoTLS throttle
 }
 
 func New(o Options) *Manager {
@@ -77,8 +80,12 @@ func New(o Options) *Manager {
 	m.ctx, m.cancel = context.WithCancel(context.Background())
 	m.dial = m.dialBackend
 	m.SetTimeouts(o.SetupTimeout, o.Keepalive)
+	m.SetRequireTLS(o.RequireTLS)
 	return m
 }
+
+// SetRequireTLS turns the TLS check on or off for sessions that start from now on.
+func (m *Manager) SetRequireTLS(on bool) { m.requireTLS.Store(on) }
 
 // SetTimeouts changes the dial deadline and the keepalive interval for
 // sessions that start from now on.
@@ -99,6 +106,7 @@ type Stats struct {
 	ClosedByReload, ClosedByAddrChange uint64
 	PolicyGeneration, PolicyRules      uint64
 	HandshakeTimeouts                  uint64 // not in the status packet; for logs and tests
+	RefusedNoTLS                       uint64 // not in the status packet; for logs and tests
 }
 
 func (m *Manager) Stats() Stats {
@@ -112,6 +120,7 @@ func (m *Manager) Stats() Stats {
 	st.Accepted = m.accepted.Load()
 	st.RefusedPolicy = m.refusedPolicy.Load()
 	st.HandshakeTimeouts = m.handshakeTimeouts.Load()
+	st.RefusedNoTLS = m.refusedNoTLS.Load()
 	st.RefusedGlobal = m.o.Limiter.Refused(admission.RefusedGlobal)
 	st.RefusedPerPeer = m.o.Limiter.Refused(admission.RefusedRule)
 	st.RefusedPending = m.o.Limiter.Refused(admission.RefusedPending)
@@ -361,6 +370,19 @@ func (m *Manager) HandleSYN(s SYN) {
 	if !ss.attach(c) { // closed (reload, address change, drain) before the handshake finished
 		ss.dispose(c)
 		return
+	}
+	if m.requireTLS.Load() {
+		// A session closed meanwhile (reload, address change, drain) was counted there.
+		if why := m.startTLS(ss); why != "" {
+			if !ss.closeWith("no TLS", false) {
+				return
+			}
+			m.refusedNoTLS.Add(1)
+			if ok, n := m.logNoTLS.allow(); ok {
+				m.o.Log.Warn("refused: "+why, "peer", peer, "source", rule.Source, "suppressed", n)
+			}
+			return
+		}
 	}
 	m.accepted.Add(1)
 	m.o.Log.Info("session", "peer", peer, "source", rule.Source)

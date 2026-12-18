@@ -316,7 +316,7 @@ static int known_setting(const char *name)
 {
     static const char *names[] = { "authority", "endpoint", "server-name", "vpc", "ca-file", "key-file", "grant-file",
         "policy", "backend", "listen-port", "http", "max-connections", "max-pending",
-        "max-connections-per-peer", "setup-timeout-ms", "drain-timeout-ms", "keepalive-ms", "oauth-issuer", "oauth-audience", "oauth-identity-claim", "oauth-ca-file", "oauth-socket", "key", "policy-text", NULL };
+        "max-connections-per-peer", "setup-timeout-ms", "drain-timeout-ms", "keepalive-ms", "oauth-issuer", "oauth-audience", "oauth-identity-claim", "oauth-ca-file", "oauth-socket", "key", "policy-text", "require-tls", NULL };
     int i;
     for (i = 0; names[i]; i++) if (!strcmp(names[i], name)) return 1;
     return 0;

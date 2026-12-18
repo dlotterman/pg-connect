@@ -38,6 +38,7 @@ type Config struct {
 	Backend    netip.AddrPort
 	ListenPort uint16
 	HTTP       string
+	RequireTLS bool // refuse a peer whose session doesn't start with TLS (contract section 1)
 
 	MaxConnections int
 	MaxPending     int
@@ -182,6 +183,11 @@ func (c *Config) set(name, v string, supervised bool) error {
 			return errors.New("want auto, h3 or h2")
 		}
 		c.HTTP = v
+	case "require-tls":
+		if v != "on" && v != "off" {
+			return errors.New("want on or off")
+		}
+		c.RequireTLS = v == "on"
 	case "max-connections":
 		return numInto(&c.MaxConnections, v, 1, 1024)
 	case "max-pending":

@@ -93,9 +93,28 @@ descriptor numbers is on the command line, where other users can read it.
 | `oauth-ca-file` | `pg_connect.oauth_ca_file` | `''` | | Optional; omitted if empty |
 | `oauth-socket` | `pg_connect.oauth_socket` | `$PGDATA/pg_connect_oauth.sock` | | Passed (resolved) whenever the issuer is set |
 | `keepalive-ms` | `pg_connect.keepalive_ms` | 5000 | Yes | TCP keepalive on tunnel and backend sockets; 1000..120000 (kernel resolution is 1 s) |
+| `require-tls` | (SQL setup) | `off` | Yes | `on` \| `off`. With `on`, refuse a peer whose session doesn't start TLS; see [The TLS check](#the-tls-check). The worker sends it only for a SQL setup |
 
-Timers apply to sessions that start after the change. Lowering a limit ends no
-session: new ones are refused until the count is below it.
+Timers and the TLS check apply to sessions that start after the change. Lowering
+a limit ends no session: new ones are refused until the count is below it.
+
+### The TLS check
+
+The tunnel ends at the Connect gateway, so a session without TLS would pass the
+gateway in clear text. With `require-tls on`, the helper reads what each peer sends
+first, within `setup-timeout-ms`, before it relays anything:
+
+| The peer sends | The helper |
+| --- | --- |
+| An `SSLRequest` | Passes it to PostgreSQL and the answer back. `S` starts the relay. `N` means the server doesn't do TLS: the helper reads the client's next message, answers with an error, and closes. |
+| A TLS ClientHello (direct TLS, `sslnegotiation=direct`, PostgreSQL 17+) | Starts the relay. |
+| A `GSSENCRequest` | Answers `N` itself, once, so that the client asks for TLS next. GSSAPI encryption isn't available with the check on. |
+| A `CancelRequest` | Passes it. It holds only a process ID and a cancel key, and most clients send it without TLS. |
+| Anything else, such as a startup message | Reads the message, answers with a `FATAL` error with SQLSTATE `28000`, and closes. |
+
+Every byte the helper reads is passed on or answered, so the relay starts at the
+next byte. A refusal is logged as `refused: ...`, at most one line a second. It isn't
+counted in `PGCS0001`.
 
 ### Configuration and file checks
 
@@ -331,6 +350,8 @@ gateway as `authority` and `vpc`, the device key as `key`, and the peers as
   needs a `pg_connect_start()` after each server start, which it records too. The
   worker compares only what the setup itself recorded, so starting one setup never
   lets another start.
+- A SQL setup sends `require-tls`, `on` unless `pg_connect_configure(require_tls =>
+  false)` turned it off. A change applies to the running helper.
 - The reader needs a free `max_worker_processes` slot for the moment it runs.
 - `CREATE`, `ALTER` and `DROP DATABASE` of any database also wake the worker.
   `DROP DATABASE` and `CREATE DATABASE ... TEMPLATE` work on the setup database.

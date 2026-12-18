@@ -45,6 +45,14 @@ func TestSettingsFromReadyBinding(t *testing.T) {
 			t.Errorf("conf lacks %q:\n%s", want, conf)
 		}
 	}
+	if got, want := s.SQL("line one\nline two"), "-- line one\n-- line two\n"+
+		"SELECT pg_connect_configure(authority => 'gw-1.masque.datumconnect.net', vpc => 'ns-1/default-us-central-1');\n"; got != want {
+		t.Errorf("SQL:\n%s\nwant:\n%s", got, want)
+	}
+	s.VPC = "o'brien/x"
+	if got := s.SQL(""); !strings.Contains(got, "vpc => 'o''brien/x'") {
+		t.Errorf("quote not doubled:\n%s", got)
+	}
 }
 
 func TestSettingsRefusals(t *testing.T) {

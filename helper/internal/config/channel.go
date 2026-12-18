@@ -160,10 +160,11 @@ func (c *Channel) Updates(bad func(error)) <-chan *Config {
 }
 
 // SameTunnel reports whether n differs from c only in settings that a running
-// helper can apply: the policy, the limits and the timers.
+// helper can apply: the policy, the limits, the timers and the TLS check.
 func (c Config) SameTunnel(n Config) bool {
 	for _, x := range []*Config{&c, &n} {
 		x.Policy, x.PolicyText = "", ""
+		x.RequireTLS = false
 		x.MaxConnections, x.MaxPending, x.MaxPerPeer = 0, 0, 0
 		x.SetupTimeout, x.DrainTimeout, x.Keepalive = 0, 0, 0
 	}
