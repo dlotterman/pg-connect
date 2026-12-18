@@ -191,3 +191,79 @@ func TestBindingContract(t *testing.T) {
 		t.Errorf("got %+v, want %+v", s, c.Settings)
 	}
 }
+
+// change sets the field at path in a decoded JSON document; a nil value removes it.
+func change(t *testing.T, doc any, path []any, value any) {
+	t.Helper()
+	for i, k := range path {
+		last := i == len(path)-1
+		switch d := doc.(type) {
+		case map[string]any:
+			if last {
+				if value == nil {
+					delete(d, k.(string))
+				} else {
+					d[k.(string)] = value
+				}
+				return
+			}
+			doc = d[k.(string)]
+		case []any:
+			n := int(k.(float64))
+			if last {
+				d[n] = value
+				return
+			}
+			doc = d[n]
+		default:
+			t.Fatalf("path %v leaves the document", path)
+		}
+	}
+}
+
+// register refuses every binding pg_connect_configure_from() refuses, and accepts the same valid ones.
+func TestBindingChangesContract(t *testing.T) {
+	var ready struct{ Binding json.RawMessage }
+	var c struct {
+		Invalid []struct {
+			Why   string
+			Path  []any
+			Value any
+		}
+		Valid []struct {
+			Why       string
+			Path      []any
+			Value     any
+			Authority string
+		}
+	}
+	contractFile(t, "binding-ready.json", &ready)
+	contractFile(t, "binding-changes.json", &c)
+	settings := func(path []any, value any) (Settings, error) {
+		var doc any
+		if err := json.Unmarshal(ready.Binding, &doc); err != nil {
+			t.Fatal(err)
+		}
+		change(t, doc, path, value)
+		raw, _ := json.Marshal(doc)
+		var b Binding
+		if err := json.Unmarshal(raw, &b); err != nil {
+			return Settings{}, err
+		}
+		return b.Settings()
+	}
+	if len(c.Invalid) == 0 || len(c.Valid) == 0 {
+		t.Fatal("no cases")
+	}
+	for _, x := range c.Invalid {
+		if s, err := settings(x.Path, x.Value); err == nil {
+			t.Errorf("%s: accepted, %+v", x.Why, s)
+		}
+	}
+	for _, x := range c.Valid {
+		s, err := settings(x.Path, x.Value)
+		if err != nil || s.Authority != x.Authority {
+			t.Errorf("%s: got %q, %v; want %q", x.Why, s.Authority, err, x.Authority)
+		}
+	}
+}

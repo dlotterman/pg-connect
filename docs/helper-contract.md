@@ -327,7 +327,7 @@ cluster starts the worker when the library is preloaded and
 - `pg_connect_ready()` returns true after the current helper sends `S` then
   `R`. It records startup readiness. Check fresh statistics for current health.
 - `pg_connect_stats()` returns one row. The
-  [SQL install script](../sql/pg_connect--0.2.0.sql) defines the column order
+  [SQL install script](../sql/pg_connect--0.3.0.sql) defines the column order
   and types. Unsigned counters use `numeric` and `sessions_open` uses `bigint`.
 - `pg_connect_status()` returns the mode (`files` or `sql`), what the worker is
   doing, and why.

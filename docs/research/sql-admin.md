@@ -44,9 +44,12 @@ The extension doesn't create the role. Roles belong to the cluster, and
 | `pg_connect_start()`, `pg_connect_stop()`, `pg_connect_rotate_key()` | Availability of the tunnel. | Allowed. |
 
 Without `source`, `pg_connect_allow()` hands out addresses from `127.0.1.17` to
-`127.0.255.254` and never the same one twice. A delegate can only add peers that
-reach the rules a superuser wrote for that range. The guides say not to give that
-range a `trust` rule.
+`127.0.255.254` and never the same one twice. A delegate can still admit peers to
+every `pg_hba.conf` rule that matches an address in that range: their databases,
+users, login methods and certificate checks. The guide therefore asks for one rule
+across the whole range, privileged mappings outside it, and a review of the rules
+before granting `pg_connect_allow()`. It also treats the gateway functions and the
+admission functions as separate grants.
 
 The checks use `superuser()`, so they hold even for a role with `CREATEROLE` or
 membership in `pg_write_all_data`. On a platform where customers aren't superusers,
@@ -84,11 +87,16 @@ SELECT pg_connect_configure_from(pg_read_file(...)::jsonb);   -- or paste the JS
 - The objects carry the label `app.kubernetes.io/managed-by: pg-connect`, as the
   ones `register` makes do, so `unregister` still recognizes them.
 - `pg_connect_configure_from(binding jsonb)` applies the same checks as `register`:
-  the binding is `Ready`, its status covers its current spec, the transport is
-  MASQUE, and the authority, gVPC and prefix are present. It then calls
-  `pg_connect_configure()`, so a delegate needs `EXECUTE` on both.
-- The functions are written in SQL and PL/pgSQL. They add no C code and no
-  dependency.
+  the fields it reads have the JSON types `register` decodes, the binding is
+  `Ready`, its status covers its current spec, the transport is MASQUE, and the
+  authority, gVPC and prefix are present. It then calls `pg_connect_configure()`,
+  so a delegate needs `EXECUTE` on both.
+- `pg_connect_configure()` and `pg_connect.authority` check the authority the way the
+  helper does: `host[:port]`, no scheme, path, user or query, and a port from 1 to
+  65535. In 0.2.0 they refused only blanks and control characters, so a value such as
+  `gw.example/path` replaced a running helper with one that refused to start.
+  `register` uses the helper's checks too.
+- The functions are written in SQL and PL/pgSQL. They add no dependency.
 
 Not covered in 0.3.0: creating a gateway, and the private DNS record that
 `register --dns-name` makes. Both stay in `register`.
@@ -98,8 +106,13 @@ Not covered in 0.3.0: creating a gateway, and the private DNS record that
 - Supervisor test `sql_delegate`: a role with `EXECUTE` on every function sets up
   and runs the tunnel. It can't pass `source`, can't turn the TLS check off, and
   can't read the tables.
+- Contract file `test/contract/binding-changes.json`: changes to the Ready binding
+  that both `register` (Go test) and `pg_connect_configure_from()` (supervisor test)
+  must refuse, such as a path or a bad port in the authority and fields of the
+  wrong JSON type, and a few that both must accept.
 - Supervisor test `sql_registration`: the manifests match the ones `register`
-  makes, field for field, and `pg_connect_configure_from()` accepts a Ready binding
+  makes, field for field, a refused binding leaves the running helper alone, and
+  `pg_connect_configure_from()` accepts a Ready binding
   and refuses a binding that isn't Ready, is stale, or lacks a field.
 - Live test stage Q: register with `datumctl apply` and configure from the binding,
   instead of `register --public-key`.

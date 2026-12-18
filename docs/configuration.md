@@ -87,13 +87,32 @@ GRANT tunnel_admin TO alice;
 Two choices stay with a superuser, because they decide who can log in:
 
 - **The source address.** `pg_connect_allow()` with `source` could map peers to an
-  address that `pg_hba.conf` trusts. Other roles get a new address from
-  `127.0.1.17` to `127.0.255.254`. Don't give that range a `trust` rule.
+  address that `pg_hba.conf` trusts. Other roles get the next unused address from
+  `127.0.1.17` to `127.0.255.254`, the automatic range.
 - **Turning the TLS check off.** Other roles can turn it on.
 
-Any other role with these functions can admit peers, change the gateway, rotate the
-key, and stop the tunnel. Grant only what a role needs: for monitoring,
-`pg_connect_status()`, `pg_connect_ready()` and `pg_connect_stats()` are enough.
+A role that can run `pg_connect_allow()` can admit peers to every `pg_hba.conf` rule
+that matches an address in the automatic range: the databases, users, login methods
+and certificate checks those rules allow. Before you grant it:
+
+1. Read the `pg_hba.conf` rules that match `127.0.1.17` to `127.0.255.254`, including
+   wider ones such as `127.0.0.0/8`, and `all` rules.
+2. Give the whole range one rule, the one any peer may get, with no `trust`. For
+   example, `hostssl all all 127.0.0.0/16 scram-sha-256` after the rules for
+   `127.0.0.1`. A rule for `127.0.1.0/24` covers only the first 239 peers; later ones
+   get `127.0.2.x` and up.
+3. Map peers that need other rules, such as a replication client, to an address
+   outside the range. Only a superuser can do this, with `source`.
+
+Changing the gateway and admitting peers are separate powers. To let a role keep the
+tunnel running without choosing who reaches PostgreSQL, grant it
+`pg_connect_configure_from()`, `pg_connect_configure()`, `pg_connect_start()`,
+`pg_connect_stop()` and `pg_connect_rotate_key()`, but not `pg_connect_allow()` or
+`pg_connect_deny()`. A role with the gateway functions can make the server send
+traffic to any host.
+
+For monitoring, `pg_connect_status()`, `pg_connect_ready()` and `pg_connect_stats()`
+are enough.
 
 ### Require TLS
 

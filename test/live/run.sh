@@ -160,7 +160,9 @@ if on Q && [ -n "${CADDR:-}" ]; then
   addr2=$(psql_adm -v "b=$(cat "$W/q-binding.json")" <<<"select pg_connect_configure_from(:'b')" 2>"$W/q-configure.err") || addr2=
   echo "  device address $addr2"
   check "pg_connect_configure_from() takes the Ready binding" '[ "$t" != timeout ] && [ -n "$addr2" ] && [ "$(st2)" != sql/not_configured ]'
-  check "the delegated role can't choose a source or turn off the TLS check" '! psql_adm -c "select pg_connect_allow('"'"'fd00::/64'"'"', '"'"'127.0.1.99'"'"')" 2>/dev/null && ! psql_adm -c "select pg_connect_configure(require_tls => false)" 2>/dev/null'
+  denied() { ! psql_adm -c "$1" > /dev/null 2> "$W/q-denied.err" && grep -q "$2" "$W/q-denied.err"; }
+  check "the delegated role can't choose a source" 'denied "select pg_connect_allow('"'"'fd00::/64'"'"', '"'"'127.0.1.99'"'"')" "only a superuser can choose the source address"'
+  check "the delegated role can't turn off the TLS check" 'denied "select pg_connect_configure(require_tls => false)" "only a superuser can turn off the TLS check"'
   load_binding db2
   check "pg_connect_allow() gives the gVPC network 127.0.1.17" '[ "$(psql_adm -c "select pg_connect_allow('"'"'$B_NET'"'"')")" = 127.0.1.17 ]'
   t0=$(now); psql_adm -c "select pg_connect_start()" >/dev/null
@@ -168,6 +170,7 @@ if on Q && [ -n "${CADDR:-}" ]; then
   check "the tunnel starts with the key from SQL" '[ "$t" != timeout ] && wait_up db2'
   check "status: sql/ready" '[ "$(st2)" = sql/ready ]'
   S2=$(pstat db2 "host(address)"); echo "  server address: $S2  transport=$(pstat db2 transport)"
+  check "pg_connect_configure_from() returned the tunnel's address" '[ -n "$addr2" ] && [ "$(pstat db2 "host(address)::inet = host('"'"'$addr2'"'"'::inet)::inet")" = t ]'
   echo "  first psql through the tunnel $(cli_data cli1 "$S2" db2 120 || echo TIMEOUT) s after ready"
   check "psql reaches the SQL-configured server as 127.0.1.17" '[ "$(cpsql cli1 "$S2" "select inet_client_addr()" db2)" = 127.0.1.17 ]'
   nossl() { podman exec -e PGPASSWORD=live -e PGCONNECT_TIMEOUT=10 "$(cliname cli1)" psql -X -qAt \

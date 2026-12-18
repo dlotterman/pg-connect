@@ -123,3 +123,17 @@ BEGIN
 END
 $$;
 DROP EXTENSION pg_connect;
+-- The upgrade from the last release, as docs/install.md gives it, adds the new functions
+-- and leaves them revoked from PUBLIC.
+CREATE EXTENSION pg_connect VERSION '0.2.0';
+ALTER EXTENSION pg_connect UPDATE;
+SELECT p::regprocedure AS function, has_function_privilege('public', p, 'EXECUTE') AS public_grant
+  FROM unnest(ARRAY['pg_connect_registration(text, text, text, text, text)', 'pg_connect_configure_from(jsonb)']) AS p
+  ORDER BY p;
+                     function                      | public_grant 
+---------------------------------------------------+--------------
+ pg_connect_configure_from(jsonb)                  | f
+ pg_connect_registration(text,text,text,text,text) | f
+(2 rows)
+
+DROP EXTENSION pg_connect;

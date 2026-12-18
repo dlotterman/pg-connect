@@ -479,10 +479,60 @@ validate_vpc(const char *v)
     return "Use namespace/name, or an empty value when unconfigured.";
 }
 
+/*
+ * host[:port], as the helper's config.hostPort accepts it: no scheme, path, userinfo,
+ * query or blanks; a bracketed IPv6 literal may have a port, and an unbracketed value
+ * with more than one colon is a bare IPv6 host. A port is 1 to 65535 in decimal.
+ */
+static const char *
+validate_authority(const char *v)
+{
+    const char *detail = validate_token(v);
+    const char *port = NULL, *colon;
+    size_t host_len = strlen(v);
+
+    if (detail != NULL)
+        return detail;
+    if (v[0] == '\0')
+        return NULL;
+    if (strpbrk(v, "/@?#") != NULL)
+        return "Use host[:port], with no scheme, path, user or query.";
+    if (v[0] == '[')
+    {
+        const char *end = strchr(v, ']');
+        if (end == NULL)
+            return "An IPv6 address in brackets needs the closing bracket.";
+        host_len = end - (v + 1);
+        port = end + 1;
+        if (*port == ':')
+            port++;
+    }
+    else if ((colon = strchr(v, ':')) != NULL && strchr(colon + 1, ':') == NULL)
+    {
+        host_len = colon - v;
+        port = colon + 1;
+    }
+    if (host_len == 0)
+        return "The host is empty.";
+    if (port != NULL && port[0] != '\0')
+    {
+        long n = 0;
+        const char *p;
+        for (p = port; *p; p++)
+        {
+            if (*p < '0' || *p > '9' || (n = n * 10 + (*p - '0')) > 65535)
+                return "The port must be a number from 1 to 65535.";
+        }
+        if (n < 1)
+            return "The port must be a number from 1 to 65535.";
+    }
+    return NULL;
+}
+
 const char *
 pgc_validate_authority(const char *value)
 {
-    return validate_token(value);
+    return validate_authority(value);
 }
 
 const char *
@@ -552,6 +602,7 @@ hook(char **value, void **extra, GucSource source) \
 DEFINE_CHECK_HOOK(check_path, validate_path)
 DEFINE_CHECK_HOOK(check_address, validate_address)
 DEFINE_CHECK_HOOK(check_token, validate_token)
+DEFINE_CHECK_HOOK(check_authority, validate_authority)
 DEFINE_CHECK_HOOK(check_vpc, validate_vpc)
 DEFINE_CHECK_HOOK(check_instance, validate_instance)
 DEFINE_CHECK_HOOK(check_issuer, validate_issuer)
@@ -1710,7 +1761,7 @@ _PG_init(void)
         return;
     reject_invalid_setting("pg_connect.enabled", SETTING_BOOL, 0, 0, 0, NULL, NULL);
     reject_invalid_setting("pg_connect.helper_path", SETTING_STRING, 0, 0, 0, NULL, validate_path);
-    reject_invalid_setting("pg_connect.authority", SETTING_STRING, 0, 0, 0, NULL, validate_token);
+    reject_invalid_setting("pg_connect.authority", SETTING_STRING, 0, 0, 0, NULL, validate_authority);
     reject_invalid_setting("pg_connect.endpoint", SETTING_STRING, 0, 0, 0, NULL, validate_token);
     reject_invalid_setting("pg_connect.server_name", SETTING_STRING, 0, 0, 0, NULL, validate_token);
     reject_invalid_setting("pg_connect.vpc", SETTING_STRING, 0, 0, 0, NULL, validate_vpc);
@@ -1744,7 +1795,7 @@ _PG_init(void)
     DefineCustomStringVariable("pg_connect.helper_path", "Absolute administrator-installed pg-connect-helper executable; empty means pg-connect-helper next to postgres.",
                                NULL, &helper_path, "", PGC_POSTMASTER, GUC_SUPERUSER_ONLY, check_path, NULL, NULL);
     DefineCustomStringVariable("pg_connect.authority", "Provider :authority (host[:port]) of the Datum Connect gateway.",
-                               NULL, &authority, "", PGC_SIGHUP, GUC_SUPERUSER_ONLY, check_token, NULL, NULL);
+                               NULL, &authority, "", PGC_SIGHUP, GUC_SUPERUSER_ONLY, check_authority, NULL, NULL);
     DefineCustomStringVariable("pg_connect.endpoint", "Dial address if different from the authority; empty means the authority.",
                                NULL, &endpoint, "", PGC_SIGHUP, GUC_SUPERUSER_ONLY, check_token, NULL, NULL);
     DefineCustomStringVariable("pg_connect.server_name", "TLS name to verify on the provider's certificate; empty means the authority's host.",

@@ -197,11 +197,37 @@ DECLARE
     vpc text := st#>>'{transport,vpcSelector}';
     expected text := st#>>'{networkPlan,expectedPrefix}';
     prefix cidr;
+    field record;
+    got text;
+    cond jsonb;
 BEGIN
     IF jsonb_typeof(binding) IS DISTINCT FROM 'object' OR binding->>'kind' IS DISTINCT FROM 'ConnectNetworkBinding' THEN
         RAISE EXCEPTION 'not a ConnectNetworkBinding'
             USING ERRCODE = 'invalid_parameter_value',
                   HINT = 'Pass the output of: datumctl get connectnetworkbindings NAME -o json';
+    END IF;
+    -- The types register's decoder requires (helper/internal/enroll); null means absent, as there.
+    FOR field IN SELECT * FROM (VALUES
+            ('{metadata}', 'object'), ('{metadata,generation}', 'number'), ('{status}', 'object'),
+            ('{status,observedGeneration}', 'number'), ('{status,conditions}', 'array'),
+            ('{status,transport}', 'object'), ('{status,transport,type}', 'string'),
+            ('{status,transport,authority}', 'string'), ('{status,transport,vpcSelector}', 'string'),
+            ('{status,networkPlan}', 'object'), ('{status,networkPlan,expectedPrefix}', 'string')) AS f(path, want) LOOP
+        got := jsonb_typeof(binding #> field.path::text[]);
+        IF got IS DISTINCT FROM 'null' AND got IS DISTINCT FROM field.want AND got IS NOT NULL THEN
+            RAISE EXCEPTION 'binding field % has JSON type %, want %', array_to_string(field.path::text[], '.'), got, field.want
+                USING ERRCODE = 'invalid_parameter_value';
+        END IF;
+    END LOOP;
+    IF jsonb_typeof(st->'conditions') = 'array' THEN
+        FOR cond IN SELECT * FROM jsonb_array_elements(st->'conditions') LOOP
+            IF jsonb_typeof(cond) <> 'object'
+               OR EXISTS (SELECT 1 FROM unnest(ARRAY['type', 'status', 'reason', 'message']) AS k
+                          WHERE jsonb_typeof(cond->k) NOT IN ('string', 'null'))
+               OR jsonb_typeof(cond->'observedGeneration') NOT IN ('number', 'null') THEN
+                RAISE EXCEPTION 'binding has a malformed condition' USING ERRCODE = 'invalid_parameter_value';
+            END IF;
+        END LOOP;
     END IF;
     IF jsonb_typeof(st->'conditions') = 'array' THEN
         SELECT c INTO ready FROM jsonb_array_elements(st->'conditions') AS c WHERE c->>'type' = 'Ready' LIMIT 1;

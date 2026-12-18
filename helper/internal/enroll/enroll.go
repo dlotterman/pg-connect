@@ -14,6 +14,8 @@ import (
 	"net/netip"
 	"os"
 	"strings"
+
+	"pg-connect/helper/internal/config"
 )
 
 const (
@@ -258,8 +260,13 @@ func (b *Binding) Settings() (Settings, error) {
 	if t.Authority == "" || t.VPCSelector == "" || p.ExpectedPrefix == "" {
 		return Settings{}, errors.New("Ready binding lacks transport.authority, transport.vpcSelector or networkPlan.expectedPrefix")
 	}
-	if strings.ContainsAny(t.Authority, "/ '\"") || strings.Count(t.VPCSelector, "/") != 1 || strings.ContainsAny(t.VPCSelector, " '\"") {
-		return Settings{}, fmt.Errorf("unexpected authority %q or vpcSelector %q", t.Authority, t.VPCSelector)
+	// The helper's own checks, so that a binding register takes is one the helper runs with;
+	// no quotes, because Conf writes the values between single quotes.
+	if err := config.CheckAuthority(t.Authority); err != nil || strings.ContainsAny(t.Authority, "'\"") {
+		return Settings{}, fmt.Errorf("unexpected authority %q", t.Authority)
+	}
+	if err := config.CheckVPC(t.VPCSelector); err != nil || strings.ContainsAny(t.VPCSelector, "'\"") {
+		return Settings{}, fmt.Errorf("unexpected vpcSelector %q", t.VPCSelector)
 	}
 	pfx, err := netip.ParsePrefix(p.ExpectedPrefix)
 	if err != nil || !pfx.Addr().Is6() || pfx.Bits() > 127 {

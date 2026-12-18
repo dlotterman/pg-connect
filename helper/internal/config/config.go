@@ -140,10 +140,7 @@ func (c *Config) set(name, v string, supervised bool) error {
 		return serverName(v)
 	case "vpc":
 		c.VPC = v
-		ns, n, ok := strings.Cut(v, "/")
-		if !ok || ns == "" || n == "" || strings.ContainsAny(v, " \t\r\n") || strings.Count(v, "/") != 1 {
-			return errors.New("want namespace/name")
-		}
+		return CheckVPC(v)
 	case "ca-file":
 		c.CAFile = v
 		return abs(v)
@@ -269,6 +266,18 @@ func serverName(v string) error {
 	}
 	if strings.HasPrefix(v, ".") || strings.HasPrefix(v, "-") || strings.Contains(v, "..") {
 		return errors.New("want a DNS name or IP address")
+	}
+	return nil
+}
+
+// CheckAuthority reports whether v is a value --authority accepts: host[:port].
+func CheckAuthority(v string) error { return hostPort(v, false) }
+
+// CheckVPC reports whether v is a value --vpc accepts: namespace/name.
+func CheckVPC(v string) error {
+	ns, n, ok := strings.Cut(v, "/")
+	if !ok || ns == "" || n == "" || strings.ContainsAny(v, " \t\r\n") || strings.Count(v, "/") != 1 {
+		return errors.New("want namespace/name")
 	}
 	return nil
 }

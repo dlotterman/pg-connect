@@ -1108,31 +1108,46 @@ def t_sql_registration(ctx):
         change(b)
         return b
 
-    st = lambda b: b['status']
-    cases = [
-        (variant(lambda b: b.update(kind='Connector')), 'not a ConnectNetworkBinding'),
-        ([ready['binding']], 'not a ConnectNetworkBinding'),
-        (variant(lambda b: st(b).update(conditions=[{'type': 'Ready', 'status': 'False', 'reason': 'Pending',
-                                                      'message': 'waiting for the gateway'}])), 'waiting for the gateway'),
-        (variant(lambda b: st(b).pop('conditions')), 'is not Ready'),
-        (variant(lambda b: (b['metadata'].update(generation=3))), 'older version of its spec'),
-        (variant(lambda b: st(b)['transport'].update(type='wireguard')), 'is not MASQUE'),
-        (variant(lambda b: st(b)['transport'].pop('authority')), 'lacks transport.authority'),
-        (variant(lambda b: st(b)['networkPlan'].update(expectedPrefix='10.0.0.0/8')), 'not an IPv6 prefix'),
-        (variant(lambda b: st(b)['networkPlan'].update(expectedPrefix='bogus')), 'not an IPv6 prefix'),
-        (variant(lambda b: st(b)['transport'].update(authority='gw one')), 'invalid authority'),
-        (variant(lambda b: st(b)['transport'].update(vpcSelector='novpc')), 'invalid vpc'),
-    ]
-    for b, want in cases:
-        sql_error(c, configure_from(b), want)
+    def change(b, path, value):
+        doc = b
+        for k in path[:-1]:
+            doc = doc[k]
+        if value is None:
+            doc.pop(path[-1])
+        else:
+            doc[path[-1]] = value
+
+    # The same changes register refuses and accepts (helper/internal/enroll TestBindingChangesContract).
+    changes = contract('binding-changes.json')
+    assert changes['invalid'] and changes['valid']
+    for x in changes['invalid']:
+        sql_error(c, configure_from(variant(lambda b: change(b, x['path'], x['value']))), x['sql_error'])
+    sql_error(c, configure_from(variant(lambda b: b.update(kind='Connector'))), 'not a ConnectNetworkBinding')
+    sql_error(c, configure_from([ready['binding']]), 'not a ConnectNetworkBinding')
+    sql_error(c, configure_from(variant(lambda b: b['status'].update(conditions=[
+        {'type': 'Ready', 'status': 'False', 'reason': 'Pending', 'message': 'waiting for the gateway'}]))), 'waiting for the gateway')
+    for x in changes['valid']:
+        assert c.sql(configure_from(variant(lambda b: change(b, x['path'], x['value'])))) == ready['settings']['address'], x
+        assert c.sql("SELECT count(*) FROM pg_connect_status()") == '1'
+    # pg_connect_configure() itself checks the gateway the way the helper does.
+    for bad in ('gw.example/path', 'gw.example:65536', 'gw.example:0', 'user@gw', '[fd00::1', ':443'):
+        sql_error(c, f"SELECT pg_connect_configure({literal(bad)}, 'ns/vpc')", 'invalid authority')
+    c.sql('DROP EXTENSION pg_connect')
+    c.sql('CREATE EXTENSION pg_connect')
+    c.sql('SELECT pg_connect_public_key()')
     sql_error(c, 'SELECT pg_connect_start()', "isn't set up yet")
     # The Ready condition's observedGeneration counts when the status's own lags.
-    b = variant(lambda b: (b['metadata'].update(generation=3), st(b)['conditions'][0].update(observedGeneration=3)))
+    b = variant(lambda b: (b['metadata'].update(generation=3), b['status']['conditions'][0].update(observedGeneration=3)))
     assert c.sql(configure_from(b)) == ready['settings']['address']
     c.sql('SELECT pg_connect_start()')
     c.wait_ready()
     settings = parse_facts(wait_facts(c, 1))[-1]['settings']
     assert f"authority={ready['settings']['authority']}" in settings and f"vpc={ready['settings']['vpc']}" in settings, settings
+    pid = c.helper_pids()
+    sql_error(c, configure_from(variant(lambda b: change(b, ['status', 'transport', 'authority'], 'gw.example/path'))),
+              'invalid authority')
+    time.sleep(1)
+    assert c.helper_pids() == pid and c.ready(), 'a refused binding leaves the running helper alone'
 
 
 def status_any(c):
@@ -1403,6 +1418,8 @@ CONFIG_ERRORS = [
     ("pg_connect.key_file = '/k'\npg_connect.grant_file = '/g'", 'exactly one of pg_connect.key_file'),
     ('__nokey__', 'exactly one of pg_connect.key_file'),
     ("pg_connect.authority = ''", 'pg_connect.authority must be set'),
+    ("pg_connect.authority = 'gw.example/path'", 'with no scheme, path, user or query'),
+    ("pg_connect.authority = 'gw.example:70000'", 'The port must be a number from 1 to 65535'),
     ("pg_connect.vpc = ''", 'pg_connect.vpc must be set'),
     ("pg_connect.helper_path = 'fake_helper'", 'Use an absolute path'),
     ("pg_connect.key_file = 'key'", 'Use an absolute path'),
