@@ -130,7 +130,7 @@ func serve(args []string, supervised bool) int {
 	limiter := admission.New(limits(cfg))
 	mgr := splice.New(splice.Options{
 		Backend: cfg.Backend, Port: cfg.ListenPort,
-		SetupTimeout: cfg.SetupTimeout, Keepalive: cfg.Keepalive,
+		SetupTimeout: cfg.SetupTimeout, Keepalive: cfg.Keepalive, RequireTLS: cfg.RequireTLS,
 		Policy: pol, Log: log,
 		Limiter: limiter,
 	})

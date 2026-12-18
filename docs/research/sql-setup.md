@@ -2,7 +2,7 @@
 
 [Research notes](README.md) · [Documentation](../README.md)
 
-Status: accepted on 2026-12-17. Steps 1 and 2 are built; see the list at the end.
+Status: accepted on 2026-12-17. Steps 1 to 3 are built; see the list at the end.
 Statements marked *measured* were tested on PostgreSQL 15 and 19 with a small test extension.
 
 ## Goal
@@ -156,6 +156,7 @@ Each step is one pull request that leaves the extension working:
      restarts every second, and no reading error can reach the supervisor.
 3. `pg_connect.autostart` and `pg_connect.instance`, the TLS check, and `register` output as SQL.
    - Step 3a: `pg_connect.autostart` and `pg_connect.instance`. Built; see below.
+   - Steps 3b and 3c: the TLS check and `register` output as SQL. Built; see below.
 4. The guides, with SQL as the main path.
 
 ## Built in step 2
@@ -226,6 +227,32 @@ Each step is one pull request that leaves the extension working:
   point-in-time restore does: the tunnel was held, and `pg_connect_start()` moved
   it (*measured*, local test provider, PostgreSQL 15-19). A failover was not tested
   with a real standby; it changes the timeline the same way.
+
+## Built in steps 3b and 3c
+
+- The helper setting `require-tls` (contract section 1) is live. The worker sends it
+  only for a SQL setup, `on` unless `pg_connect_configure(require_tls => false)`.
+  Files setups and `run` default to `off`, as before.
+- PostgreSQL clients open a session in one of four ways before any startup
+  message. The helper allows an `SSLRequest` that the server accepts, a TLS
+  ClientHello (direct TLS, PostgreSQL 17+), and a `CancelRequest`. It answers a
+  `GSSENCRequest` with `N` itself, so that a client with a GSSAPI credential and the
+  default `gssencmode=prefer` asks for TLS next instead of failing.
+- The server's answer matters: with `ssl = off` it answers `N`, and a client with
+  `sslmode=prefer`, the libpq default, would go on in clear text. The helper reads
+  the answer and refuses the client's next message.
+- A refused client gets an `ErrorResponse` with SQLSTATE `28000`, the code
+  `pg_hba.conf` uses for a connection without encryption. The helper reads the
+  client's message first, so that closing doesn't reset the connection and lose the
+  error (*measured*: psql shows it, local test provider, PostgreSQL 18).
+- A refusal isn't counted in `PGCS0001`: word 27 is the last reserved word, and a
+  worker refuses a packet where it isn't 0. The log line is the record, as for the
+  OAuth counters.
+- `pg_connect_configure()` keeps a value for each `NULL` argument, so that
+  `require_tls` changes alone.
+- `register --public-key` without `--key-file` prints
+  `SELECT pg_connect_configure(authority => ..., vpc => ...);` with comments, and
+  refuses `--conf-out`.
 
 ## Not in this design
 

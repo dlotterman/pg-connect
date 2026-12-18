@@ -283,6 +283,22 @@ func (s Settings) Conf(keyFile, header string) string {
 	return b.String()
 }
 
+// SQL is the statement that gives a setup made with SQL the same settings, for a
+// device key that pg_connect_public_key() made.
+func (s Settings) SQL(header string) string {
+	var b strings.Builder
+	for _, l := range strings.Split(header, "\n") {
+		fmt.Fprintf(&b, "-- %s\n", l)
+	}
+	fmt.Fprintf(&b, "SELECT pg_connect_configure(authority => %s, vpc => %s);\n", sqlLiteral(s.Authority), sqlLiteral(s.VPC))
+	return b.String()
+}
+
+// sqlLiteral quotes v as a standard SQL string literal.
+func sqlLiteral(v string) string {
+	return "'" + strings.ReplaceAll(v, "'", "''") + "'"
+}
+
 const (
 	DNSGroup     = "dns.networking.miloapis.com"
 	ZoneRes      = "dnszones." + DNSGroup

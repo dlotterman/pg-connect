@@ -116,6 +116,16 @@ register its public half elsewhere:
 
 The private key never leaves the database server.
 
+For a [setup with SQL](#set-up-with-sql), pass the key from
+`pg_connect_public_key()` and leave out `--key-file`. `register` then prints the
+`pg_connect_configure()` statement to run:
+
+```sh
+pg-connect-helper register --project my-project --name db1 \
+    --credentials-file "$HOME/datum.json" \
+    --public-key PUBLIC_KEY
+```
+
 ### Remove a device: `pg-connect-helper unregister`
 
 `unregister` deletes the DNS record, the binding, and the Connector that
@@ -287,7 +297,8 @@ it's missing, `pg_connect_status()` says so and the tunnel stays stopped.
 ```sql
 CREATE EXTENSION pg_connect;
 SELECT pg_connect_public_key();      -- register this key with Datum Connect
-SELECT pg_connect_configure('gateway.example:443', 'my-namespace/my-vpc');
+-- register --public-key prints this statement with your values:
+SELECT pg_connect_configure(authority => 'gateway.example:443', vpc => 'my-namespace/my-vpc');
 SELECT pg_connect_allow('fd12:3456:789a::/48');   -- returns 127.0.1.17
 SELECT pg_connect_start();
 SELECT * FROM pg_connect_status();
@@ -300,7 +311,7 @@ savepoint is taken back, and a transaction that changed the setup, including
 | Function | What it does |
 | --- | --- |
 | `pg_connect_public_key()` | Returns the device's public key, and creates the key the first time. |
-| `pg_connect_configure(authority, vpc)` | Sets the gateway. A change starts a new helper. |
+| `pg_connect_configure([authority] [, vpc] [, require_tls])` | Sets the gateway, and whether peers must use TLS. An argument left out or `NULL` keeps its value; the first call needs `authority` and `vpc`. A new gateway starts a new helper; `require_tls` is live. See [Require TLS](#require-tls). |
 | `pg_connect_allow(prefix [, source])` | Admits peers in an IPv6 prefix and returns the loopback address their sessions come from, for `pg_hba.conf`. Without `source`, it picks an address from `127.0.1.17` upward that was never handed out before, so a new peer can't match a `pg_hba.conf` rule left over for a denied one. To reuse an address on purpose, pass it as `source`. Live. |
 | `pg_connect_deny(prefix)` | Removes a prefix and resets its sessions. Live. |
 | `pg_connect_peers()` | Lists the prefixes and their addresses. |
@@ -315,6 +326,29 @@ read it, `pg_read_all_data` included, and no function returns it. Logical replic
 doesn't carry it and `pg_dump` doesn't dump it, so a restored dump needs a new key.
 Physical backups and replicas hold it, like the rest of the data directory.
 `DROP EXTENSION pg_connect` stops the tunnel and deletes the key.
+
+### Require TLS
+
+A setup with SQL refuses every peer whose session doesn't start with TLS. The tunnel
+ends at the Connect gateway, so a session without TLS would pass the gateway in clear
+text. A general `host` rule in `pg_hba.conf` doesn't require TLS, so the helper checks.
+
+- Clients connect with `sslmode=require` or stronger, as for any server with TLS.
+  `sslmode=prefer`, the libpq default, also works when the server has `ssl = on`.
+- Without TLS, the client gets `FATAL: pg-connect accepts only encrypted
+  connections`. The server log says `refused` with the peer's address.
+- A client that would prefer GSSAPI encryption is told it isn't available, and asks
+  for TLS next. `gssencmode=require` fails.
+- A query cancel request without TLS passes: it holds only a process ID and a key.
+
+To turn the check off, for example to use GSSAPI encryption or a `hostssl` rule
+that covers every source address, run:
+
+```sql
+SELECT pg_connect_configure(require_tls => false);
+```
+
+A setup in `postgresql.conf` doesn't check: use `hostssl` rules for its sources.
 
 ### Restored copies and failover
 

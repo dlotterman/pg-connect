@@ -103,10 +103,12 @@ func (l *tunnelLoop) reconfigure(cfg *config.Config) {
 	}
 	l.limiter.SetLimits(limits(cfg))
 	l.mgr.SetTimeouts(cfg.SetupTimeout, cfg.Keepalive)
+	l.mgr.SetRequireTLS(cfg.RequireTLS)
 	l.cfg = cfg
 	st := l.mgr.Stats()
 	l.log.Info("policy reloaded", "generation", st.PolicyGeneration, "rules", st.PolicyRules,
-		"max_connections", cfg.MaxConnections, "max_pending", cfg.MaxPending, "max_connections_per_peer", cfg.MaxPerPeer)
+		"max_connections", cfg.MaxConnections, "max_pending", cfg.MaxPending, "max_connections_per_peer", cfg.MaxPerPeer,
+		"require_tls", cfg.RequireTLS)
 }
 
 func clientExitCode(log *slog.Logger, err error) int {
