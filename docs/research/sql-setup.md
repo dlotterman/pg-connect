@@ -239,8 +239,21 @@ Each step is one pull request that leaves the extension working:
   `GSSENCRequest` with `N` itself, so that a client with a GSSAPI credential and the
   default `gssencmode=prefer` asks for TLS next instead of failing.
 - The server's answer matters: with `ssl = off` it answers `N`, and a client with
-  `sslmode=prefer`, the libpq default, would go on in clear text. The helper reads
-  the answer and refuses the client's next message.
+  `sslmode=prefer`, the libpq default, would send its startup message in clear
+  text next. The helper doesn't pass the `N` on. It answers the `SSLRequest` with
+  an `ErrorResponse` itself (*measured*: libpq 15 and 19 with `sslmode=prefer` stop
+  at `server sent an error response during SSL exchange`, send nothing more and
+  don't retry, against a local test server). libpq doesn't show the text of an
+  error received during TLS negotiation, so the reason is in the helper's log.
+- The policy table and `require-tls` are one value: a reload publishes both
+  together, and each session takes the check from the table it was admitted under.
+  Turning the check on closes every session admitted while it was off, even one
+  with TLS: the helper didn't look at it. An earlier draft
+  set the two one after the other, which let a peer admitted by the new rules run
+  under the old setting for a moment.
+- The check can't keep a client from sending in clear text. With
+  `sslmode=disable`, the startup message (user name, database, application name)
+  passes the gateway before the refusal.
 - A refused client gets an `ErrorResponse` with SQLSTATE `28000`, the code
   `pg_hba.conf` uses for a connection without encryption. The helper reads the
   client's message first, so that closing doesn't reset the connection and lose the

@@ -138,7 +138,7 @@ func TestReconfigure(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	pol, err := policy.Load(cfg.ReadPolicy)
+	pol, err := policy.Load(cfg.ReadPolicy, cfg.RequireTLS)
 	if err != nil {
 		t.Fatal(err)
 	}

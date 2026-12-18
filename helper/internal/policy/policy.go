@@ -30,6 +30,9 @@ type Rule struct {
 type Table struct {
 	rules []Rule // longest prefix first
 	Gen   uint64 // load generation, starts at 1
+	// RequireTLS says whether an admitted peer must start TLS. It is part of the
+	// table so that a reload publishes who may connect and how in one step.
+	RequireTLS bool
 }
 
 var loopbackNet = netip.MustParsePrefix("127.0.0.0/8")
@@ -105,13 +108,14 @@ type Live struct {
 
 // Load reads and parses the policy through read, which the caller makes
 // enforce the file rules. It fails if the first load fails.
-func Load(read func() ([]byte, error)) (*Live, error) {
+func Load(read func() ([]byte, error), requireTLS bool) (*Live, error) {
 	l := &Live{}
-	return l, l.Reload(read)
+	return l, l.Reload(read, requireTLS)
 }
 
-// Reload reads the policy again. On any error the previous table stays.
-func (l *Live) Reload(read func() ([]byte, error)) error {
+// Reload reads the policy again and stores it with requireTLS as one table. On
+// any error the previous table stays.
+func (l *Live) Reload(read func() ([]byte, error), requireTLS bool) error {
 	b, err := read()
 	if err != nil {
 		return err
@@ -120,6 +124,7 @@ func (l *Live) Reload(read func() ([]byte, error)) error {
 	if err != nil {
 		return err
 	}
+	t.RequireTLS = requireTLS
 	t.Gen = l.gen.Add(1)
 	l.cur.Store(t)
 	return nil

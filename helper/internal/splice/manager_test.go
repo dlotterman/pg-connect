@@ -107,7 +107,7 @@ func newEnv(t *testing.T, lim admission.Limits, setup time.Duration) *env {
 	}()
 	text := defaultPolicy
 	e.polText = &text
-	e.pol, err = policy.Load(e.readPolicy)
+	e.pol, err = policy.Load(e.readPolicy, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -378,7 +378,7 @@ func TestReloadClosesRemappedAndRemoved(t *testing.T) {
 	sA, finA := open(peerA)
 	sB, finB := open(peerB)
 	// Unchanged policy text: nothing closes, generation bumps.
-	if err := e.m.Reload(e.readPolicy); err != nil {
+	if err := e.m.Reload(e.readPolicy, false); err != nil {
 		t.Fatal(err)
 	}
 	if st := e.m.Stats(); st.ClosedByReload != 0 || st.Open != 2 || st.PolicyGeneration != 2 || st.PolicyRules != 2 {
@@ -387,7 +387,7 @@ func TestReloadClosesRemappedAndRemoved(t *testing.T) {
 	// A is remapped to another source, B stays but gets a broader prefix with
 	// the same source: only A closes.
 	*e.polText = "fd20:0:ff:a::/64 127.0.1.99\nfd20:0:ff::/48 127.0.1.18\n"
-	if err := e.m.Reload(e.readPolicy); err != nil {
+	if err := e.m.Reload(e.readPolicy, false); err != nil {
 		t.Fatal(err)
 	}
 	select {
@@ -405,14 +405,14 @@ func TestReloadClosesRemappedAndRemoved(t *testing.T) {
 	}
 	// A bad file keeps the table and the session; B is removed by a good file.
 	*e.polText = "fd20:0:ff:a::/64 127.0.0.1\n"
-	if err := e.m.Reload(e.readPolicy); err == nil {
+	if err := e.m.Reload(e.readPolicy, false); err == nil {
 		t.Fatal("bad policy accepted")
 	}
 	if st := e.m.Stats(); st.ClosedByReload != 1 || st.Open != 1 || st.PolicyGeneration != 3 || st.PolicyRules != 2 {
 		t.Fatalf("bad file changed state: %+v", st)
 	}
 	*e.polText = "fd20:0:ff:a::/64 127.0.1.99\n"
-	if err := e.m.Reload(e.readPolicy); err != nil {
+	if err := e.m.Reload(e.readPolicy, false); err != nil {
 		t.Fatal(err)
 	}
 	select {
@@ -449,7 +449,7 @@ func TestReloadDuringDial(t *testing.T) {
 	go func() { defer close(fin); e.m.HandleSYN(s) }()
 	<-inDial
 	*e.polText = "fd20:0:ff:a::/64 127.0.1.50\n"
-	if err := e.m.Reload(e.readPolicy); err != nil {
+	if err := e.m.Reload(e.readPolicy, false); err != nil {
 		t.Fatal(err)
 	}
 	close(release)
@@ -729,7 +729,7 @@ func TestConcurrentChurnLeaksNothing(t *testing.T) {
 				go func() { defer close(fin); e.m.HandleSYN(s) }()
 				if <-s.result == "accept" {
 					if i%5 == 0 {
-						e.m.Reload(e.readPolicy) // churn the policy while sessions run
+						e.m.Reload(e.readPolicy, false) // churn the policy while sessions run
 					}
 					s.peer.Write([]byte("x"))
 					s.peer.Close()
@@ -782,7 +782,7 @@ func TestPurposefulCloseAborts(t *testing.T) {
 	s, fin = mk()
 	waitFor(t, "session counted", func() bool { return e.m.Stats().Accepted == 2 })
 	*e.polText = "fd20:0:ff:a::/64 127.0.1.99\n"
-	if err := e.m.Reload(e.readPolicy); err != nil {
+	if err := e.m.Reload(e.readPolicy, false); err != nil {
 		t.Fatal(err)
 	}
 	<-fin
@@ -814,7 +814,7 @@ func TestClosedBeforeAttachIsAborted(t *testing.T) {
 	go func() { defer close(fin); e.m.HandleSYN(s) }()
 	<-inAccept
 	*e.polText = "fd20:0:ff:a::/64 127.0.1.99\n"
-	if err := e.m.Reload(e.readPolicy); err != nil {
+	if err := e.m.Reload(e.readPolicy, false); err != nil {
 		t.Fatal(err)
 	}
 	close(proceed)
@@ -840,7 +840,7 @@ func TestReloadMovesKeptSessionsToTheirNewRule(t *testing.T) {
 	}
 	// Narrow the rule, same source: the session stays and moves to the /96.
 	*e.polText = "fd20:0:ff:a::/96 127.0.1.17\nfd20:0:ff:b::/64 127.0.1.18\n"
-	if err := e.m.Reload(e.readPolicy); err != nil {
+	if err := e.m.Reload(e.readPolicy, false); err != nil {
 		t.Fatal(err)
 	}
 	if st := e.m.Stats(); st.Open != 1 || st.ClosedByReload != 0 {
@@ -855,7 +855,7 @@ func TestReloadMovesKeptSessionsToTheirNewRule(t *testing.T) {
 	// Merge A and B into one /48 with A's source: A's session moves there and
 	// fills it, so B (now remapped and closed) cannot come back in.
 	*e.polText = "fd20:0:ff::/48 127.0.1.17\n"
-	if err := e.m.Reload(e.readPolicy); err != nil {
+	if err := e.m.Reload(e.readPolicy, false); err != nil {
 		t.Fatal(err)
 	}
 	if e.lim.RuleCount(merged) != 1 || e.lim.RuleCount(narrow) != 0 {
