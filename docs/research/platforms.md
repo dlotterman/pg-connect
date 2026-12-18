@@ -92,13 +92,23 @@ A settings message is mostly the policy: up to 1000 rules of about 60 bytes
 each in the worst case. That can pass 64 KiB. The worker now checks the length
 first, and on FreeBSD reads the limit with `sysctlbyname()`:
 
-- On a reload, it logs a warning, sends nothing, and the running helper keeps
-  its settings.
+- On a reload, it logs `reload_refused reason=too_large`, sends nothing, and the
+  running helper keeps its settings. It checks before it decides whether the
+  reload needs a new helper, so a change such as `pg_connect.http` doesn't stop a
+  helper whose replacement couldn't be sent its settings.
+- The worker records a message as sent only after the send succeeds. The next
+  reload with the same settings tries again.
 - On a start, it logs `could not queue helper configuration: Message too long`
   and retries.
 
-A test with `maxseqpacket` lowered to 600 bytes showed both. After the setting
-was restored, the helper started.
+Tests with `maxseqpacket` lowered to 600 bytes showed each case:
+
+- A reload that was too long and also changed `pg_connect.http` was refused, and
+  the same helper process stayed up and ready.
+- A policy change was refused. After the limit was raised to 65536, a reload of
+  the same settings reached the same helper, which applied the new rule.
+- A stopped tunnel didn't start while the settings were too long, and started
+  once the limit was raised.
 
 ### Other differences
 

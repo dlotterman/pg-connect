@@ -39,7 +39,9 @@ extension and the helper are versioned separately.
   `test/ci/check_versions.py` fails on a guide that names another version.
 - The worker sends each settings message with `MSG_EOR`, and refuses one longer
   than the socket carries whole (64 KiB by default on FreeBSD) instead of sending
-  part of it. A reload that is too long leaves the running helper as it was.
+  part of it. A reload that is too long leaves the running helper as it was, even
+  one that would otherwise need a new helper, and the same settings are sent on
+  the next reload.
 
 ### Fixed
 

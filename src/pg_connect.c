@@ -1247,27 +1247,37 @@ config_limit(void)
     return CONFIG_MAX_BYTES;
 }
 
+/* Whether a helper can be sent this message. Says why not if it can't. */
+static bool
+config_fits(const StringInfoData *message)
+{
+    size_t limit = config_limit();
+
+    if ((size_t) message->len <= limit)
+        return true;
+    elog(WARNING, "pg_connect settings are %d bytes, more than the %zu bytes the helper's configuration socket carries; remove peer rules",
+         message->len, limit);
+    return false;
+}
+
 /* Never blocks. A message is queued whole or not at all. MSG_EOR ends the record:
  * without it FreeBSD joins messages that wait in the queue. */
 static bool
-send_config(int fd)
+send_config(int fd, const StringInfoData *message)
 {
     ssize_t n;
-    size_t limit = config_limit();
 
-    if ((size_t) config_sent.len > limit)
+    if (!config_fits(message))
     {
-        elog(WARNING, "pg_connect settings are %d bytes, more than the %zu bytes the helper's configuration socket carries; remove peer rules",
-             config_sent.len, limit);
         errno = EMSGSIZE;
         return false;
     }
     do
-        n = send(fd, config_sent.data, config_sent.len, MSG_DONTWAIT | MSG_NOSIGNAL | MSG_EOR);
+        n = send(fd, message->data, message->len, MSG_DONTWAIT | MSG_NOSIGNAL | MSG_EOR);
     while (n < 0 && errno == EINTR);
-    if (n >= 0 && n != config_sent.len)
+    if (n >= 0 && n != message->len)
         errno = EMSGSIZE;
-    if (n != config_sent.len)
+    if (n != message->len)
         return false;
     drain_limit_ms = Max(drain_limit_ms, drain_timeout_ms);
     sessions_limit = Max(sessions_limit, max_connections);
@@ -1287,6 +1297,8 @@ reconfigure_helper(void)
     const char *problem = validate_config();
     int fixed;
     bool same;
+    bool sent;
+    int send_errno;
 
     if (problem != NULL)
     {
@@ -1296,6 +1308,14 @@ reconfigure_helper(void)
     }
     initStringInfo(&next);
     fixed = build_config(&next);
+    /* Before anything else: a new helper couldn't be sent these settings either. */
+    if (!config_fits(&next))
+    {
+        elog(WARNING, "pg_connect lifecycle event=reload_refused generation=%lld reason=too_large; the helper keeps its settings",
+             (long long) generation);
+        pfree(next.data);
+        return;
+    }
     same = fixed == config_fixed && memcmp(next.data, config_sent.data, fixed) == 0;
     /* In files mode the helper reads the policy file again; in SQL mode nothing changed. */
     if (same && !files_mode() && next.len == config_sent.len && memcmp(next.data, config_sent.data, next.len) == 0)
@@ -1303,21 +1323,27 @@ reconfigure_helper(void)
         pfree(next.data);
         return;
     }
-    if (same)
-    {
-        resetStringInfo(&config_sent);
-        appendBinaryStringInfo(&config_sent, next.data, next.len);
-    }
-    pfree(next.data);
     if (!same)
     {
+        pfree(next.data);
         if (!check_data_files("reload_refused"))
             return;
         elog(LOG, "pg_connect lifecycle event=reload_restart generation=%lld pid=%d; the new settings need a new helper, all tunnels disconnected",
              (long long) generation, (int) helper);
         stop_helper_with(true);
+        return;
     }
-    else if (send_config(helper_config))
+    /* config_sent changes only once the helper has the message, so a refused reload is retried. */
+    sent = send_config(helper_config, &next);
+    send_errno = errno;
+    if (sent)
+    {
+        resetStringInfo(&config_sent);
+        appendBinaryStringInfo(&config_sent, next.data, next.len);
+    }
+    pfree(next.data);
+    errno = send_errno;
+    if (sent)
         elog(LOG, "pg_connect lifecycle event=reload_forwarded generation=%lld pid=%d", (long long) generation, (int) helper);
     else if (errno == EMSGSIZE)
         elog(WARNING, "pg_connect lifecycle event=reload_refused generation=%lld reason=too_large; the helper keeps its settings",
@@ -1400,7 +1426,7 @@ start_helper(void)
     /* Queue the settings before the fork: the helper never waits for them. */
     drain_limit_ms = sessions_limit = 0;
     config_fixed = build_config(&config_sent);
-    if (!send_config(config[0]))
+    if (!send_config(config[0], &config_sent))
     {
         elog(LOG, "pg_connect could not queue helper configuration: %m");
         goto fail;
