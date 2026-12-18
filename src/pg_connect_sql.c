@@ -67,7 +67,7 @@
 enum
 {
     SET_AUTHORITY, SET_VPC, SET_STARTED, SET_PRIVATE, SET_PUBLIC, SET_NEXT_PRIVATE, SET_NEXT_PUBLIC, SET_NEXT_SOURCE,
-    SET_STARTED_TIMELINE, SET_STARTED_INSTANCE,
+    SET_STARTED_TIMELINE, SET_STARTED_INSTANCE, SET_STARTED_BOOT,
     SET_COLUMNS
 };
 enum { PEER_PREFIX, PEER_SOURCE, PEER_COLUMNS };
@@ -557,6 +557,9 @@ pg_connect_start(PG_FUNCTION_ARGS)
     s.values[SET_STARTED_TIMELINE] = Int64GetDatum((int64) GetWALInsertionTimeLine());
     s.nulls[SET_STARTED_TIMELINE] = false;
     set_text(&s, SET_STARTED_INSTANCE, pgc_instance);
+    /* And when: with pg_connect.autostart off, only a start since this boot counts. */
+    s.values[SET_STARTED_BOOT] = Int64GetDatum((int64) pgc_boot());
+    s.nulls[SET_STARTED_BOOT] = false;
     store_settings(rel, &s);
     end_change(rel);
     pending.start = true;
@@ -833,6 +836,7 @@ pgc_sql_read(PgcSqlConfig *config)
         config->policy = pstrdup(policy.data);
         config->started_instance = pstrdup(instance ? instance : "");
         config->started_timeline = s.nulls[SET_STARTED_TIMELINE] ? 0 : (uint32) DatumGetInt64(s.values[SET_STARTED_TIMELINE]);
+        config->started_boot = s.nulls[SET_STARTED_BOOT] ? 0 : (uint64) DatumGetInt64(s.values[SET_STARTED_BOOT]);
         config->timeline = GetWALInsertionTimeLine();
         MemoryContextSwitchTo(previous);
     }
@@ -850,9 +854,9 @@ pgc_sql_read(PgcSqlConfig *config)
 
 /*
  * The reader's result, one message: 'B' when a table is locked (read again later), or
- * 'S' followed by the installed and started flags and seven strings, each ending in
- * NUL: authority, vpc, key, policy, the instance and timeline where pg_connect_start()
- * last ran, and the current timeline. The private key passes only through this queue, never the log.
+ * 'S' followed by the installed and started flags and eight strings, each ending in
+ * NUL: authority, vpc, key, policy, the instance, timeline and boot where
+ * pg_connect_start() last ran, and the current timeline. The private key passes only through this queue, never the log.
  */
 static PgcReaderShared *reader_shared = NULL;
 static emit_log_hook_type previous_log_hook = NULL;
@@ -923,6 +927,8 @@ pg_connect_reader_main(Datum arg)
         appendBinaryStringInfo(&message, config.started_instance, strlen(config.started_instance) + 1);
         appendStringInfo(&message, "%u", config.started_timeline);
         appendStringInfoChar(&message, '\0');
+        appendStringInfo(&message, UINT64_FORMAT, config.started_boot);
+        appendStringInfoChar(&message, '\0');
         appendStringInfo(&message, "%u", config.timeline);
         appendStringInfoChar(&message, '\0');
     }
@@ -953,7 +959,7 @@ int
 pgc_sql_parse(const char *data, Size length, PgcSqlConfig *config)
 {
     const char *end = data + length;
-    char *started_timeline, *timeline;
+    char *started_timeline, *started_boot, *timeline;
 
     if (length == 1 && data[0] == 'B')
         return 0;
@@ -969,9 +975,11 @@ pgc_sql_parse(const char *data, Size length, PgcSqlConfig *config)
         (config->policy = next_string(&data, end)) == NULL ||
         (config->started_instance = next_string(&data, end)) == NULL ||
         (started_timeline = next_string(&data, end)) == NULL ||
+        (started_boot = next_string(&data, end)) == NULL ||
         (timeline = next_string(&data, end)) == NULL || data != end)
         return -1;
     config->started_timeline = (uint32) strtoul(started_timeline, NULL, 10);
+    config->started_boot = strtou64(started_boot, NULL, 10);
     config->timeline = (uint32) strtoul(timeline, NULL, 10);
     return 1;
 }

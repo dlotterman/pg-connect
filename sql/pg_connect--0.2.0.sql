@@ -66,9 +66,10 @@ CREATE TABLE pgconnect.settings (
     next_private_key text,
     next_public_key text,
     next_source bigint,         -- the next loopback address pg_connect_allow() may pick
-    -- Where pg_connect_start() last ran, for pg_connect.autostart = same_server.
+    -- Where and in which server boot pg_connect_start() last ran, for pg_connect.autostart.
     started_timeline bigint,
-    started_instance text
+    started_instance text,
+    started_boot bigint
 );
 CREATE TABLE pgconnect.peers (
     prefix cidr NOT NULL,

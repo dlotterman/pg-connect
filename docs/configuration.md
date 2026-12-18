@@ -327,12 +327,17 @@ starts by itself after a server start or a promotion:
 | --- | --- |
 | `same_server` (default) | Only on the server where `pg_connect_start()` last ran |
 | `always` | On any server with this data, including a promoted standby and a restored copy |
-| `off` | Never; run `pg_connect_start()` after each server start |
+| `off` | Never; run `pg_connect_start()` after each server start, including a crash restart |
 
 `pg_connect_start()` records the server's timeline and `pg_connect.instance`. With
 `same_server`, an empty `instance` means the same timeline: a restart or a crash
 keeps the tunnel, and a promotion or a point-in-time restore holds it. A set
-`instance` means the same `instance` value instead.
+`instance` means the same `instance` value instead. With `off`, `pg_connect_start()`
+also records the server start it ran in.
+
+The check reads what `pg_connect_start()` recorded in the setup itself. Starting one
+setup never lets another start: a setup database that was saved under another name
+and renamed back is held until `pg_connect_start()` runs in it.
 
 | Event | `same_server`, no `instance` | `same_server`, with `instance` | `always` |
 | --- | --- | --- | --- |
