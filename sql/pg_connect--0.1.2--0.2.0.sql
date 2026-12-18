@@ -18,7 +18,11 @@ CREATE TABLE pgconnect.settings (
     public_key text,
     next_private_key text,
     next_public_key text,
-    next_source bigint          -- the next loopback address pg_connect_allow() may pick
+    next_source bigint,         -- the next loopback address pg_connect_allow() may pick
+    -- Where and in which server boot pg_connect_start() last ran, for pg_connect.autostart.
+    started_timeline bigint,
+    started_instance text,
+    started_boot bigint
 );
 CREATE TABLE pgconnect.peers (
     prefix cidr NOT NULL,
@@ -64,7 +68,7 @@ CREATE FUNCTION pg_connect_start() RETURNS void
 AS 'MODULE_PATHNAME', 'pg_connect_start'
 LANGUAGE C VOLATILE PARALLEL UNSAFE;
 COMMENT ON FUNCTION pg_connect_start() IS
-  'Start the tunnel when the transaction commits, and keep it running across server restarts';
+  'Start the tunnel on this server when the transaction commits; pg_connect.autostart decides where it starts by itself later';
 
 CREATE FUNCTION pg_connect_stop() RETURNS void
 AS 'MODULE_PATHNAME', 'pg_connect_stop'

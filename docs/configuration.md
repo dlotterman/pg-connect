@@ -150,6 +150,8 @@ The [file checks](#checks-at-every-helper-start) run later.
 | --- | --- | --- | --- |
 | `enabled` | `on` | bool | Restart |
 | `database` | `postgres` | database name | Restart |
+| `autostart` | `same_server` | `same_server`, `always`, `off`; SQL setups only | Live |
+| `instance` | `''` | up to 63 letters, digits, `.`, `_`, `:`, `-`; empty means the timeline decides | Live |
 | `helper_path` | `''` | absolute path; empty means `pg-connect-helper` next to `postgres` | Restart |
 | `authority` | `''` | non-empty, no whitespace; required in `postgresql.conf` setups | New helper |
 | `endpoint` | `''` | no whitespace; empty means the authority | New helper |
@@ -269,7 +271,7 @@ current generation sends a sample, every column except `stale` is NULL. `stale` 
 true when no packet has arrived for more than 3 seconds, and the last values stay
 visible. `pg_connect_status()` returns the mode (`files` or `sql`), what the worker is
 doing (`ready`, `starting`, `retrying`, `parked`, `refused`, `stopped`, `not_installed`,
-`not_configured`, `reading`, `no_database` or `read_failed`), and why. Only superusers can call these functions until you
+`not_configured`, `held`, `reading`, `no_database` or `read_failed`), and why. Only superusers can call these functions until you
 grant access. In a `postgresql.conf` setup, dropping the extension doesn't stop the
 worker.
 
@@ -302,7 +304,7 @@ savepoint is taken back, and a transaction that changed the setup, including
 | `pg_connect_allow(prefix [, source])` | Admits peers in an IPv6 prefix and returns the loopback address their sessions come from, for `pg_hba.conf`. Without `source`, it picks an address from `127.0.1.17` upward that was never handed out before, so a new peer can't match a `pg_hba.conf` rule left over for a denied one. To reuse an address on purpose, pass it as `source`. Live. |
 | `pg_connect_deny(prefix)` | Removes a prefix and resets its sessions. Live. |
 | `pg_connect_peers()` | Lists the prefixes and their addresses. |
-| `pg_connect_start()`, `pg_connect_stop()` | Start or stop the tunnel. It stays started across server restarts. `pg_connect_start()` also resumes a parked worker. |
+| `pg_connect_start()`, `pg_connect_stop()` | Start or stop the tunnel. It stays started across server restarts; see [Restored copies and failover](#restored-copies-and-failover). `pg_connect_start()` also resumes a parked or held worker, on the server where it runs. |
 | `pg_connect_rotate_key([apply])` | Creates a new key and returns its public key. Register it, then call `pg_connect_rotate_key(true)` to switch; that starts a new helper. |
 
 The other settings, such as `ca_file`, `http` and the limits, still come from
@@ -313,6 +315,47 @@ read it, `pg_read_all_data` included, and no function returns it. Logical replic
 doesn't carry it and `pg_dump` doesn't dump it, so a restored dump needs a new key.
 Physical backups and replicas hold it, like the rest of the data directory.
 `DROP EXTENSION pg_connect` stops the tunnel and deletes the key.
+
+### Restored copies and failover
+
+Datum Connect gives the session to the newest client with the key, and the older
+server stops. A copy restored from a backup that started the tunnel by itself would
+take it from production. `pg_connect.autostart` decides where a started tunnel
+starts by itself after a server start or a promotion:
+
+| `autostart` | The tunnel starts by itself |
+| --- | --- |
+| `same_server` (default) | Only on the server where `pg_connect_start()` last ran |
+| `always` | On any server with this data, including a promoted standby and a restored copy |
+| `off` | Never; run `pg_connect_start()` after each server start, including a crash restart |
+
+`pg_connect_start()` records the server's timeline and `pg_connect.instance`. With
+`same_server`, an empty `instance` means the same timeline: a restart or a crash
+keeps the tunnel, and a promotion or a point-in-time restore holds it. A set
+`instance` means the same `instance` value instead. With `off`, `pg_connect_start()`
+also records the server start it ran in.
+
+The check reads what `pg_connect_start()` recorded in the setup itself. Starting one
+setup never lets another start: a setup database that was saved under another name
+and renamed back is held until `pg_connect_start()` runs in it.
+
+| Event | `same_server`, no `instance` | `same_server`, with `instance` | `always` |
+| --- | --- | --- | --- |
+| Restart or crash | Starts | Starts | Starts |
+| Failover to a standby | Held | Starts | Starts |
+| Point-in-time restore | Held | Held | Starts |
+| Copy of the data directory, started without recovery | **Starts** | Held | Starts |
+
+The `instance` column assumes that a primary and its standbys share one value and
+that a restored copy has another. A copy of the data directory started without
+recovery stays on the same timeline, so only a different `instance` holds it. Set
+`instance` where the copy can't inherit it, such as on the server command line
+(`-c pg_connect.instance=...`), not in `postgresql.auto.conf` inside the data
+directory.
+
+A held tunnel has the state `held` in `pg_connect_status()`, and the server log says
+why. Run `pg_connect_start()` to move the tunnel to this server. Files setups always
+start the tunnel.
 
 ## Datum identity login (PostgreSQL 18+)
 
