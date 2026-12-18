@@ -188,10 +188,15 @@ func TestAddressChangeKeepsHandler(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
 		defer cancel()
 		c, err := cli.DialContextTCPFrom(ctx, netip.AddrPortFrom(ca, 0), netip.AddrPortFrom(a, 5432))
-		if err == nil {
-			c.Close()
+		if err != nil {
+			return err
 		}
-		return err
+		defer c.Close()
+		// The handler closes after it counts the connection, so waiting for
+		// that close keeps the count below from racing the handler.
+		_ = c.SetReadDeadline(time.Now().Add(1500 * time.Millisecond))
+		_, _ = io.Copy(io.Discard, c)
+		return nil
 	}
 	if err := dial(a1); err != nil {
 		t.Fatal(err)
