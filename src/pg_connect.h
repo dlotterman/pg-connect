@@ -15,9 +15,24 @@ typedef struct PgcSqlConfig
     char *policy;
 } PgcSqlConfig;
 
+/*
+ * The head of the reader worker's shared memory; the result queue follows it. The
+ * reader writes the first error it reports here, so that a reader that can't connect
+ * still tells the supervisor why.
+ */
+typedef struct PgcReaderShared
+{
+    int sqlerrcode;
+    char message[256];
+} PgcReaderShared;
+
+#define PGC_READER_QUEUE (128 * 1024)
+
 /* pg_connect_sql.c */
 extern void pgc_sql_init(void);
 extern bool pgc_sql_read(PgcSqlConfig *config);
+extern int pgc_sql_parse(const char *data, Size length, PgcSqlConfig *config);
+extern PGDLLEXPORT void pg_connect_reader_main(Datum arg);
 
 /* pg_connect.c */
 extern char *pgc_database;

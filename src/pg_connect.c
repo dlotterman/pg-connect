@@ -19,7 +19,10 @@
 #include "miscadmin.h"
 #include "postmaster/bgworker.h"
 #include "postmaster/postmaster.h"
+#include "storage/dsm.h"
 #include "storage/ipc.h"
+#include "storage/proc.h"
+#include "storage/shm_mq.h"
 #include "storage/latch.h"
 #include "storage/shmem.h"
 #include "storage/spin.h"
@@ -678,6 +681,14 @@ static uint64 last_sequence, last_sample_ms;
 /* The SQL setup (sql mode), as the supervisor last read it. */
 static PgcSqlConfig sql_setup;
 static MemoryContext sql_context = NULL;
+/* A setup has been read since SQL mode began; until then, why not, if a read failed. */
+static bool sql_loaded = false;
+static const char *sql_problem = NULL;
+static char sql_problem_detail[512];
+/* The reader worker in flight, if any. */
+static dsm_segment *reader_seg = NULL;
+static shm_mq_handle *reader_mqh = NULL;
+static BackgroundWorkerHandle *reader_handle = NULL;
 
 /* A failed clock must not leave the supervisor waiting on a deadline forever. */
 static int64
@@ -941,6 +952,8 @@ static void
 supervisor_exit(int code, Datum arg)
 {
     stop_helper_with(false);
+    if (reader_handle != NULL)
+        TerminateBackgroundWorker(reader_handle);
     if (snapshot != NULL)
     {
         SpinLockAcquire(&snapshot->mutex);
@@ -1326,6 +1339,13 @@ idle_reason(const char **detail)
     *detail = NULL;
     if (files_mode())
         return NULL;
+    if (!sql_loaded)
+    {
+        if (sql_problem == NULL)
+            return "reading";
+        *detail = sql_problem_detail;
+        return sql_problem;
+    }
     if (!sql_setup.installed)
     {
         *detail = psprintf("Run CREATE EXTENSION pg_connect in database \"%s\".", pgc_database);
@@ -1349,44 +1369,186 @@ idle_reason(const char **detail)
     return NULL;
 }
 
+static void
+forget_sql_setup(void)
+{
+    if (sql_context != NULL)
+        MemoryContextDelete(sql_context);
+    sql_context = NULL;
+    memset(&sql_setup, 0, sizeof(sql_setup));
+    sql_setup.authority = sql_setup.vpc = sql_setup.private_key = sql_setup.policy = "";
+    sql_loaded = false;
+}
+
 /*
- * Read the SQL setup. Returns true when sql_setup changed; false when a table is
- * locked (try again) or reading failed (logged; the helper keeps running).
+ * Start a reader worker for the SQL setup. Returns false, with the reason in *detail,
+ * when it can't start; the supervisor tries again later.
  */
 static bool
-read_sql_setup(bool *retry)
+start_reader(const char **detail)
 {
-    MemoryContext next = AllocSetContextCreate(TopMemoryContext, "pg_connect setup", ALLOCSET_SMALL_SIZES);
-    MemoryContext previous = MemoryContextSwitchTo(next);
-    PgcSqlConfig read;
-    volatile bool ok = false;
+    Size size = MAXALIGN(sizeof(PgcReaderShared)) + PGC_READER_QUEUE;
+    MemoryContext context = CurrentMemoryContext;
+    dsm_segment *volatile seg = NULL;
+    volatile bool started = false;
 
-    *retry = false;
+    /*
+     * dsm_create() raises an ERROR when the system is out of shared memory. Catch it:
+     * an uncaught ERROR would end the supervisor, and the helper with it.
+     */
     PG_TRY();
     {
-        ok = pgc_sql_read(&read);
-        *retry = !ok;
+        PgcReaderShared *shared;
+        shm_mq *mq;
+        BackgroundWorker worker;
+        BackgroundWorkerHandle *handle;
+
+        seg = dsm_create(size, DSM_CREATE_NULL_IF_MAXSEGMENTS);
+        if (seg == NULL)
+            *detail = "No dynamic shared memory segment is free.";
+        else
+        {
+            shared = dsm_segment_address(seg);
+            memset(shared, 0, sizeof(PgcReaderShared));
+            mq = shm_mq_create((char *) shared + MAXALIGN(sizeof(PgcReaderShared)), PGC_READER_QUEUE);
+            shm_mq_set_receiver(mq, MyProc);
+
+            memset(&worker, 0, sizeof(worker));
+            worker.bgw_flags = BGWORKER_SHMEM_ACCESS | BGWORKER_BACKEND_DATABASE_CONNECTION;
+            worker.bgw_start_time = BgWorkerStart_RecoveryFinished;
+            worker.bgw_restart_time = BGW_NEVER_RESTART;
+            snprintf(worker.bgw_name, BGW_MAXLEN, "pg_connect reader");
+            snprintf(worker.bgw_type, BGW_MAXLEN, "pg_connect reader");
+            snprintf(worker.bgw_library_name, MAXPGPATH, "pg_connect");
+            snprintf(worker.bgw_function_name, BGW_MAXLEN, "pg_connect_reader_main");
+            worker.bgw_main_arg = UInt32GetDatum(dsm_segment_handle(seg));
+            worker.bgw_notify_pid = MyProcPid;
+            if (!RegisterDynamicBackgroundWorker(&worker, &handle))
+                *detail = "No background worker slot is free. Raise max_worker_processes.";
+            else
+            {
+                reader_seg = seg;
+                reader_handle = handle;
+                reader_mqh = shm_mq_attach(mq, seg, handle);
+                started = true;
+            }
+        }
     }
     PG_CATCH();
     {
-        MemoryContextSwitchTo(previous);
+        MemoryContextSwitchTo(context);
         EmitErrorReport();
         FlushErrorState();
-        AbortCurrentTransaction();
-        set_phase("sql", helper > 0 ? "running" : "refused", "Could not read the setup; see the server log.");
+        *detail = "Could not set up shared memory for a reader; see the server log.";
     }
     PG_END_TRY();
-    MemoryContextSwitchTo(previous);
-    if (!ok)
+    if (!started && seg != NULL && reader_seg != seg)
+        dsm_detach(seg);
+    return started;
+}
+
+static void
+end_reader(void)
+{
+    if (reader_mqh != NULL)
+        shm_mq_detach(reader_mqh);
+    if (reader_seg != NULL)
+        dsm_detach(reader_seg);
+    if (reader_handle != NULL)
+        pfree(reader_handle);
+    reader_mqh = NULL;
+    reader_seg = NULL;
+    reader_handle = NULL;
+}
+
+/*
+ * After a failed read: log it, and read again after *delay seconds, doubling up to 30.
+ * A setup already read stays, and the helper runs on it. Returns true when there is
+ * none, so that the caller applies the failure as the reason to stay idle.
+ */
+static bool
+read_failure(int64 *next_read, unsigned int *delay)
+{
+    elog(LOG, "pg_connect could not read its setup: %s; retry in %u seconds", sql_problem_detail, *delay);
+    *next_read = monotonic_ms_or_fatal() + (int64) *delay * 1000;
+    *delay = Min(*delay * 2, 30);
+    if (!sql_loaded)
     {
-        MemoryContextDelete(next);
-        return false;
+        sql_problem = "read_failed";
+        return true;
     }
-    if (sql_context != NULL)
-        MemoryContextDelete(sql_context);
-    sql_context = next;
-    sql_setup = read;
-    return true;
+    set_phase("sql", helper > 0 ? "running" : "retrying", sql_problem_detail);
+    return false;
+}
+
+typedef enum
+{
+    READ_WAITING,               /* the reader is still at work */
+    READ_DONE,                  /* sql_setup holds what it read */
+    READ_BUSY,                  /* a table was locked: read again soon */
+    READ_NO_DATABASE,           /* pg_connect.database doesn't exist */
+    READ_FAILED                 /* see sql_problem_detail; read again later */
+} ReadResult;
+
+/* Collect the reader's result, if it has finished. */
+static ReadResult
+collect_reader(void)
+{
+    Size length;
+    void *data;
+    shm_mq_result result = shm_mq_receive(reader_mqh, &length, &data, true);
+    PgcReaderShared *shared = dsm_segment_address(reader_seg);
+    ReadResult outcome;
+
+    if (result == SHM_MQ_WOULD_BLOCK)
+        return READ_WAITING;
+    if (result == SHM_MQ_SUCCESS)
+    {
+        MemoryContext next = AllocSetContextCreate(TopMemoryContext, "pg_connect setup", ALLOCSET_SMALL_SIZES);
+        MemoryContext previous = MemoryContextSwitchTo(next);
+        PgcSqlConfig read;
+        int parsed = pgc_sql_parse(data, length, &read);
+
+        MemoryContextSwitchTo(previous);
+        explicit_bzero(data, length);
+        if (parsed == 1)
+        {
+            if (sql_context != NULL)
+                MemoryContextDelete(sql_context);
+            sql_context = next;
+            sql_setup = read;
+            sql_loaded = true;
+            sql_problem = NULL;
+            outcome = READ_DONE;
+        }
+        else
+        {
+            MemoryContextDelete(next);
+            if (parsed == 0)
+                outcome = READ_BUSY;
+            else
+            {
+                snprintf(sql_problem_detail, sizeof(sql_problem_detail), "The reader sent a setup that doesn't parse.");
+                outcome = READ_FAILED;
+            }
+        }
+    }
+    else if (shared->sqlerrcode == ERRCODE_UNDEFINED_DATABASE)
+    {
+        snprintf(sql_problem_detail, sizeof(sql_problem_detail),
+                 "Database \"%s\" does not exist. Create it and run CREATE EXTENSION pg_connect there, or set pg_connect.database.",
+                 pgc_database);
+        outcome = READ_NO_DATABASE;
+    }
+    else
+    {
+        snprintf(sql_problem_detail, sizeof(sql_problem_detail), "Could not read the setup from database \"%s\": %s",
+                 pgc_database, shared->sqlerrcode == 0 ? "the reader stopped; see the server log" :
+                 shared->message[0] != '\0' ? shared->message : psprintf("SQLSTATE %s", unpack_sql_state(shared->sqlerrcode)));
+        outcome = READ_FAILED;
+    }
+    end_reader();
+    return outcome;
 }
 
 /*
@@ -1524,7 +1686,8 @@ _PG_init(void)
 
     memset(&worker, 0, sizeof(worker));
     /* It connects to pg_connect.database when the setup is in SQL. */
-    worker.bgw_flags = BGWORKER_SHMEM_ACCESS | BGWORKER_BACKEND_DATABASE_CONNECTION;
+    /* No database connection: a reader worker reads the SQL setup. */
+    worker.bgw_flags = BGWORKER_SHMEM_ACCESS;
     worker.bgw_start_time = BgWorkerStart_RecoveryFinished;
     worker.bgw_restart_time = 1;
     snprintf(worker.bgw_name, BGW_MAXLEN, "pg_connect supervisor");
@@ -1541,8 +1704,10 @@ pg_connect_main(Datum arg)
     uint32 supervisor_wait_event = PG_WAIT_EXTENSION;
     int64 next_start = 0;
     int64 started = 0;
-    bool connected = false;
     bool sql_dirty = true;
+    bool read_failed = false;
+    int64 next_read = 0;
+    unsigned int read_delay = 1;
     bool unpark = false;
     uint64 seen_changes = 0, seen_starts = 0;
     /* Register in the worker, after PostgreSQL shared-memory initialization.
@@ -1573,7 +1738,7 @@ pg_connect_main(Datum arg)
         seen_starts = snapshot->starts;
         SpinLockRelease(&snapshot->mutex);
     }
-    set_phase(current_mode(), "running", NULL);
+    set_phase(current_mode(), files_mode() ? "running" : "reading", NULL);
     BackgroundWorkerUnblockSignals();
     elog(LOG, "pg_connect started pid=%d", MyProcPid);
     while (!stopping)
@@ -1582,25 +1747,64 @@ pg_connect_main(Datum arg)
         bool changed = false;
 
         ResetLatch(MyLatch);
-        if (connected)
-            CHECK_FOR_INTERRUPTS();
         if (reload_requested)
         {
             reload_requested = false;
             ProcessConfigFile(PGC_SIGHUP);
             changed = unpark = true;
+            /* A reload also reads the SQL setup again, at once. */
+            sql_dirty = true;
+            next_read = 0;
+        }
+        if (reader_mqh != NULL)
+        {
+            ReadResult result = collect_reader();
+
+            if (result != READ_WAITING && files_mode())
+            {
+                /* Files mode returned while the reader was at work: drop what it read. */
+                forget_sql_setup();
+                sql_problem = NULL;
+            }
+            else
+            {
+                switch (result)
+                {
+                    case READ_WAITING:
+                        break;
+                    case READ_DONE:
+                        if (read_failed && helper > 0)
+                            set_phase("sql", "running", NULL);  /* drop the failure from the status */
+                        changed = true;
+                        read_failed = false;
+                        read_delay = 1;
+                        break;
+                    case READ_BUSY:
+                        /* A writer holds a table: read again shortly. */
+                        sql_dirty = true;
+                        next_read = monotonic_ms_or_fatal() + 200;
+                        break;
+                    case READ_NO_DATABASE:
+                        /* Wait for CREATE DATABASE, CREATE EXTENSION or a reload to wake us. */
+                        elog(LOG, "pg_connect lifecycle event=no_database database=\"%s\"", pgc_database);
+                        forget_sql_setup();
+                        sql_problem = "no_database";
+                        changed = true;
+                        read_failed = false;
+                        read_delay = 1;
+                        break;
+                    case READ_FAILED:
+                        sql_dirty = read_failed = true;
+                        if (read_failure(&next_read, &read_delay))
+                            changed = true;
+                        break;
+                }
+            }
         }
         if (!files_mode())
         {
             uint64 changes = seen_changes, starts = seen_starts;
 
-            if (!connected)
-            {
-                /* Once connected, the worker stays connected, even if files mode returns. */
-                BackgroundWorkerInitializeConnection(pgc_database, NULL, 0);
-                connected = true;
-                elog(LOG, "pg_connect reads its setup from database \"%s\"", pgc_database);
-            }
             if (snapshot != NULL)
             {
                 SpinLockAcquire(&snapshot->mutex);
@@ -1609,27 +1813,39 @@ pg_connect_main(Datum arg)
                 SpinLockRelease(&snapshot->mutex);
             }
             if (changes != seen_changes)
+            {
+                /* A new change is read at once, even while a failed read waits to retry. */
                 sql_dirty = true;
+                next_read = 0;
+            }
             if (starts != seen_starts)
                 unpark = true;
             seen_changes = changes;
             seen_starts = starts;
-            if (sql_dirty)
+            if (sql_dirty && reader_mqh == NULL && monotonic_ms_or_fatal() >= next_read)
             {
-                bool retry;
-                if (read_sql_setup(&retry))
-                    changed = true;
-                sql_dirty = retry;
+                const char *why;
+
+                if (start_reader(&why))
+                    sql_dirty = false;
+                else
+                {
+                    snprintf(sql_problem_detail, sizeof(sql_problem_detail), "Could not start a reader: %s", why);
+                    read_failed = true;
+                    if (read_failure(&next_read, &read_delay))
+                        changed = true;
+                }
             }
         }
-        else if (changed && sql_context != NULL)
+        else if (changed && (sql_loaded || sql_problem != NULL))
         {
             /* Back to files mode: forget the SQL setup, and read it again on return. */
-            MemoryContextDelete(sql_context);
-            sql_context = NULL;
-            memset(&sql_setup, 0, sizeof(sql_setup));
-            sql_setup.authority = sql_setup.vpc = sql_setup.private_key = sql_setup.policy = "";
+            forget_sql_setup();
+            sql_problem = NULL;
             sql_dirty = true;
+            read_failed = false;
+            next_read = 0;
+            read_delay = 1;
         }
         /* A pg_connect_start() unparks when its change has been read. */
         if (changed)
@@ -1701,7 +1917,8 @@ pg_connect_main(Datum arg)
                 next_start = monotonic_ms_or_fatal() + (int64) delay * 1000;
             }
         }
-        if (!stopping && !parked && helper < 0 && (files_mode() || !sql_dirty) && monotonic_ms_or_fatal() >= next_start)
+        if (!stopping && !parked && helper < 0 && (files_mode() || (sql_loaded && reader_mqh == NULL && (!sql_dirty || read_failed))) &&
+            monotonic_ms_or_fatal() >= next_start)
         {
             const char *detail;
             const char *idle = idle_reason(&detail);

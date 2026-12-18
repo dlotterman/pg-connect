@@ -148,20 +148,21 @@ Each step is one pull request that leaves the extension working:
 1. The fd 4 channel and live updates, still fed from the existing settings. Built.
 2. The tables, the SQL functions, and the worker's database connection. Built; see
    below.
-   - Step 2b: a short-lived reader worker. The supervisor stops connecting to a
-     database: on a change it starts a dynamic background worker that reads the
-     tables, passes the setup back through shared memory, and exits. Then `DROP
-     DATABASE` and `CREATE DATABASE ... TEMPLATE` work on `pg_connect.database`, a
-     missing database is a status rather than a worker that restarts every second, and
-     no reading error can reach the supervisor.
+   - Step 2b: a short-lived reader worker. Built; see below. The supervisor stops
+     connecting to a database: on a change it starts a dynamic background worker
+     that reads the tables, passes the setup back through shared memory, and exits.
+     Then `DROP DATABASE` and `CREATE DATABASE ... TEMPLATE` work on
+     `pg_connect.database`, a missing database is a status rather than a worker that
+     restarts every second, and no reading error can reach the supervisor.
 3. `pg_connect.autostart` and `pg_connect.instance`, the TLS check, and `register` output as SQL.
 4. The guides, with SQL as the main path.
 
 ## Built in step 2
 
-- The worker connects to `pg_connect.database` only when no tunnel setting is in
-  `postgresql.conf`, and stays connected. While it is connected, `DROP DATABASE` and
-  `CREATE DATABASE ... TEMPLATE` refuse that database.
+- The worker connected to `pg_connect.database` only when no tunnel setting is in
+  `postgresql.conf`, and stayed connected. That blocked `DROP DATABASE` and `CREATE
+  DATABASE ... TEMPLATE` on that database, and a missing database made the worker
+  exit with FATAL and restart every second. Step 2b removes the connection.
 - The worker reads both tables in a transaction of its own, with one snapshot, and
   never waits for a lock. A reading error is logged and leaves the helper running.
 - The helper makes the key (`keygen --key-file -`), so the extension needs no
@@ -177,11 +178,32 @@ Each step is one pull request that leaves the extension working:
 - The flags that tell the worker about a change follow savepoints: a rolled-back
   `pg_connect_start()` doesn't unpark, and a rolled-back `pg_connect_stop()` doesn't
   cancel an earlier start.
-- Until step 2b, the worker's connection blocks `DROP DATABASE` and `CREATE DATABASE
-  ... TEMPLATE` on `pg_connect.database`, and a missing database makes the worker exit
-  with FATAL and restart every second.
 - Until step 3, `pg_connect_start()` is remembered with no timeline or instance: a
   promoted standby or a restored copy starts the tunnel, and takes over the session.
+
+## Built in step 2b
+
+- The worker holds no database connection. After each change it starts a dynamic
+  background worker that connects to `pg_connect.database`, reads both tables with
+  one snapshot, sends the setup through a `shm_mq` in a dynamic shared memory
+  segment, and exits. The worker never runs a transaction, and reading errors stay in
+  the reader.
+- A reader that can't connect still says why. An error context callback records the
+  SQLSTATE of each error in the segment, and the worker reads it once the reader has
+  stopped. PostgreSQL runs context callbacks for every error whatever the log
+  settings, so `log_min_messages = panic` doesn't hide a missing database. The
+  message text comes from `emit_log_hook`, which runs only for logged messages.
+- A reload reads the setup again at once, and so does any change, even while a
+  failed read waits to retry.
+- A reader that can't get shared memory leaves the supervisor and the helper
+  running, and is tried again like any failed read.
+- A missing database stops the tunnel with the status `no_database`, and nothing is
+  retried until something wakes the worker. `CREATE`, `ALTER` and `DROP DATABASE`
+  wake it, as `CREATE EXTENSION` and a reload already did.
+- Any other failure keeps the setup already read, and the helper runs on it. The
+  read is tried again after 1 second, doubling up to 30.
+- A reader is short-lived and needs a `max_worker_processes` slot. While
+  it runs, `DROP DATABASE` waits for it, as for any session.
 
 ## Not in this design
 

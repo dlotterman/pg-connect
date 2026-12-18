@@ -3,7 +3,9 @@
  *
  * The functions here store the gateway, the peers and the device key in two tables
  * that belong to the extension. The supervisor reads them in the database that
- * pg_connect.database names, and is woken when a change commits.
+ * pg_connect.database names, and is woken when a change commits. The supervisor never
+ * connects to a database itself: a short-lived reader worker reads the tables, sends the
+ * setup back through a shared-memory queue, and exits.
  *
  * The device key must not leak to anyone but a superuser (docs/research/sql-setup.md):
  *   - Row-level security without a policy hides the rows from pg_read_all_data.
@@ -27,12 +29,18 @@
 #include "catalog/namespace.h"
 #include "catalog/objectaccess.h"
 #include "catalog/pg_class.h"
+#include "catalog/pg_database.h"
 #include "catalog/pg_extension.h"
 #include "commands/dbcommands.h"
 #include "commands/extension.h"
 #include "lib/stringinfo.h"
 #include "miscadmin.h"
+#include "postmaster/bgworker.h"
+#include "storage/dsm.h"
+#include "storage/proc.h"
+#include "storage/shm_mq.h"
 #include "storage/fd.h"
+#include "storage/ipc.h"
 #include "storage/lmgr.h"
 #include "utils/builtins.h"
 #include "utils/inet.h"
@@ -160,7 +168,18 @@ object_access(ObjectAccessType access, Oid classId, Oid objectId, int subId, voi
 {
     if (previous_object_access_hook)
         previous_object_access_hook(access, classId, objectId, subId, arg);
-    if (classId != ExtensionRelationId || (access != OAT_POST_CREATE && access != OAT_POST_ALTER && access != OAT_DROP))
+    if (access != OAT_POST_CREATE && access != OAT_POST_ALTER && access != OAT_DROP)
+        return;
+    /*
+     * A database that is created (perhaps from a template with the extension), renamed
+     * or dropped may be pg_connect.database: read the setup again.
+     */
+    if (classId == DatabaseRelationId)
+    {
+        pending.wake = true;
+        return;
+    }
+    if (classId != ExtensionRelationId)
         return;
     pending.wake = true;
     if (access == OAT_DROP)
@@ -815,4 +834,122 @@ pgc_sql_read(PgcSqlConfig *config)
     CommitTransactionCommand();
     MemoryContextSwitchTo(context);
     return done;
+}
+
+/* ---- The reader worker -------------------------------------------------- */
+
+/*
+ * The reader's result, one message: 'B' when a table is locked (read again later), or
+ * 'S' followed by the installed and started flags and the four strings, each ending
+ * in NUL. The private key passes only through this queue, never the log.
+ */
+static PgcReaderShared *reader_shared = NULL;
+static emit_log_hook_type previous_log_hook = NULL;
+
+/*
+ * Record the code of each error for the supervisor. PostgreSQL calls context callbacks
+ * for every ERROR and FATAL whatever the log settings, so the last code recorded is the
+ * one the reader stops on, such as a FATAL from connecting. The log hook runs only for
+ * messages that are logged, so it supplies the text when it can.
+ */
+static void
+reader_error_context(void *arg)
+{
+    reader_shared->sqlerrcode = geterrcode();
+    reader_shared->message[0] = '\0';
+}
+
+static void
+reader_log(ErrorData *edata)
+{
+    if (previous_log_hook)
+        previous_log_hook(edata);
+    if (edata->elevel >= ERROR && edata->sqlerrcode == reader_shared->sqlerrcode)
+        strlcpy(reader_shared->message, edata->message ? edata->message : "", sizeof(reader_shared->message));
+}
+
+void
+pg_connect_reader_main(Datum arg)
+{
+    dsm_segment *seg;
+    shm_mq *mq;
+    shm_mq_handle *mqh;
+    PgcSqlConfig config;
+    StringInfoData message;
+    ErrorContextCallback context;
+    bool done;
+
+    BackgroundWorkerUnblockSignals();
+    seg = dsm_attach(DatumGetUInt32(arg));
+    if (seg == NULL)
+        proc_exit(0);               /* the supervisor gave up on this read */
+    reader_shared = dsm_segment_address(seg);
+    previous_log_hook = emit_log_hook;
+    emit_log_hook = reader_log;
+    context.callback = reader_error_context;
+    context.arg = NULL;
+    context.previous = error_context_stack;
+    error_context_stack = &context;
+    mq = (shm_mq *) ((char *) reader_shared + MAXALIGN(sizeof(PgcReaderShared)));
+    shm_mq_set_sender(mq, MyProc);
+    mqh = shm_mq_attach(mq, seg, NULL);
+
+    BackgroundWorkerInitializeConnection(pgc_database, NULL, 0);
+    done = pgc_sql_read(&config);
+
+    initStringInfo(&message);
+    if (!done)
+        appendStringInfoChar(&message, 'B');
+    else
+    {
+        appendStringInfoChar(&message, 'S');
+        appendStringInfoChar(&message, config.installed ? 1 : 0);
+        appendStringInfoChar(&message, config.started ? 1 : 0);
+        appendBinaryStringInfo(&message, config.authority, strlen(config.authority) + 1);
+        appendBinaryStringInfo(&message, config.vpc, strlen(config.vpc) + 1);
+        appendBinaryStringInfo(&message, config.private_key, strlen(config.private_key) + 1);
+        appendBinaryStringInfo(&message, config.policy, strlen(config.policy) + 1);
+    }
+    (void) shm_mq_send(mqh, message.len, message.data, false, true);
+    explicit_bzero(message.data, message.len);
+    proc_exit(0);
+}
+
+/* Take the next NUL-terminated string from the message, or NULL if it is cut short. */
+static char *
+next_string(const char **data, const char *end)
+{
+    const char *nul = memchr(*data, '\0', end - *data);
+    char *value;
+
+    if (nul == NULL)
+        return NULL;
+    value = pstrdup(*data);
+    *data = nul + 1;
+    return value;
+}
+
+/*
+ * Parse the reader's message into config, in the current memory context. Returns 1 for
+ * a setup, 0 when a table was locked, and -1 for a message that doesn't parse.
+ */
+int
+pgc_sql_parse(const char *data, Size length, PgcSqlConfig *config)
+{
+    const char *end = data + length;
+
+    if (length == 1 && data[0] == 'B')
+        return 0;
+    if (length < 3 || data[0] != 'S')
+        return -1;
+    memset(config, 0, sizeof(*config));
+    config->installed = data[1] != 0;
+    config->started = data[2] != 0;
+    data += 3;
+    if ((config->authority = next_string(&data, end)) == NULL ||
+        (config->vpc = next_string(&data, end)) == NULL ||
+        (config->private_key = next_string(&data, end)) == NULL ||
+        (config->policy = next_string(&data, end)) == NULL || data != end)
+        return -1;
+    return 1;
 }
