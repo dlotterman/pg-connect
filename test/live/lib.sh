@@ -197,7 +197,10 @@ pg_up_sql() {
 }
 pg_restart() { # name -> seconds until pg_connect_ready()
   local c; c=$(pgname "$1")
-  podman restart -t 20 "$c" >/dev/null; wait_pg "$1"; wait_ready "$1" "${2:-180}"
+  # Called in || or $( ) contexts, where set -e doesn't apply: stop at the first failure.
+  podman restart -t 20 "$c" >/dev/null || return 1
+  wait_pg "$1" || return 1
+  wait_ready "$1" "${2:-180}"
 }
 # pg_connect_ready() turns true up to a second before a statistics sample says so: wait for that sample.
 wait_up() { for i in $(seq 100); do [ "$(pstat "$1" "state in ('up', 'fallback')" 2>/dev/null)" = t ] && return 0; sleep 0.1; done; return 1; }

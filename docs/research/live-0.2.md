@@ -89,9 +89,15 @@ client:
   and then `pg_connect_rotate_key(true)` with the printed statement in one
   transaction.
   - Registering the new key took 12 to 52 s after `unregister`.
-  - The address stayed the same.
+  - The address stayed the same in four runs, and changed to another `/96` in
+    two.
+  - The old tunnel stopped answering 0.6 s after `unregister` started in one run,
+    and 29 s after in another.
   - In every run, the gateway answered the new helper with
     `503 Service Unavailable` for up to about 25 s after the switch, and the
     helper retried until it connected.
-  - The first query with the new key ran 70 to 97 s after `unregister`. That is
-    the outage for a rotation under the same name.
+  - The first successful query with the new key arrived 70 to 97 s after
+    `unregister` started. That includes the time to register again; it isn't a
+    measure of the outage itself.
+  - A client probing once a second measured the outage once: 50 s from the
+    last successful query with the old key to the first with the new one.
