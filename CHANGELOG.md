@@ -93,6 +93,10 @@ extension and the helper are versioned separately.
 - A peer that sends a SYN and never completes the handshake is reset after
   `setup_timeout_ms`, and its backend connection is closed. Before, it held a
   session slot and a PostgreSQL connection for about two minutes.
+- The release modules load with glibc 2.33 again, as [Releases](docs/releases.md)
+  states. Built on Debian 13, the new SQL setup code needed glibc 2.38, so the
+  modules didn't load on Debian 12. The release build now fails if a module needs
+  a newer glibc.
 
 ## [0.1.2] - 2026-12-17
 

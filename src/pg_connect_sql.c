@@ -423,8 +423,8 @@ generate_key(char *private_key, char *public_key)
         ereport(ERROR, (errcode(ERRCODE_EXTERNAL_ROUTINE_EXCEPTION),
                         errmsg("the pg-connect helper did not create a key"),
                         errhint("Check that \"%s\" is the helper of this pg_connect version. The server log may say more.", pgc_helper_path())));
-    strlcpy(private_key, line, HEX_KEY_LENGTH + 1);
-    strlcpy(public_key, line + HEX_KEY_LENGTH + 1, HEX_KEY_LENGTH + 1);
+    pgc_strlcpy(private_key, line, HEX_KEY_LENGTH + 1);
+    pgc_strlcpy(public_key, line + HEX_KEY_LENGTH + 1, HEX_KEY_LENGTH + 1);
     explicit_bzero(line, sizeof(line));
 }
 
@@ -891,7 +891,7 @@ reader_log(ErrorData *edata)
     if (previous_log_hook)
         previous_log_hook(edata);
     if (edata->elevel >= ERROR && edata->sqlerrcode == reader_shared->sqlerrcode)
-        strlcpy(reader_shared->message, edata->message ? edata->message : "", sizeof(reader_shared->message));
+        pgc_strlcpy(reader_shared->message, edata->message ? edata->message : "", sizeof(reader_shared->message));
 }
 
 void
@@ -991,8 +991,8 @@ pgc_sql_parse(const char *data, Size length, PgcSqlConfig *config)
         (started_boot = next_string(&data, end)) == NULL ||
         (timeline = next_string(&data, end)) == NULL || data != end)
         return -1;
-    config->started_timeline = (uint32) strtoul(started_timeline, NULL, 10);
-    config->started_boot = strtou64(started_boot, NULL, 10);
-    config->timeline = (uint32) strtoul(timeline, NULL, 10);
+    config->started_timeline = (uint32) pgc_parse_u64(started_timeline);
+    config->started_boot = pgc_parse_u64(started_boot);
+    config->timeline = (uint32) pgc_parse_u64(timeline);
     return 1;
 }

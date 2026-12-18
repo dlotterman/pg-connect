@@ -8,11 +8,14 @@
 #   F  transports: the server forced to h3, then h2, by reload; the same psql checks on each
 #   R  reload: limits under an open session, refused and malformed settings, recovery; PostgreSQL never restarts
 #   G  payload: 8 MiB COPY each way, timings only
-#   Q  SQL setup: a second server set up only with the pg_connect functions; its key never leaves PostgreSQL
+#   Q  SQL setup: a second server set up only with the pg_connect functions; its key never leaves PostgreSQL.
+#      register --public-key prints the statement; the TLS check; autostart after a restart; key rotation
 #   S  no secrets (keys, tokens) in any log
 # Objects are named pgc-live-<name> with label app=pgc-live. KEEP=1 keeps the Connectors/bindings;
 # the gateway $GATEWAY (pgc-live) is created if missing and is never deleted by this script.
-# Env: STAGES (default ACDEFRGQS)  KEEP  PROJECT  GATEWAY  HTTP_PROXY is NOT used in containers.
+# Env: STAGES (default ACDEFRGQS)  KEEP  PROJECT  GATEWAY  DATUMCTL  REGWRAP (a command that runs
+#   pg-connect-helper register with the network settings the Datum API needs; empty: none).
+#   HTTP_PROXY is NOT used in containers.
 # Prereqs: helper/scripts/build.sh; image localhost/pgc-sup-pg18:oauth; connectd built into
 #   test/live/work/connectd from github.com/datum-cloud/connect connect-daemon (cmd/connectd), e.g.
 #   podman run --rm -e GOTOOLCHAIN=local -e GOMODCACHE=/cache/gomod -v SRC/connect-daemon:/src:ro \
@@ -145,11 +148,11 @@ if on Q && [ -n "${CADDR:-}" ]; then
   check "status before setup: sql/not_configured" '[ "$(st2)" = sql/not_configured ]'
   pub2=$(psql_srv db2 "select pg_connect_public_key()")
   check "the helper next to postgres made a key" '[[ "$pub2" =~ ^[0-9a-f]{64}$ ]]'
-  mk_connector_pub db2 "$pub2" >/dev/null; mk_binding db2 >/dev/null
-  t=$(wait_binding db2 900) || t=timeout
-  check "binding $PFX-db2 Ready ($t s)" '[ "$t" != timeout ]'
+  t0=$(now)
+  check "register --public-key prints the statement" 'reg register --name $PFX-db2 --gateway $GATEWAY --public-key "$pub2" --timeout 15m > "$W/q-register.sql" 2> "$W/q-register.err" && grep -q "^SELECT pg_connect_configure(" "$W/q-register.sql"'
+  echo "  register: $(since "$t0") s; $(grep -o 'Ready: address [^,]*' "$W/q-register.err" | tail -1)"
+  check "the printed statement runs" 'podman exec -i "$(pgname db2)" psql -X -q -U postgres -v ON_ERROR_STOP=1 < "$W/q-register.sql" >/dev/null && [ "$(st2)" != sql/not_configured ]'
   load_binding db2
-  psql_srv db2 "select pg_connect_configure('$B_AUTH', '$B_VPC')" >/dev/null
   check "pg_connect_allow() gives the gVPC network 127.0.1.17" '[ "$(psql_srv db2 "select pg_connect_allow('"'"'$B_NET'"'"')")" = 127.0.1.17 ]'
   t0=$(now); psql_srv db2 "select pg_connect_start()" >/dev/null
   t=$(wait_ready db2 180) || t=timeout; echo "  ready $t s after pg_connect_start()"
@@ -158,22 +161,92 @@ if on Q && [ -n "${CADDR:-}" ]; then
   S2=$(pstat db2 "host(address)"); echo "  server address: $S2  transport=$(pstat db2 transport)"
   echo "  first psql through the tunnel $(cli_data cli1 "$S2" db2 120 || echo TIMEOUT) s after ready"
   check "psql reaches the SQL-configured server as 127.0.1.17" '[ "$(cpsql cli1 "$S2" "select inet_client_addr()" db2)" = 127.0.1.17 ]'
+  nossl() { podman exec -e PGPASSWORD=live -e PGCONNECT_TIMEOUT=10 "$(cliname cli1)" psql -X -qAt \
+    "host=$S2 port=5432 user=postgres dbname=postgres sslmode=$1" -c "select 1" 2>&1; }
+  out=$(nossl disable || true); echo "  sslmode=disable: $(tr '\n' ' ' <<<"$out" | cut -c1-240)"
+  check "sslmode=disable: refused by the TLS check" 'grep -q "pg-connect accepts only encrypted connections" <<<"$out"'
+  check "sslmode=prefer: admitted with TLS" '[ "$(nossl prefer)" = 1 ]'
   g2=$(pstat db2 generation)
   psql_srv db2 "select pg_connect_deny('$B_NET')" >/dev/null; sleep 1
   check "pg_connect_deny(): refused, same helper" '! CT=6 cpsql cli1 "$S2" "select 1" db2 2>/dev/null && [ "$(pstat db2 generation)" = "$g2" ]'
-  psql_srv db2 "select pg_connect_allow('$B_NET')" >/dev/null; sleep 1
-  check "pg_connect_allow() again: admitted, same helper" '[ "$(cpsql cli1 "$S2" "select 1" db2)" = 1 ] && [ "$(pstat db2 generation)" = "$g2" ]'
+  src2=$(psql_srv db2 "select pg_connect_allow('$B_NET')"); sleep 1
+  check "pg_connect_allow() again: a new address ($src2), never 127.0.1.17 again" '[ "$src2" = 127.0.1.18 ]'
+  check "pg_connect_allow() again: admitted from it, same helper" '[ "$(cpsql cli1 "$S2" "select inet_client_addr()" db2)" = "$src2" ] && [ "$(pstat db2 generation)" = "$g2" ]'
   check "the server tunnel stayed up" '[ "$(pstat db2 "state in ('"'"'up'"'"','"'"'fallback'"'"')")" = t ]'
+
+  pm1=$(psql_srv db2 "select pg_postmaster_start_time()")
+  t=$(pg_restart db2) || t=timeout; echo "  restart: ready $t s after the server came back"
+  pm2=$(psql_srv db2 "select pg_postmaster_start_time()" 2>/dev/null || true)
+  check "the server restarted (new postmaster start time)" '[ -n "$pm2" ] && [ "$pm2" != "$pm1" ]'
+  check "autostart: the tunnel starts again after a restart, without pg_connect_start()" '[ "$t" != timeout ] && [ "$(st2)" = sql/ready ]'
+  wait_up db2; S2=$(pstat db2 "host(address)")
+  echo "  first psql after the restart $(cli_data cli1 "$S2" db2 120 || echo TIMEOUT) s after ready"
+
+  echo "  key rotation against Datum Connect (same device name)"
+  seed_old=$(psql_srv db2 "select private_key from pgconnect.settings" 2>/dev/null || true)
+  check "read the current SQL key (for stage S)" '[[ "$seed_old" =~ ^[0-9a-f]{64}$ ]]'
+  pub3=$(psql_srv db2 "select pg_connect_rotate_key()")
+  check "pg_connect_rotate_key() returns a new key; the tunnel keeps the old one" '[[ "$pub3" =~ ^[0-9a-f]{64}$ ]] && [ "$pub3" != "$pub2" ] && [ "$(psql_srv db2 "select pg_connect_public_key()")" = "$pub2" ] && [ "$(cpsql cli1 "$S2" "select 1" db2)" = 1 ]'
+  # A probe every second through the client measures the outage: the last success before it and the first after.
+  # It reads the address from /tmp/probe.addr, which is updated if the rotation changes it.
+  podman exec "$(cliname cli1)" sh -c "rm -f /tmp/probe.log /tmp/probe.stop; echo $S2 > /tmp/probe.addr"
+  podman exec -d -e PGPASSWORD=live "$(cliname cli1)" sh -c 'while [ ! -e /tmp/probe.stop ]; do
+    A=$(cat /tmp/probe.addr)
+    if PGCONNECT_TIMEOUT=2 psql -X -qAt "host=db.live hostaddr=$A port=5432 user=postgres dbname=postgres sslmode=verify-full sslrootcert=/ca/db2-ca.crt" -c "select 1" >/dev/null 2>&1
+    then echo "$(date +%s.%N) ok"; else echo "$(date +%s.%N) fail"; fi >> /tmp/probe.log; sleep 1; done' >/dev/null
+  sleep 3
+  # Each step needs the one before it: stop at the first failure, so the server never switches to an
+  # unregistered key or applies an empty statement.
+  rot=ok; tr0=$(now)
+  reg unregister --name $PFX-db2 > "$W/q-unregister.out" 2>&1 || rot=unregister
+  check "unregister the old device" '[ $rot = ok ]'
+  if [ $rot = ok ]; then
+    reg register --name $PFX-db2 --gateway $GATEWAY --public-key "$pub3" --timeout 15m > "$W/q-rotate.sql" 2> "$W/q-rotate.err" || rot=register
+    grep -q "^SELECT pg_connect_configure(" "$W/q-rotate.sql" 2>/dev/null || rot=register
+    check "register the new key under the same name, and it prints the statement" '[ $rot = ok ]'
+  fi
+  if [ $rot = ok ]; then
+    echo "  re-registered $(since "$tr0") s after unregister; $(grep -o 'Ready: address [^,]*' "$W/q-rotate.err" | tail -1)"
+    g3=$(pstat db2 generation)
+    check "switch key and gateway in one transaction" '{ echo "BEGIN;"; echo "SELECT pg_connect_rotate_key(true);"; cat "$W/q-rotate.sql"; echo "COMMIT;"; } | podman exec -i "$(pgname db2)" psql -X -q -U postgres -v ON_ERROR_STOP=1 >/dev/null && [ "$(psql_srv db2 "select pg_connect_public_key()")" = "$pub3" ]'
+    t=$(wait_ready db2 300) || t=timeout
+    check "the tunnel comes back with the new key" '[ "$t" != timeout ] && wait_up db2 && [ "$(pstat db2 generation)" -gt "${g3:-0}" ]'
+    S3=$(pstat db2 "host(address)"); echo "  address before $S2, after $S3"
+    podman exec "$(cliname cli1)" sh -c "echo $S3 > /tmp/probe.addr"
+    d=$(cli_data cli1 "$S3" db2 180) || d=TIMEOUT
+    echo "  first psql with the new key $d s after ready; $(since "$tr0") s after unregister started"
+    out=$(cpsql cli1 "$S3" "select inet_client_addr()" db2 2>&1 || true); echo "  after the rotation: $(tr '\n' ' ' <<<"$out" | cut -c1-200)"
+    check "psql works after the rotation" '[ "$out" = "$src2" ]'
+    seed_new=$(psql_srv db2 "select private_key from pgconnect.settings" 2>/dev/null || true)
+    check "read the new SQL key (for stage S)" '[[ "$seed_new" =~ ^[0-9a-f]{64}$ ]] && [ "$seed_new" != "$seed_old" ]'
+    S2=$S3
+  else
+    echo "  rotation stopped: $rot failed; the server keeps its old key"
+  fi
+  podman exec "$(cliname cli1)" touch /tmp/probe.stop; sleep 2
+  podman exec "$(cliname cli1)" cat /tmp/probe.log > "$W/q-probe.log" 2>/dev/null || true
+  python3 -I - "$W/q-probe.log" "$tr0" <<'PY' | sed 's/^/  /'
+import sys
+rows = [l.split() for l in open(sys.argv[1]) if l.strip()]
+t0 = float(sys.argv[2]); fails = [float(t) for t, s in rows if s == "fail"]
+if not fails: print(f"probe: {len(rows)} probes, no failure"); sys.exit()
+last_ok = max((float(t) for t, s in rows if s == "ok" and float(t) < fails[0]), default=None)
+first_ok = min((float(t) for t, s in rows if s == "ok" and float(t) > fails[-1]), default=None)
+gap = f"{first_ok - last_ok:.1f} s" if last_ok and first_ok else "not closed"
+print(f"probe: {len(rows)} probes, {len(fails)} failed; outage {gap}"
+      + (f", starting {last_ok - t0:.1f} s after unregister started" if last_ok else ""))
+PY
   psql_srv db2 "select pg_connect_stop()" >/dev/null; sleep 1
   check "pg_connect_stop() stops the tunnel" '[ "$(st2)" = sql/stopped ] && ! ready db2'
-  podman logs "$(pgname db2)" 2>&1 | grep -E 'lifecycle event=|reads its setup' | tail -8 | cut -c1-200 | sed 's/^/  log: /'
+  podman logs "$(pgname db2)" 2>&1 | grep -E 'lifecycle event=|reads its setup|refused' | tail -12 | cut -c1-200 | sed 's/^/  log: /'
 fi
 
 if on S; then
   echo; echo "== S. secrets"
   all=$(podman logs "$(pgname db1)" 2>&1; podman logs "$(cliname cli1)" 2>&1; podman logs "$(pgname db2)" 2>&1) || true
-  if seed2=$(psql_srv db2 "select private_key from pgconnect.settings" 2>/dev/null) && [ -n "$seed2" ]; then
-    check "db2 key from SQL absent from logs" '[ ${#seed2} = 64 ] && ! grep -qF "$seed2" <<<"$all"'
+  if on Q; then   # both SQL keys of db2, read before and after the rotation; never printed
+    check "db2 SQL key before the rotation absent from logs" '[[ "${seed_old:-}" =~ ^[0-9a-f]{64}$ ]] && ! grep -qF "$seed_old" <<<"$all"'
+    check "db2 SQL key after the rotation absent from logs" '[[ "${seed_new:-}" =~ ^[0-9a-f]{64}$ ]] && ! grep -qF "$seed_new" <<<"$all"'
   fi
   for k in db1 cli1; do
     check "$k private key absent from logs" '! grep -qF "$(cat "$SEC/$k.key")" <<<"$all"'

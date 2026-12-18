@@ -17,6 +17,13 @@ since() { python3 -I -c "import sys;print(round(float(sys.argv[2])-float(sys.arg
 
 DATUMCTL=${DATUMCTL:-datumctl}
 dc() { "$DATUMCTL" "$@" --project "$PROJECT"; }
+# reg register|unregister ...  -- the helper's own enrollment, with a datumctl token on stdin.
+# REGWRAP runs it with the network settings the Datum API needs here (empty: none).
+reg() {
+  local cmd=$1; shift
+  "$DATUMCTL" auth get-token | ${REGWRAP:-} "$ROOT/helper/bin/pg-connect-helper" "$cmd" \
+    --project "$PROJECT" --token-file - "$@"
+}
 
 # ---- key material (hex Ed25519 seed, 0600; the same file works for connectd and our helper) ----
 gen_key() { # name -> secrets/name.key (seed) and name.pub (public key hex); never printed
@@ -190,7 +197,10 @@ pg_up_sql() {
 }
 pg_restart() { # name -> seconds until pg_connect_ready()
   local c; c=$(pgname "$1")
-  podman restart -t 20 "$c" >/dev/null; wait_pg "$1"; wait_ready "$1" "${2:-180}"
+  # Called in || or $( ) contexts, where set -e doesn't apply: stop at the first failure.
+  podman restart -t 20 "$c" >/dev/null || return 1
+  wait_pg "$1" || return 1
+  wait_ready "$1" "${2:-180}"
 }
 # pg_connect_ready() turns true up to a second before a statistics sample says so: wait for that sample.
 wait_up() { for i in $(seq 100); do [ "$(pstat "$1" "state in ('up', 'fallback')" 2>/dev/null)" = t ] && return 0; sleep 0.1; done; return 1; }
