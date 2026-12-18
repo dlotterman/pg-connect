@@ -93,9 +93,46 @@ descriptor numbers is on the command line, where other users can read it.
 | `oauth-ca-file` | `pg_connect.oauth_ca_file` | `''` | | Optional; omitted if empty |
 | `oauth-socket` | `pg_connect.oauth_socket` | `$PGDATA/pg_connect_oauth.sock` | | Passed (resolved) whenever the issuer is set |
 | `keepalive-ms` | `pg_connect.keepalive_ms` | 5000 | Yes | TCP keepalive on tunnel and backend sockets; 1000..120000 (kernel resolution is 1 s) |
+| `require-tls` | (SQL setup) | `off` | Yes | `on` \| `off`. With `on`, refuse a peer whose session doesn't start TLS; see [The TLS check](#the-tls-check). The worker sends it only for a SQL setup |
 
 Timers apply to sessions that start after the change. Lowering a limit ends no
 session: new ones are refused until the count is below it.
+
+The helper publishes the policy file and `require-tls` as one table, so a peer is
+admitted under the old rules and the old TLS setting, or under both new ones, never
+a mix. Each session takes the TLS check from the table it is admitted under.
+Turning the check on closes every session admitted while it was off, with TLS or
+without, because the helper didn't look at them. They count as closed by a reload.
+
+### The TLS check
+
+The tunnel ends at the Connect gateway, so a session without TLS would pass the
+gateway in clear text. With `require-tls on`, the helper reads what each peer sends
+first, within `setup-timeout-ms`, before it relays anything:
+
+| The peer sends | The helper |
+| --- | --- |
+| An `SSLRequest` | Passes it to PostgreSQL. If the server answers `S`, passes that back and starts the relay. If it answers `N` (`ssl = off`), the helper doesn't pass that on, because a client with `sslmode=prefer` would then send its startup message in clear text. It answers with a `FATAL` error with SQLSTATE `28000` and closes. libpq shows only `server sent an error response during SSL exchange`; the helper's log has the reason. |
+| A TLS ClientHello (direct TLS, `sslnegotiation=direct`, PostgreSQL 17+) | Starts the relay. The helper only sees that the first byte opens a TLS handshake. |
+| A `GSSENCRequest` | Answers `N` itself, once, so that the client asks for TLS next. GSSAPI encryption isn't available with the check on. |
+| A `CancelRequest` | Passes it. It holds only a process ID and a cancel key, and most clients send it without TLS. |
+| Anything else, such as a startup message | Reads the message, answers with a `FATAL` error with SQLSTATE `28000`, and closes. |
+
+Every byte the helper reads is passed on or answered, so the relay starts at the
+next byte. A refusal is logged as `refused: ...`, at most one line a second. It isn't
+counted in `PGCS0001`.
+
+What the check does and doesn't do:
+
+- It keeps every session from running in clear text through the gateway.
+- It doesn't do or verify TLS. PostgreSQL does the handshake, and the client
+  verifies the server's certificate. Use `sslmode=verify-full` where the
+  certificate and the name allow it.
+- It can't stop a client from sending in clear text. A client set not to use TLS
+  (`sslmode=disable`) sends its startup message first. That message has the user
+  name, the database and the application name, and it passes the gateway before
+  the helper refuses it. No password or query follows. The helper never tells a
+  client to go on without TLS.
 
 ### Configuration and file checks
 
@@ -331,6 +368,8 @@ gateway as `authority` and `vpc`, the device key as `key`, and the peers as
   needs a `pg_connect_start()` after each server start, which it records too. The
   worker compares only what the setup itself recorded, so starting one setup never
   lets another start.
+- A SQL setup sends `require-tls`, `on` unless `pg_connect_configure(require_tls =>
+  false)` turned it off. A change applies to the running helper.
 - The reader needs a free `max_worker_processes` slot for the moment it runs.
 - `CREATE`, `ALTER` and `DROP DATABASE` of any database also wake the worker.
   `DROP DATABASE` and `CREATE DATABASE ... TEMPLATE` work on the setup database.

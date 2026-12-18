@@ -90,8 +90,8 @@ func TestSameTunnel(t *testing.T) {
 	}
 	a := parse()
 	if !a.SameTunnel(parse("--max-connections", "1", "--max-pending", "1", "--max-connections-per-peer", "1",
-		"--setup-timeout-ms", "1", "--drain-timeout-ms", "1", "--keepalive-ms", "1000")) {
-		t.Error("limits and timers need a new helper")
+		"--setup-timeout-ms", "1", "--drain-timeout-ms", "1", "--keepalive-ms", "1000", "--require-tls", "on")) {
+		t.Error("limits, timers and the TLS check need a new helper")
 	}
 	for _, extra := range [][]string{{"--http", "h2"}, {"--listen-port", "1"}, {"--backend", "127.0.0.2:1"}, {"--endpoint", "a:1"}} {
 		if a.SameTunnel(parse(extra...)) {

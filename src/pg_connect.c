@@ -1166,6 +1166,8 @@ build_config(StringInfo message)
     put_number(message, "setup-timeout-ms", setup_timeout_ms);
     put_number(message, "drain-timeout-ms", drain_timeout_ms);
     put_number(message, "keepalive-ms", keepalive_ms);
+    if (!files)
+        put_setting(message, "require-tls", sql_setup.require_tls ? "on" : "off");
     return fixed;
 }
 

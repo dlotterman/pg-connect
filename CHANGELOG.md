@@ -35,6 +35,11 @@ extension and the helper are versioned separately.
   The worker doesn't stay connected to it: a short-lived worker reads the setup after
   each change, so `DROP DATABASE` and `CREATE DATABASE ... TEMPLATE` work on it, and
   a missing database is the status `no_database` rather than a worker that restarts.
+- A setup with SQL refuses a peer whose session doesn't start with TLS, because the
+  tunnel ends at the Connect gateway. `pg_connect_configure(require_tls => false)`
+  turns the check off. Its arguments are now optional and `NULL` keeps a value.
+- `pg-connect-helper register --public-key` without `--key-file` prints the
+  `pg_connect_configure()` statement to run.
 - `pg-connect-helper keygen --key-file -` prints a new key instead of storing it.
 
 - `pg-connect-helper keygen` and `register --public-key` enroll a database from
