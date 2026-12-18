@@ -60,8 +60,16 @@ func tlsEnv(t *testing.T, reply byte) (*env, *fakePG) {
 		var d net.Dialer
 		return d.DialContext(ctx, "tcp", l.Addr().String())
 	}
-	e.m.SetRequireTLS(true)
+	e.setTLS(true)
 	return e, pg
+}
+
+// setTLS reloads the same rules with the TLS check on or off.
+func (e *env) setTLS(on bool) {
+	e.t.Helper()
+	if err := e.m.Reload(e.readPolicy, on); err != nil {
+		e.t.Fatal(err)
+	}
 }
 
 func request(code uint32) []byte {
@@ -230,17 +238,14 @@ func TestTLSRefusesSecondGSSRequest(t *testing.T) {
 	<-fin
 }
 
-// A server without TLS answers 'N'. A client with sslmode=prefer then sends a
-// startup message, and gets an error instead of a session in clear text.
+// A server without TLS answers 'N'. The helper doesn't pass it on: a client with
+// sslmode=prefer would then send its startup message (user name, database) in
+// clear text. It answers the SSLRequest with an error instead.
 func TestTLSServerWithoutTLS(t *testing.T) {
 	e, pg := tlsEnv(t, 'N')
 	s := e.syn(peerA)
 	_, fin := e.open(s)
 	s.peer.Write(request(sslRequest))
-	if r := readN(t, s.peer, 1); r[0] != 'N' {
-		t.Fatalf("reply %q", r)
-	}
-	s.peer.Write(startup())
 	expectRefusal(t, s.peer, "pg-connect accepts only encrypted connections, and this PostgreSQL server doesn't accept TLS.")
 	<-fin
 	if got := backendGot(t, pg); !bytes.Equal(got, request(sslRequest)) {
@@ -273,7 +278,7 @@ func TestTLSSilentPeerTimesOut(t *testing.T) {
 // turning it on applies to the next session.
 func TestTLSCheckOffAndLive(t *testing.T) {
 	e, pg := tlsEnv(t, 'S')
-	e.m.SetRequireTLS(false)
+	e.setTLS(false)
 	s := e.syn(peerA)
 	_, fin := e.open(s)
 	msg := startup()
@@ -285,7 +290,7 @@ func TestTLSCheckOffAndLive(t *testing.T) {
 	if got := backendGot(t, pg); !bytes.Equal(got, msg) {
 		t.Fatalf("backend got %x", got)
 	}
-	e.m.SetRequireTLS(true)
+	e.setTLS(true)
 	s = e.syn(peerA)
 	_, fin = e.open(s)
 	s.peer.Write(startup())
@@ -300,7 +305,7 @@ func TestTLSCheckInterruptedByReload(t *testing.T) {
 	_, fin := e.open(s)
 	waitFor(t, "session registered", func() bool { return e.m.Stats().Open == 1 })
 	*e.polText = "fd20:0:ff:b::/64 127.0.1.18\n"
-	if err := e.m.Reload(e.readPolicy); err != nil {
+	if err := e.m.Reload(e.readPolicy, true); err != nil {
 		t.Fatal(err)
 	}
 	select {
@@ -311,4 +316,68 @@ func TestTLSCheckInterruptedByReload(t *testing.T) {
 	if st := e.m.Stats(); st.ClosedByReload != 1 || st.RefusedNoTLS != 0 {
 		t.Fatalf("%+v", st)
 	}
+}
+
+// Turning the check on closes the sessions that started without it, and keeps
+// those that passed it.
+func TestTLSTurnedOnClosesSessionsWithoutCheck(t *testing.T) {
+	e, _ := tlsEnv(t, 'S')
+	checked := e.syn(peerA)
+	if d, _ := e.open(checked); d != "accept" {
+		t.Fatal(d)
+	}
+	checked.peer.Write(request(sslRequest))
+	readN(t, checked.peer, 1)
+	waitFor(t, "relay", func() bool { return e.m.Stats().Accepted == 1 })
+
+	e.setTLS(false)
+	clear := e.syn(peerB)
+	_, fin := e.open(clear)
+	msg := startup()
+	clear.peer.Write(msg)
+	readN(t, clear.peer, len(msg))
+
+	e.setTLS(true)
+	select {
+	case <-fin:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the session without TLS outlived the check")
+	}
+	if st := e.m.Stats(); st.ClosedByReload != 1 || st.Open != 1 {
+		t.Fatalf("%+v", st)
+	}
+}
+
+// The rules and the check are published together. A session whose dial spans a
+// reload takes the check from the table it is registered under: here the reload
+// that turns the check on also moves the rule, and the session is checked.
+func TestTLSPublishedWithRules(t *testing.T) {
+	e, _ := tlsEnv(t, 'S')
+	e.setTLS(false)
+	inDial, release := make(chan struct{}), make(chan struct{})
+	dial := e.m.dial
+	e.m.dial = func(ctx context.Context, src netip.Addr, b netip.AddrPort) (net.Conn, error) {
+		close(inDial)
+		<-release
+		return dial(ctx, src, b)
+	}
+	s := e.syn(peerA)
+	done := make(chan string, 1)
+	go func() { d, _ := e.open(s); done <- d }()
+	<-inDial
+	// Same source for peer A, a new rule for another prefix, and the check on.
+	*e.polText = defaultPolicy + "fd20:0:ff:c::/64 127.0.1.19\n"
+	if err := e.m.Reload(e.readPolicy, true); err != nil {
+		t.Fatal(err)
+	}
+	if tb := e.pol.Table(); !tb.RequireTLS || tb.Len() != 3 {
+		t.Fatalf("table: TLS %v, %d rules", tb.RequireTLS, tb.Len())
+	}
+	close(release)
+	if d := <-done; d != "accept" {
+		t.Fatal(d)
+	}
+	s.peer.Write(startup())
+	expectRefusal(t, s.peer, "pg-connect accepts only encrypted connections.")
+	waitFor(t, "refusal counted", func() bool { return e.m.Stats().RefusedNoTLS == 1 })
 }

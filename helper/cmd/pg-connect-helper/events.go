@@ -91,19 +91,20 @@ func (l *tunnelLoop) run() (code int, runEnded bool) {
 }
 
 // reconfigure applies a new configuration to the running tunnel, all of it or
-// none of it. The worker restarts the helper for changes to anything else.
+// none of it. The peer rules and the TLS check are published as one table, so no
+// peer is admitted under a mix of old and new; limits and timers follow. The
+// worker restarts the helper for changes to anything else.
 func (l *tunnelLoop) reconfigure(cfg *config.Config) {
 	if !l.cfg.SameTunnel(*cfg) {
 		l.log.Error("configuration not applied: it changes settings that need a new helper")
 		return
 	}
-	if err := l.mgr.Reload(cfg.ReadPolicy); err != nil {
+	if err := l.mgr.Reload(cfg.ReadPolicy, cfg.RequireTLS); err != nil {
 		l.log.Error("policy reload failed; keeping the old table and limits", "err", err)
 		return
 	}
 	l.limiter.SetLimits(limits(cfg))
 	l.mgr.SetTimeouts(cfg.SetupTimeout, cfg.Keepalive)
-	l.mgr.SetRequireTLS(cfg.RequireTLS)
 	l.cfg = cfg
 	st := l.mgr.Stats()
 	l.log.Info("policy reloaded", "generation", st.PolicyGeneration, "rules", st.PolicyRules,

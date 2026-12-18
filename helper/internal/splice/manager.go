@@ -36,8 +36,7 @@ type Options struct {
 	Port         uint16        // the service port on the gVPC address
 	SetupTimeout time.Duration // initial value, see SetTimeouts
 	Keepalive    time.Duration // initial value, see SetTimeouts
-	RequireTLS   bool          // initial value, see SetRequireTLS
-	Policy       *policy.Live
+	Policy       *policy.Live  // the rules and the TLS check, see Reload
 	Limiter      *admission.Limiter
 	Log          *slog.Logger
 }
@@ -49,7 +48,6 @@ type Manager struct {
 	bo     Backoff
 
 	setupTimeout, keepaliveEvery atomic.Int64 // time.Duration
-	requireTLS                   atomic.Bool
 
 	// dial is replaceable by in-package tests.
 	dial func(ctx context.Context, src netip.Addr, backend netip.AddrPort) (net.Conn, error)
@@ -80,12 +78,8 @@ func New(o Options) *Manager {
 	m.ctx, m.cancel = context.WithCancel(context.Background())
 	m.dial = m.dialBackend
 	m.SetTimeouts(o.SetupTimeout, o.Keepalive)
-	m.SetRequireTLS(o.RequireTLS)
 	return m
 }
-
-// SetRequireTLS turns the TLS check on or off for sessions that start from now on.
-func (m *Manager) SetRequireTLS(on bool) { m.requireTLS.Store(on) }
 
 // SetTimeouts changes the dial deadline and the keepalive interval for
 // sessions that start from now on.
@@ -169,22 +163,26 @@ func (m *Manager) sessionList() []*session {
 	return l
 }
 
-// Reload reads the policy through read. A bad file keeps the old table and changes
-// nothing. Otherwise every live session whose peer no longer maps to the
-// loopback source it was dialed from (remapped, or no rule) is closed. A
-// session that stays now counts against the rule its peer matches, so a
-// narrowed or merged rule's per-rule limit covers it.
-func (m *Manager) Reload(read func() ([]byte, error)) error {
-	if err := m.o.Policy.Reload(read); err != nil {
+// Reload reads the policy through read and publishes it with requireTLS as one
+// table, so that no peer is ever admitted under the new rules and the old TLS
+// setting, or the reverse. A bad file keeps the old table and changes nothing.
+// Otherwise every live session whose peer no longer maps to the loopback source
+// it was dialed from (remapped, or no rule) is closed, and so is every session
+// admitted without the TLS check if the check is now on. A session that stays
+// now counts against the rule its peer matches, so a narrowed or merged rule's
+// per-rule limit covers it.
+func (m *Manager) Reload(read func() ([]byte, error), requireTLS bool) error {
+	if err := m.o.Policy.Reload(read, requireTLS); err != nil {
 		return err
 	}
 	// The new table is stored before the lock is taken, and a session is
 	// registered under the lock after re-checking the table: a session is
 	// either in this sweep or was admitted against the new table.
 	m.mu.Lock()
+	t := m.o.Policy.Table()
 	var victims []*session
 	for ss := range m.sessions {
-		if r, ok := m.o.Policy.Lookup(ss.peer); !ok || r.Source != ss.source {
+		if r, ok := t.Lookup(ss.peer); !ok || r.Source != ss.source || t.RequireTLS && !ss.requireTLS {
 			victims = append(victims, ss)
 		} else {
 			ss.permit.Move(r.Prefix)
@@ -335,10 +333,14 @@ func (m *Manager) HandleSYN(s SYN) {
 
 	ss := &session{peer: peer, source: rule.Source, local: local.Addr(), b: b, permit: permit}
 	m.mu.Lock()
-	cur, still := m.o.Policy.Lookup(peer)
+	t := m.o.Policy.Table()
+	cur, still := t.Lookup(peer)
 	valid := m.addrSet && !m.draining && m.addr == local.Addr() && still && cur.Source == rule.Source
 	if valid {
 		permit.Move(cur.Prefix) // a reload during the dial may have changed the rule, not the source
+		// The TLS check comes from the table the session is registered under; a
+		// later reload that turns it on closes the session if it skipped the check.
+		ss.requireTLS = t.RequireTLS
 		m.sessions[ss] = struct{}{}
 	}
 	m.mu.Unlock()
@@ -371,7 +373,7 @@ func (m *Manager) HandleSYN(s SYN) {
 		ss.dispose(c)
 		return
 	}
-	if m.requireTLS.Load() {
+	if ss.requireTLS {
 		// A session closed meanwhile (reload, address change, drain) was counted there.
 		if why := m.startTLS(ss); why != "" {
 			if !ss.closeWith("no TLS", false) {
@@ -425,6 +427,7 @@ type session struct {
 	peer, source, local netip.Addr
 	b                   net.Conn
 	permit              *admission.Permit // released by the admission path; moved by Reload
+	requireTLS          bool              // set once, under Manager.mu, before the session is registered
 	up, down            atomic.Uint64     // bytes peer to backend, backend to peer
 
 	mu     sync.Mutex

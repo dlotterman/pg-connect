@@ -174,7 +174,14 @@ check "require_tls: direct TLS (sslnegotiation=direct) passes" \
 sql "select pg_connect_configure(require_tls => false)" >/dev/null; sleep 1
 check "require_tls => false: clear text reaches pg_hba.conf, same helper" \
   'grep -q "no encryption" <<<"$(cpsql "sslmode=disable" "select 1")" && [ "$(gen)" = "$g_tls" ]'
+# A session admitted with the check off wasn't looked at, even with TLS: turning the
+# check on closes it. The backend sees the client gone at its next connection check.
+podman exec -d -e PGPASSWORD=e2e $PG psql -X -q "host=db.test hostaddr=127.0.0.1 port=6432 user=postgres dbname=postgres sslmode=require application_name=unchecked options=-cclient_connection_check_interval=200" -c "select pg_sleep(60)"
+n_unchecked() { sql "select count(*) from pg_stat_activity where application_name = 'unchecked'"; }
+for i in $(seq 50); do [ "$(n_unchecked)" = 1 ] && break; sleep 0.2; done
 sql "select pg_connect_configure(require_tls => true)" >/dev/null; sleep 1
+check "require_tls => true closes the session admitted without the check" \
+  'for i in $(seq 50); do [ "$(n_unchecked)" = 0 ] && break; sleep 0.2; done; [ "$(n_unchecked)" = 0 ] && [ "$(gen)" = "$g_tls" ]'
 check "require_tls => true: refused again" 'grep -q "pg-connect accepts only encrypted connections" <<<"$(cpsql "sslmode=disable" "select 1")"'
 check "peer B (not allowed yet) is refused" '! tpsql 6433 "select 1" 2>/dev/null'
 g3=$(gen)

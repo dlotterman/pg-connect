@@ -334,12 +334,21 @@ ends at the Connect gateway, so a session without TLS would pass the gateway in 
 text. A general `host` rule in `pg_hba.conf` doesn't require TLS, so the helper checks.
 
 - Clients connect with `sslmode=require` or stronger, as for any server with TLS.
-  `sslmode=prefer`, the libpq default, also works when the server has `ssl = on`.
+  Use `sslmode=verify-full` where the certificate and the name allow it: the
+  helper only checks that a session starts TLS, and the client checks the
+  certificate. `sslmode=prefer`, the libpq default, also works when the server
+  has `ssl = on`.
 - Without TLS, the client gets `FATAL: pg-connect accepts only encrypted
   connections`. The server log says `refused` with the peer's address.
+- If the server has `ssl = off`, every client gets `server sent an error response
+  during SSL exchange`, and the server log says to turn on `ssl`.
+- A client with `sslmode=disable` sends its user name and database name before the
+  refusal, in clear text. Set clients to use TLS.
 - A client that would prefer GSSAPI encryption is told it isn't available, and asks
   for TLS next. `gssencmode=require` fails.
 - A query cancel request without TLS passes: it holds only a process ID and a key.
+
+Turning the check back on closes the sessions that started while it was off.
 
 To turn the check off, for example to use GSSAPI encryption or a `hostssl` rule
 that covers every source address, run:

@@ -32,12 +32,19 @@ const (
 )
 
 // startTLS reads what the peer sends first and lets the session continue only if
-// it starts TLS, so that nothing passes the Connect gateway in clear text. It
-// returns "" to relay the session, or why it was refused.
+// it starts TLS, so that no session runs in clear text through the Connect
+// gateway. It returns "" to relay the session, or why it was refused.
+//
+// It can't stop a client from sending in clear text: a client set not to use TLS
+// sends its startup message (user name, database) first, and that has passed the
+// gateway before the helper reads and refuses it. The helper never asks a client
+// to go on without TLS.
 //
 // It allows:
 //   - an SSLRequest that the server accepts ('S');
-//   - a TLS ClientHello, for direct TLS;
+//   - a TLS ClientHello, for direct TLS. The helper only sees that the bytes look
+//     like TLS: PostgreSQL does the handshake, and the client verifies the
+//     server's certificate (sslmode=verify-full);
 //   - a CancelRequest, which carries only a process ID and a key, and which most
 //     clients send without TLS.
 //
@@ -83,16 +90,19 @@ func (m *Manager) startTLS(ss *session) string {
 			if _, err := io.ReadFull(ss.b, reply[:]); err != nil {
 				return "the backend didn't answer the SSLRequest"
 			}
-			if _, err := toPeer.Write(reply[:]); err != nil {
-				return "the peer closed"
-			}
 			if reply[0] == 'S' {
+				if _, err := toPeer.Write(reply[:]); err != nil {
+					return "the peer closed"
+				}
 				return ""
 			}
-			// The server doesn't do TLS. A client that would go on without it sends a
-			// startup message next: read it, so that the error reaches the client.
-			if reply[0] == 'N' && readMessage(ss.c) {
+			// The server doesn't do TLS. Passing its 'N' on would let a client with
+			// sslmode=prefer send its startup message in clear text, so the client gets
+			// an error instead. libpq doesn't show the text of an error received
+			// during TLS negotiation, so the log carries the reason too.
+			if reply[0] == 'N' {
 				refuse(toPeer, serverNoTLSMessage)
+				return "the PostgreSQL server doesn't accept TLS: turn on ssl in postgresql.conf"
 			}
 			return fmt.Sprintf("the PostgreSQL server answered the SSLRequest with %q, not TLS", reply[0])
 		case code == gssEncRequest && length == 8 && !declinedGSS:
@@ -116,16 +126,6 @@ func (m *Manager) startTLS(ss *session) string {
 			return "the peer's session didn't start with TLS"
 		}
 	}
-}
-
-// readMessage reads one length-prefixed message from the peer and drops it.
-func readMessage(r io.Reader) bool {
-	var length [4]byte
-	if _, err := io.ReadFull(r, length[:]); err != nil {
-		return false
-	}
-	n := binary.BigEndian.Uint32(length[:])
-	return n >= 4 && n <= maxStartup && discard(r, int64(n-4))
 }
 
 func discard(r io.Reader, n int64) bool {
