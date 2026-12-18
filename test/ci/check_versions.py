@@ -41,7 +41,9 @@ if not re.search(rf"^## \[{re.escape(control)}\]", changelog, re.M) and not re.s
 
 # Operator guides must not name another version. An upgrade names no target, so that
 # it always reaches the version installed.
-for doc in ["README.md", *sorted(str(p.relative_to(root)) for p in (root / "docs").glob("*.md"))]:
+# The release build runs this in a copy without the guides; it checks what is there.
+guides = [root / "README.md", *sorted((root / "docs").glob("*.md"))]
+for doc in (str(p.relative_to(root)) for p in guides if p.is_file()):
     for n, line in enumerate((root / doc).read_text().splitlines(), 1):
         if re.search(r"UPDATE\s+TO\s+'", line):
             problems.append(f"{doc}:{n}: use ALTER EXTENSION pg_connect UPDATE without a version")
