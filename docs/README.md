@@ -4,16 +4,16 @@
 
 ## Get started
 
-- [Installation](install.md): build from source, turn on the worker, check readiness, and uninstall.
+- [Installation](install.md): build from source, turn on the worker, check readiness, move a setup to SQL, and uninstall.
 - [Run in a container](container.md): build an image from the official PostgreSQL image, and run it.
 - [Releases](releases.md): install from a release tarball, or build one.
-- [First connection](first-connection.md): go from a Datum project to a working `psql` session, from a Compute workload or another machine.
+- [First connection](first-connection.md): set up the tunnel with SQL, and go from a Datum project to a working `psql` session, from a Compute workload or another machine.
 
 ## Configure and operate
 
-- [Configuration](configuration.md): every `pg_connect.*` setting, the `register` command, file checks, and recovery when the helper or a peer goes away.
+- [Configuration](configuration.md): the SQL functions, the `register` command, every `pg_connect.*` setting, the setup in `postgresql.conf`, and recovery when the helper or a peer goes away.
 - [Authentication](authentication.md): `pg_hba.conf` rules for each peer with SCRAM, and Datum identity login over OAuth (lab only).
-- [Operations](operations.md): readiness, statistics, logs, exit codes, policy changes, key rotation, revocation, and known Connect behavior.
+- [Operations](operations.md): readiness, statistics, logs, exit codes, peer changes, key rotation, revocation, and known Connect behavior.
 
 ## Understand and contribute
 

@@ -38,9 +38,13 @@ and nothing runs as root.
 
 - **The postmaster** registers a background worker, `pg_connect supervisor`,
   when `pg_connect` is preloaded and `pg_connect.enabled` is on. Only
-  `enabled` and `helper_path` are fixed at server start.
-- **The worker** checks the helper binary and the files, then forks and execs
-  the helper:
+  `enabled`, `database` and `helper_path` are fixed at server start.
+- **The worker** gets the setup. In a SQL setup, it starts a short-lived worker
+  that reads the extension's tables in `pg_connect.database` and passes the setup
+  back through shared memory, at start and after each committed change. The
+  supervisor itself never connects to a database. In a setup in `postgresql.conf`,
+  it reads the settings and checks the files.
+- **The worker** then checks the helper binary, and forks and execs the helper:
 
   ```text
   pg-connect-helper pgc-supervised-v2 --status-fd 3 --config-fd 4
@@ -66,16 +70,18 @@ exit codes.
 
 Signals:
 
-- `pg_reload_conf()` makes the worker read its settings again and send them to the
-  helper. The helper applies a new policy, limits, and timers while sessions stay
-  open. For other settings, the worker restarts the helper.
+- A committed SQL change, or `pg_reload_conf()`, makes the worker read the setup
+  again and send it to the helper. The helper applies new peers, the TLS check,
+  limits, and timers while sessions stay open. For other settings, such as the
+  gateway or the key, the worker restarts the helper.
 - SIGINT to the worker restarts the helper.
 - At server shutdown the worker sends SIGTERM. The helper stops accepting,
   lets sessions finish for up to `drain_timeout_ms`, then resets the rest. The
   worker kills it 2 seconds after that.
 
 `CREATE EXTENSION` only adds the SQL functions to one database. The worker and
-the helper belong to the cluster. Dropping the extension does not stop them.
+the helper belong to the cluster. In a SQL setup, dropping the extension in
+`pg_connect.database` stops the tunnel; in a setup in `postgresql.conf`, it doesn't.
 
 The full interface is in the [helper contract](helper-contract.md).
 
@@ -91,15 +97,19 @@ The full interface is in the [helper contract](helper-contract.md).
    device or kernel route is required.
 3. IP packets arrive as CONNECT-IP datagrams. When a SYN arrives, the helper
    decides before it answers:
-   - a source that matches no policy rule gets a reset;
+   - a source that matches no admitted prefix gets a reset;
    - limits are checked: `max_pending`, `max_connections`,
      `max_connections_per_peer`. A refusal is a reset;
    - the helper connects to PostgreSQL (`backend_address`, `127.0.0.1:5432`)
-     from the rule's loopback source, within `setup_timeout_ms`. If that fails,
+     from the prefix's loopback address, within `setup_timeout_ms`. If that fails,
      the peer gets a reset.
-4. The helper checks the address and policy again in case either changed
-   during the dial. If both still allow this connection, it completes the
-   peer handshake and copies data in both directions.
+4. The helper checks the address and the admitted prefixes again in case either
+   changed during the dial. If both still allow this connection, it completes the
+   peer handshake.
+5. In a SQL setup, the helper reads the peer's first message, within
+   `setup_timeout_ms`, and refuses a session that doesn't start TLS. See
+   [the TLS check](helper-contract.md#the-tls-check). Then it copies data in both
+   directions.
 
 A peer refused at the initial policy or limit check never reaches PostgreSQL.
 PostgreSQL sees the rule's loopback source in `inet_client_addr()`. Peers
@@ -115,12 +125,16 @@ and server restarts in the live tests.
 
 ## Credentials
 
-- **Device key.** `pg_connect.key_file` holds an Ed25519 seed (64 hex
-  characters, mode 0600, owned by the PostgreSQL OS user). `register` creates
-  it; Datum's `connectd` reads the same format.
+- **Device key.** An Ed25519 seed. In a SQL setup, `pg_connect_public_key()`
+  creates it in the table `pgconnect.settings`, which only a superuser can read.
+  Physical backups and standbys hold it; `pg_dump` and logical replication don't.
+  The worker passes it to the helper over fd 4. In a setup in `postgresql.conf`,
+  `pg_connect.key_file` holds it (64 hex characters, mode 0600, owned by the
+  PostgreSQL OS user), and `register` creates it; Datum's `connectd` reads the
+  same format.
 - **Tokens.** For each connection attempt the helper signs a fresh `dck1`
   token with the key, bound to the gateway and the `vpc`, valid for 120
-  seconds. The key itself never leaves the file.
+  seconds. The key itself never leaves the server.
 - **No Datum API access at runtime.** Only `register` and `unregister` call the
   Datum API, with a service account file or an access token that you give them.
   They can run on another machine. The running helper holds no Datum account
@@ -134,13 +148,16 @@ and server restarts in the live tests.
 
 - **Connect** decides which devices join the network. Deleting a device's
   binding or Connector cuts it off.
-- **The policy file** trusts the source address of each packet, as the network
+- **The admitted prefixes** trust the source address of each packet, as the network
   delivers it. It decides who may reach PostgreSQL's port. It is not a
   cryptographic identity at the database.
 - **PostgreSQL** still decides who logs in and what they may do. Use
   `hostssl` rules and clients with `sslmode=verify-full`. TLS runs end to end
   between the client and PostgreSQL; the helper and Connect see only encrypted
-  bytes.
+  bytes. In a SQL setup, the helper refuses sessions that don't start TLS.
+- **A restored copy** of the data holds the device key. `pg_connect.autostart`
+  keeps it from starting the tunnel by itself and taking the session from
+  production. See [restored copies and failover](configuration.md#restored-copies-and-failover).
 - **The helper runs as the PostgreSQL OS user.** The process boundary is not a
   privilege sandbox.
 - **OAuth tokens** (optional, PostgreSQL 18+) go from the validator module to
@@ -150,14 +167,15 @@ and server restarts in the live tests.
 ## Not supported
 
 - IPv4 device addresses. The helper exits if Connect assigns one.
-- High availability. Two servers with the same key take the session from each
-  other; one parks. A standby is not a Connect device.
+- Running two servers at once. Two servers with the same key take the session
+  from each other; one parks. A standby isn't a Connect device until it's
+  promoted, and `pg_connect.autostart` decides whether it then starts the tunnel.
 - Automatic private DNS names. Connect doesn't name devices, so use
   `register --dns-name` to publish one.
 - Session migration. A helper restart resets its tunnelled sessions, so a lost
   reply to `COMMIT` can leave the outcome unknown to the client.
-- A different limit for each policy rule (`max_connections_per_peer` applies
-  to every rule alike), idle timeouts, and policy rules by anything other than
+- A different limit for each prefix (`max_connections_per_peer` applies
+  to every prefix alike), idle timeouts, and admission by anything other than
   an IPv6 source prefix.
 - Platforms other than Linux, and managed PostgreSQL services that do not allow
   `shared_preload_libraries` and a helper binary.

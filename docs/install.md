@@ -3,8 +3,8 @@
 [Documentation](README.md) · [Project overview](../README.md)
 
 This guide shows you how to build pg-connect from source, install it into a
-PostgreSQL server, turn on the worker, and check that it's ready. To set up the
-Datum side, follow [First connection](first-connection.md). To run PostgreSQL in a
+PostgreSQL server, and turn on the worker. To set up the tunnel and the Datum side,
+follow [First connection](first-connection.md). To run PostgreSQL in a
 container, see [Run in a container](container.md) instead.
 
 ## Prerequisites
@@ -105,13 +105,22 @@ FROM pg_extension WHERE extname = 'pg_connect';
 
 Both versions should be `0.2.0`. The update keeps the existing functions and
 grants, and adds the [SQL setup](configuration.md#set-up-with-sql) functions. A
-worker set up in `postgresql.conf` keeps using those settings.
+worker set up in `postgresql.conf` keeps using those settings. To move to a setup
+with SQL, see [Move a setup to SQL](#move-a-setup-to-sql).
 
 ## Enable the worker
 
-The worker belongs to the cluster and starts from `postgresql.conf`.
-`CREATE EXTENSION` only adds SQL functions to a database and doesn't start the
-worker.
+The worker belongs to the cluster, so the library must be preloaded. Add it to
+`shared_preload_libraries` in `postgresql.conf`, appending to any existing list, and
+restart PostgreSQL:
+
+```conf
+shared_preload_libraries = 'pg_connect'
+```
+
+```sh
+sudo systemctl restart postgresql
+```
 
 ```mermaid
 flowchart LR
@@ -120,74 +129,108 @@ flowchart LR
   helper <-->|"loopback TCP"| backend["PostgreSQL backend"]
 ```
 
-You need a device key, the Connect `authority` and `vpc`, and a policy file.
-`pg-connect-helper register` [creates the first three](first-connection.md#2-register-the-database).
-Then add these settings:
+This is the only restart. The worker starts with the server and waits for a setup.
+The helper defaults to `pg-connect-helper` in the directory of the `postgres`
+program, where `make install` puts it; `pg_connect.helper_path` names another one.
+PostgreSQL must accept TCP on `127.0.0.1:5432` (the default
+`listen_addresses = 'localhost'` does), or set `pg_connect.backend_address`.
 
-```conf
-shared_preload_libraries = 'pg_connect'   # append to any existing list
-include '/etc/postgresql/pg-connect.conf' # key_file, authority, vpc from register
-pg_connect.enabled = on
-pg_connect.helper_path = '/usr/lib/postgresql/18/bin/pg-connect-helper'
-pg_connect.policy_file = '/etc/postgresql/pg-connect.policy'
-client_connection_check_interval = 1000
-```
+## Check the worker
 
-- Use your installation's `pg_config --bindir` in `helper_path`.
-- `client_connection_check_interval` lets a busy backend notice that its peer
-  went away. See [when a peer disappears](configuration.md#when-a-peer-disappears).
-- PostgreSQL must accept TCP on `127.0.0.1:5432` (the default
-  `listen_addresses = 'localhost'` does), or set `pg_connect.backend_address`.
-
-The first start needs a server restart. Later, most settings
-[change without one](configuration.md#apply-a-change). A missing or invalid setting
-stops the server from starting, with a message that names it.
-[Configuration](configuration.md) lists every setting.
-
-Restart PostgreSQL with your service manager, for example:
-
-```sh
-sudo systemctl restart postgresql
-```
-
-## Check readiness
-
-As a database superuser, in a database of your choice:
+As a database superuser, in the `postgres` database:
 
 ```sql
 CREATE EXTENSION pg_connect;
-SELECT pg_connect_version();   -- 0.2.0
+SELECT pg_connect_version();         -- 0.2.0
+SELECT * FROM pg_connect_status();   -- sql | not_configured | ...
+```
+
+- `pg_connect` is not a trusted extension, so a superuser must create it.
+- The worker reads a SQL setup from the database that `pg_connect.database` names,
+  `postgres` by default. In other databases, the extension only adds the status
+  functions.
+- `not_configured` means that the worker runs and waits for the setup.
+  [First connection](first-connection.md#2-turn-on-the-worker-and-create-the-key)
+  continues from here.
+
+## Check readiness
+
+Once the tunnel is set up and started:
+
+```sql
 SELECT pg_connect_ready();     -- t once the helper serves its gVPC address
 SELECT stale, state, transport, listener_bound, address FROM pg_connect_stats();
 ```
 
-- `pg_connect` is not a trusted extension, so a superuser must create it. It
-  only adds the SQL functions to that database.
-- `pg_connect_ready()` is true once the current helper has its address and
-  serves it. For current tunnel health, check that `stale` is false,
-  `listener_bound` is true and `state` is `up` or `fallback`.
+`pg_connect_ready()` is true once the current helper has its address and serves it.
+For current tunnel health, check that `stale` is false, `listener_bound` is true and
+`state` is `up` or `fallback`.
 
-To let a monitoring role call the two restricted functions, grant it access:
+To let a monitoring role call the restricted functions, grant it access:
 
 ```sql
 GRANT EXECUTE ON FUNCTION pg_connect_ready() TO monitoring;
 GRANT EXECUTE ON FUNCTION pg_connect_stats() TO monitoring;
+GRANT EXECUTE ON FUNCTION pg_connect_status() TO monitoring;
 ```
 
-If readiness stays false, look for `pg_connect lifecycle` lines in the server
-log. [Operations](operations.md) explains them.
+If readiness stays false, look at `pg_connect_status()` and for
+`pg_connect lifecycle` lines in the server log. [Operations](operations.md)
+explains them.
+
+## Move a setup to SQL
+
+A worker set up in `postgresql.conf` keeps that setup until you remove the tunnel
+settings. The SQL setup makes its own key, so it is a new device in Datum. To move
+without an outage, register it under a new name and switch clients over:
+
+1. In the database that `pg_connect.database` names, create or
+   [update](#upgrade-from-an-earlier-version) the extension, and get the new
+   public key:
+
+   ```sql
+   SELECT pg_connect_public_key();
+   ```
+
+2. Register it under a new name, without `--dns-name`, and run the statement that
+   `register` prints:
+
+   ```sh
+   pg-connect-helper register --project my-project --name db1-sql \
+       --credentials-file "$HOME/datum.json" --public-key PUBLIC_KEY
+   ```
+
+3. Admit each line of the policy file with the same loopback address, so that
+   `pg_hba.conf` keeps working, and start:
+
+   ```sql
+   SELECT pg_connect_allow('fd12:3456:789a::/48', '127.0.1.17');
+   SELECT pg_connect_start();
+   ```
+
+   While the tunnel settings are in `postgresql.conf`, the worker ignores these.
+4. Remove `authority`, `vpc`, `key_file`, `grant_file` and `policy_file` from
+   `postgresql.conf`, including the file that `register` wrote, and restart
+   PostgreSQL. The worker now uses the SQL setup and the new device's address.
+5. Remove the old device with `unregister --name db1`. If it had a DNS name, run
+   `register` for the new device again with `--dns-name`, so the name follows the
+   new address. Delete the old key file and the policy file.
+
+This sequence hasn't been tested as a whole.
 
 ## Uninstall
 
-1. Turn the worker off: remove `pg_connect` from `shared_preload_libraries` (or
-   set `pg_connect.enabled = off`) and restart PostgreSQL.
-2. In each database where you created it:
+1. In the database that `pg_connect.database` names, drop the extension. In a SQL
+   setup, this stops the tunnel and deletes the device key:
 
    ```sql
    DROP EXTENSION pg_connect;
    ```
 
-   This alone does not stop the worker.
+   Drop it in the other databases where you created it too. In a setup in
+   `postgresql.conf`, dropping the extension doesn't stop the worker.
+2. Turn the worker off: remove `pg_connect` from `shared_preload_libraries` (or
+   set `pg_connect.enabled = off`) and restart PostgreSQL.
 3. Remove the installed files:
 
    ```sh
@@ -199,16 +242,17 @@ log. [Operations](operations.md) explains them.
 
    ```sh
    pg-connect-helper unregister --project my-project --name db1 \
-       --credentials-file /var/lib/postgresql/datum.json
+       --credentials-file "$HOME/datum.json"
    ```
 
-   Run this before you uninstall the helper, or from another machine that has it.
+   Run this from any machine that has the helper.
 
-5. Delete the key file, the policy file, and the settings file that you included.
+5. In a setup in `postgresql.conf`, delete the key file, the policy file, and the
+   settings file that you included.
 
 `make clean` removes build output, including `helper/bin/pg-connect-helper`.
 
 ## What's next
 
-- [First connection](first-connection.md): register the database, admit a peer, and connect.
+- [First connection](first-connection.md): create the key, register the database, admit a peer, and connect.
 - [Authentication](authentication.md): write `pg_hba.conf` rules for each peer.

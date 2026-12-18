@@ -2,7 +2,7 @@
 
 [Research notes](README.md) · [Documentation](../README.md)
 
-Status: accepted on 2026-12-17. Steps 1 to 3 are built; see the list at the end.
+Status: accepted on 2026-12-17. All four steps are built; see the list at the end.
 Statements marked *measured* were tested on PostgreSQL 15 and 19 with a small test extension.
 
 ## Goal
@@ -157,7 +157,9 @@ Each step is one pull request that leaves the extension working:
 3. `pg_connect.autostart` and `pg_connect.instance`, the TLS check, and `register` output as SQL.
    - Step 3a: `pg_connect.autostart` and `pg_connect.instance`. Built; see below.
    - Steps 3b and 3c: the TLS check and `register` output as SQL. Built; see below.
-4. The guides, with SQL as the main path.
+4. The guides, with SQL as the main path. Built: the guides set up with SQL, and
+   describe a setup in `postgresql.conf` as the alternative. `test/container/run.sh`
+   follows the SQL steps of the container guide on PostgreSQL 15 to 19.
 
 ## Built in step 2
 

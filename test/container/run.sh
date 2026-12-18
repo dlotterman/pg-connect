@@ -1,7 +1,7 @@
 #!/bin/bash
 # Build the Containerfile and follow docs/container.md with the result:
-#   start the plain image, load a device key, policy, certificate and settings from a
-#   volume, restart, and check that PostgreSQL launches the packaged helper.
+#   start the plain image, load a certificate and settings from a volume, restart, set
+#   up the tunnel with SQL, and check that PostgreSQL launches the packaged helper.
 # There is no network at run time, so the helper cannot join a gVPC. To test the tunnel
 # in the same image: IMG=localhost/pgc-container-pg18 test/e2e/run.sh
 #   test/container/run.sh [MAJOR...]           default: 18
@@ -23,6 +23,8 @@ sql() { $podman exec "$name" psql -X -qAt -U postgres -c "$1"; }
 # The entrypoint's temporary server does not listen on TCP, so this waits for the real one.
 wait_up() { for _ in $(seq 120); do $podman exec "$name" pg_isready -q -h 127.0.0.1 && return 0; sleep 0.5; done; return 1; }
 # grep reads to the end (no -q): with pipefail, a broken pipe in "podman logs" would hide a match.
+# The status passes through reading and starting; wait for the expected one.
+status_is() { for _ in $(seq 40); do [ "$(sql "select mode, state from pg_connect_status()" 2>/dev/null)" = "$1" ] && return 0; sleep 0.5; done; return 1; }
 logged() { for _ in $(seq 40); do $podman logs "$name" 2>&1 | grep -F "$1" >/dev/null && return 0; sleep 0.5; done; return 1; }
 
 for n in "${@:-18}"; do
@@ -39,22 +41,12 @@ for n in "${@:-18}"; do
        test -s /etc/ssl/certs/ca-certificates.crt
        ! command -v gcc && ! command -v go"'
 
-  # The files a user prepares. register writes the host path of the key, as here;
-  # server.conf replaces it with the path in the container.
+  # The files a user prepares: no device key, no policy.
   config=$tmp/$n; mkdir "$config"
-  head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > "$config/device.key"
-  printf "%s\n" "pg_connect.key_file = '$config/device.key'" "pg_connect.authority = 'gw.example.invalid'" \
-    "pg_connect.vpc = 'ns/vpc'" > "$config/pg-connect.conf"
-  echo 'fd12:3456:789a::/48 127.0.1.17' > "$config/policy"
   openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 2 -subj "/CN=db1.datum.internal" \
     -keyout "$config/server.key" -out "$config/server.crt" 2>/dev/null
   cat > "$config/server.conf" <<CONF
-include 'pg-connect.conf'
 shared_preload_libraries = 'pg_connect'
-pg_connect.enabled = on
-pg_connect.helper_path = '/usr/lib/postgresql/$n/bin/pg-connect-helper'
-pg_connect.key_file = '/etc/pg-connect/device.key'
-pg_connect.policy_file = '/etc/pg-connect/policy'
 client_connection_check_interval = 1000
 ssl = on
 ssl_cert_file = '/etc/pg-connect/server.crt'
@@ -82,8 +74,19 @@ HBA
   check "module reports $version" '[ "$(sql "select pg_connect_version()")" = "$version" ]'
   check "pg_hba.conf has the three rules and no errors" \
     '[ "$(sql "select count(*), count(error) from pg_hba_file_rules")" = "3|0" ]'
+  check "the worker waits for a SQL setup" '[ "$(sql "select mode, state from pg_connect_status()")" = "sql|not_configured" ]'
+  check "pg_connect_public_key() creates the key with the packaged helper" \
+    '[[ "$(sql "select pg_connect_public_key()")" =~ ^[0-9a-f]{64}$ ]]'
+  # register prints this statement; there is no network, so the values are for tests.
+  sql "select pg_connect_configure(authority => 'gw.example.invalid', vpc => 'ns/vpc')" >/dev/null
+  check "the first prefix gets 127.0.1.17, as in pg_hba.conf" \
+    '[ "$(sql "select pg_connect_allow('"'fd12:3456:789a::/48'"')")" = 127.0.1.17 ]'
+  sql "select pg_connect_start()" >/dev/null
   check "PostgreSQL launches the packaged helper" 'logged "pg-connect-helper starting\" version=$version"'
-  check "helper accepts the key and policy" 'logged "event=helper_entered"'
+  check "helper accepts the setup from SQL" 'logged "event=helper_entered"'
+  check "status: sql, starting" 'status_is "sql|starting"'
+  $podman restart "$name" >/dev/null
+  check "the tunnel starts again after a restart" 'wait_up && status_is "sql|starting"'
   [ $fails = 0 ] || $podman logs "$name" 2>&1 | tail -20
   down
 done
