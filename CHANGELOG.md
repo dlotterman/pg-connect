@@ -14,6 +14,8 @@ extension and the helper are versioned separately.
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-18
+
 ### Added
 
 - Set up the tunnel with SQL instead of files: `pg_connect_public_key()`,
@@ -41,7 +43,6 @@ extension and the helper are versioned separately.
 - `pg-connect-helper register --public-key` without `--key-file` prints the
   `pg_connect_configure()` statement to run.
 - `pg-connect-helper keygen --key-file -` prints a new key instead of storing it.
-
 - `pg-connect-helper keygen` and `register --public-key` enroll a database from
   another machine, so the database server never holds a Datum credential.
 - `pg-connect-helper unregister` deletes the Connector, binding, and DNS record
@@ -60,7 +61,6 @@ extension and the helper are versioned separately.
 - The helper sends statistics as soon as the tunnel state or address changes, and
   before it reports readiness, so `pg_connect_stats()` agrees with
   `pg_connect_ready()`.
-
 - `SELECT pg_reload_conf()` now applies every `pg_connect.*` setting except `enabled`
   and `helper_path`. The policy, limits, and timers change under open sessions. Other
   settings restart only the helper, which disconnects tunnelled sessions. Settings
@@ -82,6 +82,8 @@ extension and the helper are versioned separately.
   documentation, source code, and blog posts.
 - CI tests PostgreSQL 19 on each pull request. The other major versions run locally or
   on request, and release tags still cover 15 to 19.
+- The release build fails if a module needs a newer glibc than the 2.33 that
+  [Releases](docs/releases.md) states, so the tarballs keep loading on Debian 12.
 
 ### Fixed
 
@@ -93,10 +95,6 @@ extension and the helper are versioned separately.
 - A peer that sends a SYN and never completes the handshake is reset after
   `setup_timeout_ms`, and its backend connection is closed. Before, it held a
   session slot and a PostgreSQL connection for about two minutes.
-- The release modules load with glibc 2.33 again, as [Releases](docs/releases.md)
-  states. Built on Debian 13, the new SQL setup code needed glibc 2.38, so the
-  modules didn't load on Debian 12. The release build now fails if a module needs
-  a newer glibc.
 
 ## [0.1.2] - 2026-12-17
 
