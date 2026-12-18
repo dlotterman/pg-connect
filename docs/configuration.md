@@ -268,8 +268,8 @@ here gives `helper_exit` with code 2. PostgreSQL stays running in both cases.
 current generation sends a sample, every column except `stale` is NULL. `stale` is
 true when no packet has arrived for more than 3 seconds, and the last values stay
 visible. `pg_connect_status()` returns the mode (`files` or `sql`), what the worker is
-doing (`ready`, `starting`, `retrying`, `parked`, `refused`, `stopped`, `not_installed`
-or `not_configured`), and why. Only superusers can call these functions until you
+doing (`ready`, `starting`, `retrying`, `parked`, `refused`, `stopped`, `not_installed`,
+`not_configured`, `reading`, `no_database` or `read_failed`), and why. Only superusers can call these functions until you
 grant access. In a `postgresql.conf` setup, dropping the extension doesn't stop the
 worker.
 
@@ -278,6 +278,9 @@ worker.
 Leave the tunnel settings out of `postgresql.conf`; keep
 `shared_preload_libraries = 'pg_connect'`. Run these in the database that
 `pg_connect.database` names, `postgres` by default.
+The worker doesn't stay connected to that database: a short-lived worker reads the
+setup after each change. You can drop the database or copy it as a template. If
+it's missing, `pg_connect_status()` says so and the tunnel stays stopped.
 
 ```sql
 CREATE EXTENSION pg_connect;

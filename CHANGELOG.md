@@ -28,6 +28,9 @@ extension and the helper are versioned separately.
 - `pg_connect_status()` says whether the setup comes from files or SQL, what the
   worker is doing, and why.
 - `pg_connect.database` names the database that holds the SQL setup (`postgres`).
+  The worker doesn't stay connected to it: a short-lived worker reads the setup after
+  each change, so `DROP DATABASE` and `CREATE DATABASE ... TEMPLATE` work on it, and
+  a missing database is the status `no_database` rather than a worker that restarts.
 - `pg-connect-helper keygen --key-file -` prints a new key instead of storing it.
 
 - `pg-connect-helper keygen` and `register --public-key` enroll a database from
