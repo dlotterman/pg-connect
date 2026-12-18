@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"golang.zx2c4.com/wireguard/tun"
+	"gvisor.dev/gvisor/pkg/buffer"
+	"gvisor.dev/gvisor/pkg/tcpip/stack"
 )
 
 // pairStacksStall wires two stacks like pairStacks. Once stall is set, nothing
@@ -219,5 +221,39 @@ func TestReadContextEnds(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("Read still waiting after Close")
+	}
+}
+
+// A read whose ctx has already ended must leave queued packets for the next
+// run. gVisor's queue picks at random between a ready packet and a done ctx.
+func TestCanceledReadLeavesPackets(t *testing.T) {
+	d, _, err := CreateNetTUN([]netip.Addr{netip.MustParseAddr("fd00:0:1::1")}, 1280)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	dev := d.(*netTun)
+	const n = 100
+	for i := 0; i < n; i++ {
+		pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
+			Payload: buffer.MakeWithData([]byte{0x60, byte(i)}),
+		})
+		var l stack.PacketBufferList
+		l.PushBack(pkt)
+		if w, terr := dev.ep.WritePackets(l); w != 1 {
+			t.Fatalf("queue packet %d: %v", i, terr)
+		}
+		pkt.DecRef()
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	bufs, sizes := [][]byte{make([]byte, 1500)}, make([]int, 1)
+	for i := 0; i < n; i++ {
+		if _, err := dev.ReadContext(ctx, bufs, sizes, 0); !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled read %d: %v", i, err)
+		}
+	}
+	if q := dev.ep.NumQueued(); q != n {
+		t.Fatalf("canceled reads took %d of %d packets", n-q, n)
 	}
 }

@@ -184,7 +184,16 @@ func (tun *netTun) Read(buf [][]byte, sizes []int, offset int) (int, error) {
 // packet, once ctx ends. connect-go uses it to stop reading between runs, so
 // a reconnect no longer drops the first packet the stack sends. Close ends
 // it too: closing the endpoint closes its queue.
+//
+// gVisor's queue selects between a packet and ctx, and Go picks at random
+// when both are ready, so check ctx first: a read whose ctx has already ended
+// must not take a packet meant for the next run. A cancel that lands while the
+// read waits can still race a packet arriving at the same moment; that packet
+// is lost on the old run, and TCP sends it again.
 func (tun *netTun) ReadContext(ctx context.Context, buf [][]byte, sizes []int, offset int) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
 	pkt := tun.ep.ReadContext(ctx)
 	if pkt == nil {
 		if err := ctx.Err(); err != nil {

@@ -83,6 +83,11 @@ transfer: `Abort` must return within 2 s, and the idle and busy connections
 must end within 8 s. On the old device all three fail. With the change, the
 busy connection ended at about 4.0 s and the idle one at about 5.0 s.
 
+gVisor's `ReadContext` picks at random between a queued packet and an ended
+context, so the device checks the context first. Without that check, reads
+with an already canceled context took 49 of 100 queued packets in a review
+run; `TestCanceledReadLeavesPackets` covers it.
+
 Batching (`BatchSize` > 1) is cheap after this change. It is a throughput
 gain, so measure it before adopting it.
 
