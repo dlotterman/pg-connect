@@ -1133,6 +1133,10 @@ def t_sql_autostart(ctx):
     c.wait_ready()
     restart()
     held('pg_connect.autostart is off')
+    c.sql('SELECT pg_connect_start()')
+    c.wait_ready()
+    restart('immediate')
+    held('pg_connect.autostart is off')
     # always: any server with this data starts, even on a new timeline.
     reload("pg_connect.autostart = 'always'")
     c.wait_ready()
@@ -1152,6 +1156,56 @@ def t_sql_autostart(ctx):
     held("last ran with pg_connect.instance 'a', and this server has 'b'")
     p = c.sql("ALTER SYSTEM SET pg_connect.instance = 'a b'", check=False)
     assert p.returncode != 0 and 'Use up to 63 letters' in p.stderr, p.stderr
+    c.assert_no_zombies()
+
+
+def t_sql_replaced_setup(ctx):
+    """Starting one setup never lets another start: a saved setup database renamed back into place stays held."""
+    c = ctx.cluster(sql_mode=True, script='S;R;loop', create_ext=False,
+                    conf="pg_connect.database = 'pgc'\npg_connect.instance = 'prod'").start()
+    state = lambda: status_any(c)['state']
+
+    def set_up():
+        c.sql('CREATE DATABASE pgc')
+        c.sql("CREATE EXTENSION pg_connect; SELECT pg_connect_public_key(); "
+              "SELECT pg_connect_configure('gw.example:443', 'ns/vpc'); SELECT pg_connect_start()", db='pgc')
+        wait_until(lambda: state() == 'ready', 10, 'ready')
+
+    def rename(old, new):
+        # A reader may still be connected for a moment.
+        wait_until(lambda: c.sql(f'ALTER DATABASE {old} RENAME TO {new}', check=False).returncode == 0, 10, f'rename {old}')
+
+    def restart(setting):
+        c.sql(f'ALTER SYSTEM SET {setting}')
+        assert c.stop().returncode == 0
+        c.start_existing()
+
+    def swap_back():
+        # Start a new setup on this server, then put the saved one back in its place.
+        set_up()
+        c.sql('DROP DATABASE pgc')
+        rename('saved', 'pgc')
+
+    # same_server: the instance recorded in the saved setup decides.
+    set_up()
+    rename('pgc', 'saved')
+    wait_until(lambda: state() == 'no_database', 10, 'no_database')
+    restart("pg_connect.instance = 'dev'")
+    swap_back()
+    wait_until(lambda: state() == 'held', 10, 'held')
+    st = status_any(c)
+    assert "last ran with pg_connect.instance 'prod', and this server has 'dev'" in st['detail'], st
+
+    # off: a start since this server started counts only for the setup it ran in.
+    c.sql('SELECT pg_connect_start()', db='pgc')
+    wait_until(lambda: state() == 'ready', 10, 'ready')
+    rename('pgc', 'saved')
+    restart("pg_connect.autostart = 'off'")
+    swap_back()
+    wait_until(lambda: state() == 'held', 10, 'held')
+    assert 'pg_connect.autostart is off' in status_any(c)['detail']
+    c.sql('SELECT pg_connect_start()', db='pgc')
+    wait_until(lambda: state() == 'ready', 10, 'ready after pg_connect_start()')
     c.assert_no_zombies()
 
 
