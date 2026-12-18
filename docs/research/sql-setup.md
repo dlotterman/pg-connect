@@ -155,6 +155,7 @@ Each step is one pull request that leaves the extension working:
      `pg_connect.database`, a missing database is a status rather than a worker that
      restarts every second, and no reading error can reach the supervisor.
 3. `pg_connect.autostart` and `pg_connect.instance`, the TLS check, and `register` output as SQL.
+   - Step 3a: `pg_connect.autostart` and `pg_connect.instance`. Built; see below.
 4. The guides, with SQL as the main path.
 
 ## Built in step 2
@@ -178,8 +179,6 @@ Each step is one pull request that leaves the extension working:
 - The flags that tell the worker about a change follow savepoints: a rolled-back
   `pg_connect_start()` doesn't unpark, and a rolled-back `pg_connect_stop()` doesn't
   cancel an earlier start.
-- Until step 3, `pg_connect_start()` is remembered with no timeline or instance: a
-  promoted standby or a restored copy starts the tunnel, and takes over the session.
 
 ## Built in step 2b
 
@@ -204,6 +203,20 @@ Each step is one pull request that leaves the extension working:
   read is tried again after 1 second, doubling up to 30.
 - A reader is short-lived and needs a `max_worker_processes` slot. While
   it runs, `DROP DATABASE` waits for it, as for any session.
+
+## Built in step 3a
+
+- `pg_connect_start()` stores the timeline (`GetWALInsertionTimeLine()`) and
+  `pg_connect.instance` in two new columns of `pgconnect.settings`. The reader sends
+  them, and this server's timeline, to the worker, which decides.
+- A `pg_connect_start()` that committed since the server started always counts as
+  this server: shared memory counts the starts, and a crash restart resets the count.
+- Both settings apply on reload. The status `held` names the timelines or the
+  instance values, and the log says it once per reason.
+- Archive recovery with nothing to restore ends on a new timeline, as a
+  point-in-time restore does: the tunnel was held, and `pg_connect_start()` moved
+  it (*measured*, local test provider, PostgreSQL 15-19). A failover was not tested
+  with a real standby; it changes the timeline the same way.
 
 ## Not in this design
 

@@ -324,6 +324,12 @@ gateway as `authority` and `vpc`, the device key as `key`, and the peers as
   is refused after a change or `DROP EXTENSION pg_connect`.
 - `pg_connect_allow()` hands out each loopback address automatically only once.
 - `DROP EXTENSION` stops the tunnel.
+- `pg_connect_start()` records the timeline and `pg_connect.instance`. With
+  `pg_connect.autostart = same_server`, the default, a started tunnel starts by
+  itself only where they match (the instance when it is set, otherwise the
+  timeline), or after a `pg_connect_start()` since the server started. Otherwise
+  the status is `held`. `always` skips the check, and `off` needs a
+  `pg_connect_start()` after each server start.
 - The reader needs a free `max_worker_processes` slot for the moment it runs.
 - `CREATE`, `ALTER` and `DROP DATABASE` of any database also wake the worker.
   `DROP DATABASE` and `CREATE DATABASE ... TEMPLATE` work on the setup database.

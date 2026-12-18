@@ -62,6 +62,14 @@ PGDLLEXPORT void pg_connect_main(Datum arg);
 /* GUCs. Strings default to "" and are validated by validate_config(). */
 static bool enabled = true;
 char *pgc_database = NULL;
+char *pgc_instance = NULL;
+/* pg_connect.autostart: when the SQL setup's tunnel starts by itself. */
+enum { AUTOSTART_SAME_SERVER, AUTOSTART_ALWAYS, AUTOSTART_OFF };
+static int autostart = AUTOSTART_SAME_SERVER;
+static const struct config_enum_entry autostart_options[] = {
+    {"same_server", AUTOSTART_SAME_SERVER, false}, {"always", AUTOSTART_ALWAYS, false},
+    {"off", AUTOSTART_OFF, false}, {NULL, 0, false}
+};
 static char *helper_path = NULL;
 static char *authority = NULL;
 static char *endpoint = NULL;
@@ -471,6 +479,15 @@ validate_issuer(const char *v)
     return NULL;
 }
 
+/* Letters, digits and . _ : - only, so that the value reads plainly in the status and log. */
+static const char *
+validate_instance(const char *v)
+{
+    if (strlen(v) > 63 || strspn(v, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._:-") != strlen(v))
+        return "Use up to 63 letters, digits, dots, underscores, colons or hyphens.";
+    return NULL;
+}
+
 static const char *
 validate_audience(const char *v)
 {
@@ -510,6 +527,7 @@ DEFINE_CHECK_HOOK(check_path, validate_path)
 DEFINE_CHECK_HOOK(check_address, validate_address)
 DEFINE_CHECK_HOOK(check_token, validate_token)
 DEFINE_CHECK_HOOK(check_vpc, validate_vpc)
+DEFINE_CHECK_HOOK(check_instance, validate_instance)
 DEFINE_CHECK_HOOK(check_issuer, validate_issuer)
 DEFINE_CHECK_HOOK(check_audience, validate_audience)
 DEFINE_CHECK_HOOK(check_claim, validate_claim)
@@ -1332,6 +1350,71 @@ fail:
 
 /* ---- SQL setup (sql mode) --------------------------------------------- */
 
+/* A pg_connect_start() has committed since the server started. */
+static bool
+started_since_boot(void)
+{
+    uint64 starts = 0;
+
+    if (snapshot != NULL)
+    {
+        SpinLockAcquire(&snapshot->mutex);
+        starts = snapshot->starts;
+        SpinLockRelease(&snapshot->mutex);
+    }
+    return starts > 0;
+}
+
+/*
+ * "held" when pg_connect.autostart keeps a started tunnel from starting by itself on
+ * this server, with *detail saying why; NULL when it may start. Connect gives the
+ * session to the newest client with the key, so a restored copy that started by
+ * itself would take the tunnel from the server it was copied from.
+ */
+static const char *
+held_reason(const char **detail)
+{
+    if (autostart == AUTOSTART_ALWAYS || started_since_boot())
+        return NULL;
+    if (autostart == AUTOSTART_OFF)
+    {
+        *detail = "pg_connect.autostart is off. Run pg_connect_start() after each server start.";
+        return "held";
+    }
+    if (pgc_instance[0] != '\0')
+    {
+        if (strcmp(sql_setup.started_instance, pgc_instance) == 0)
+            return NULL;
+        *detail = psprintf("pg_connect_start() last ran with pg_connect.instance '%s', and this server has '%s'. "
+                           "Run pg_connect_start() to move the tunnel to this server.",
+                           sql_setup.started_instance, pgc_instance);
+        return "held";
+    }
+    if (sql_setup.started_timeline != 0 && sql_setup.started_timeline == sql_setup.timeline)
+        return NULL;
+    *detail = psprintf("pg_connect_start() last ran on timeline %u, and this server is on timeline %u, "
+                       "as after a promotion or a restore. Run pg_connect_start() to move the tunnel to this server.",
+                       sql_setup.started_timeline, sql_setup.timeline);
+    return "held";
+}
+
+/* Show why the tunnel is idle, and log it once when the tunnel is held. */
+static void
+show_idle(const char *idle, const char *detail)
+{
+    static char logged[512];
+
+    if (strcmp(idle, "held") != 0)
+        logged[0] = '\0';
+    else if (strcmp(logged, detail) != 0)
+    {
+        strlcpy(logged, detail, sizeof(logged));
+        ereport(LOG, (errmsg("pg_connect lifecycle event=held autostart=%s", autostart_options[autostart].name),
+                      errdetail("%s", detail)));
+    }
+    set_phase("sql", idle, detail);
+}
+
 /* NULL when a helper should run; otherwise the phase, with *detail saying why. */
 static const char *
 idle_reason(const char **detail)
@@ -1366,7 +1449,7 @@ idle_reason(const char **detail)
         *detail = "Run pg_connect_start().";
         return "stopped";
     }
-    return NULL;
+    return held_reason(detail);
 }
 
 static void
@@ -1376,7 +1459,7 @@ forget_sql_setup(void)
         MemoryContextDelete(sql_context);
     sql_context = NULL;
     memset(&sql_setup, 0, sizeof(sql_setup));
-    sql_setup.authority = sql_setup.vpc = sql_setup.private_key = sql_setup.policy = "";
+    sql_setup.authority = sql_setup.vpc = sql_setup.private_key = sql_setup.policy = sql_setup.started_instance = "";
     sql_loaded = false;
 }
 
@@ -1569,7 +1652,7 @@ apply_settings(bool unpark)
             stop_helper_with(false);
         }
         parked = false;
-        set_phase("sql", idle, detail);
+        show_idle(idle, detail);
         return;
     }
     if (helper > 0)
@@ -1622,6 +1705,10 @@ _PG_init(void)
                              NULL, &enabled, true, PGC_POSTMASTER, GUC_SUPERUSER_ONLY, NULL, NULL, NULL);
     DefineCustomStringVariable("pg_connect.database", "Database whose pg_connect tables hold the SQL setup.",
                                NULL, &pgc_database, "postgres", PGC_POSTMASTER, GUC_SUPERUSER_ONLY, NULL, NULL, NULL);
+    DefineCustomEnumVariable("pg_connect.autostart", "When the tunnel set up with SQL starts by itself: same_server, always or off.",
+                             NULL, &autostart, AUTOSTART_SAME_SERVER, autostart_options, PGC_SIGHUP, GUC_SUPERUSER_ONLY, NULL, NULL, NULL);
+    DefineCustomStringVariable("pg_connect.instance", "Names this server for pg_connect.autostart = same_server; empty means the timeline decides.",
+                               NULL, &pgc_instance, "", PGC_SIGHUP, GUC_SUPERUSER_ONLY, check_instance, NULL, NULL);
     DefineCustomStringVariable("pg_connect.helper_path", "Absolute administrator-installed pg-connect-helper executable; empty means pg-connect-helper next to postgres.",
                                NULL, &helper_path, "", PGC_POSTMASTER, GUC_SUPERUSER_ONLY, check_path, NULL, NULL);
     DefineCustomStringVariable("pg_connect.authority", "Provider :authority (host[:port]) of the Datum Connect gateway.",
@@ -1718,7 +1805,7 @@ pg_connect_main(Datum arg)
     MemoryContextSwitchTo(TopMemoryContext);
     initStringInfo(&config_sent);
     memset(&sql_setup, 0, sizeof(sql_setup));
-    sql_setup.authority = sql_setup.vpc = sql_setup.private_key = sql_setup.policy = "";
+    sql_setup.authority = sql_setup.vpc = sql_setup.private_key = sql_setup.policy = sql_setup.started_instance = "";
     publish_readiness(false);
     pqsignal(SIGTERM, handle_signal);
     pqsignal(SIGINT, handle_signal);
@@ -1924,7 +2011,7 @@ pg_connect_main(Datum arg)
             const char *idle = idle_reason(&detail);
 
             if (idle != NULL)
-                set_phase("sql", idle, detail);
+                show_idle(idle, detail);
             else
             {
                 start_helper();

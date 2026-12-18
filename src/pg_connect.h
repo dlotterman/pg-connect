@@ -13,6 +13,9 @@ typedef struct PgcSqlConfig
     char *vpc;
     char *private_key;          /* 64 hex characters; never log it */
     char *policy;
+    char *started_instance;     /* pg_connect.instance where pg_connect_start() last ran */
+    uint32 started_timeline;    /* the timeline it ran on; 0 if unknown */
+    uint32 timeline;            /* this server's timeline */
 } PgcSqlConfig;
 
 /*
@@ -36,6 +39,7 @@ extern PGDLLEXPORT void pg_connect_reader_main(Datum arg);
 
 /* pg_connect.c */
 extern char *pgc_database;
+extern char *pgc_instance;
 extern bool pgc_preloaded(void);
 extern void pgc_wake_supervisor(bool start);
 extern const char *pgc_helper_path(void);
