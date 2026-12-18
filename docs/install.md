@@ -151,7 +151,8 @@ Keep the following in mind:
 - The worker reads a SQL setup from the database that `pg_connect.database` names,
   `postgres` by default. In other databases, the extension only adds the status
   functions.
-- `not_configured` means that the worker runs and waits for the setup.
+- `not_configured` means that the worker runs and waits for the setup. Right after
+  `CREATE EXTENSION`, the status can say `not_installed` for a moment.
   [First connection](first-connection.md#2-turn-on-the-worker-and-create-the-key)
   continues from here.
 

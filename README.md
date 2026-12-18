@@ -76,7 +76,8 @@ high-availability support.
 | Area | Tested with |
 | --- | --- |
 | Extension and worker | PostgreSQL 15 to 19 on Linux amd64 |
-| SQL setup | PostgreSQL 15 to 19 with a test helper, and the full path on PostgreSQL 18 with a local test provider. Ran against Datum Connect on PostgreSQL 18 on 2026-12-17, before the reader worker, `pg_connect.autostart`, and the TLS check were added |
+| SQL setup | PostgreSQL 15 to 19 with a test helper, and the full path on PostgreSQL 18 with a local test provider. Against Datum Connect on PostgreSQL 18 on 2026-12-18, including the TLS check, `pg_connect.autostart`, and key rotation |
+| Release tarball on a cloud VM | PostgreSQL 18 on Debian 12 with no public address, set up with SQL, with Compute clients in three regions, against Datum Connect on 2026-12-18 |
 | Full path over Datum Connect | PostgreSQL 18 on Linux, with a setup in `postgresql.conf`, against the production service on 2026-12-16 |
 | Container image | Builds and starts on PostgreSQL 15 to 19; full path on PostgreSQL 18 and 19 with a local test provider |
 | Login with a Datum identity (OAuth) | PostgreSQL 18, for labs only until Datum offers a [per-database audience](docs/authentication.md#datum-identity-login-with-oauth-postgresql-18-lab-only) |

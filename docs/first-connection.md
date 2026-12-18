@@ -37,6 +37,9 @@ The examples use these placeholders. Replace them with your own values:
   `register --gateway NAME --create-gateway` creates one in
   [step 3](#3-register-the-database). The default quota is 3 gateways per project,
   so reuse one where you can.
+- Room in the project's address quota. Each device takes one IPv6 address claim in
+  every region of its gateway, and a gateway that `register` creates runs in every
+  region (17 in one test). Compute instances need claims too.
 
 ## 2. Turn on the worker and create the key
 
@@ -404,6 +407,7 @@ regularly.
 
 | Symptom | Likely cause and what to do |
 | --- | --- |
+| A Compute instance stays at `NetworkFailedToCreate` with a quota message, or a new binding never becomes ready | The project has used its IPv6 address claims. Remove devices or instances that you no longer need. |
 | `register` keeps logging `no status yet` | Connect has not processed the binding. The wait has lasted many minutes in production. `register` waits until `--timeout`; deleting and recreating the binding later may help. |
 | `register` says `no managed-network-v1 gateway` | Add `--gateway NAME --create-gateway`. |
 | `register` says `several gateways serve network` | Name one with `--gateway`. |
