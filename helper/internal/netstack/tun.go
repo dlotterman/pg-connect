@@ -12,11 +12,17 @@
  *   - Close() no longer sends on a closed channel; Read/Write return
  *     os.ErrClosed after Close.
  *   - Done() channel so a supervisor can see the stack die.
+ *   - The link pulls outbound packets (Read and ReadContext wait on the
+ *     endpoint's queue) instead of WriteNotify pushing each one into an
+ *     unbuffered channel. WriteNotify runs on gVisor's shared TCP goroutines,
+ *     so a tunnel that stopped reading froze every connection's timers.
+ *     A full queue now drops the packet, and TCP sends it again.
  */
 
 package netstack
 
 import (
+	"context"
 	"fmt"
 	"net/netip"
 	"os"
@@ -36,14 +42,16 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
 )
 
+// PGC: queueLength bounds the outbound packets waiting for the tunnel. It
+// was 1024, about 1.3 MB in front of a short query when the tunnel is slow.
+const queueLength = 256
+
 type netTun struct {
-	ep             *channel.Endpoint
-	stack          *stack.Stack
-	events         chan tun.Event
-	notifyHandle   *channel.NotificationHandle
-	incomingPacket chan *buffer.View
-	mtu            int
-	hasV4, hasV6   bool
+	ep           *channel.Endpoint
+	stack        *stack.Stack
+	events       chan tun.Event
+	mtu          int
+	hasV4, hasV6 bool
 
 	// PGC: address bookkeeping and shutdown signalling.
 	mu        sync.Mutex
@@ -61,20 +69,18 @@ func CreateNetTUN(localAddresses []netip.Addr, mtu int) (tun.Device, *Net, error
 		HandleLocal:        true,
 	}
 	dev := &netTun{
-		ep:             channel.New(1024, uint32(mtu), ""),
-		stack:          stack.New(opts),
-		events:         make(chan tun.Event, 10),
-		incomingPacket: make(chan *buffer.View),
-		addrs:          map[netip.Addr]bool{},
-		done:           make(chan struct{}),
-		mtu:            mtu,
+		ep:     channel.New(queueLength, uint32(mtu), ""),
+		stack:  stack.New(opts),
+		events: make(chan tun.Event, 10),
+		addrs:  map[netip.Addr]bool{},
+		done:   make(chan struct{}),
+		mtu:    mtu,
 	}
-	sackEnabledOpt := tcpip.TCPSACKEnabled(true) // TCP SACK is disabled by default
+	sackEnabledOpt := tcpip.TCPSACKEnabled(true) // PGC: already the default; kept to fail loudly if that changes
 	tcpipErr := dev.stack.SetTransportProtocolOption(tcp.ProtocolNumber, &sackEnabledOpt)
 	if tcpipErr != nil {
 		return nil, nil, fmt.Errorf("could not enable TCP SACK: %v", tcpipErr)
 	}
-	dev.notifyHandle = dev.ep.AddNotify(dev)
 	tcpipErr = dev.stack.CreateNIC(1, dev.ep)
 	if tcpipErr != nil {
 		return nil, nil, fmt.Errorf("CreateNIC: %v", tcpipErr)
@@ -171,13 +177,23 @@ func (tun *netTun) Events() <-chan tun.Event {
 }
 
 func (tun *netTun) Read(buf [][]byte, sizes []int, offset int) (int, error) {
-	var view *buffer.View
-	select {
-	case view = <-tun.incomingPacket:
-	case <-tun.done: // PGC: was a closed-channel receive
+	return tun.ReadContext(context.Background(), buf, sizes, offset)
+}
+
+// ReadContext (PGC) is Read, but returns ctx's error, without taking a
+// packet, once ctx ends. connect-go uses it to stop reading between runs, so
+// a reconnect no longer drops the first packet the stack sends. Close ends
+// it too: closing the endpoint closes its queue.
+func (tun *netTun) ReadContext(ctx context.Context, buf [][]byte, sizes []int, offset int) (int, error) {
+	pkt := tun.ep.ReadContext(ctx)
+	if pkt == nil {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
 		return 0, os.ErrClosed
 	}
-
+	view := pkt.ToView()
+	pkt.DecRef()
 	n, err := view.Read(buf[0][offset:])
 	view.Release() // PGC: Read copies the bytes. Return the view to its pool.
 	if err != nil {
@@ -216,31 +232,13 @@ func (tun *netTun) Write(buf [][]byte, offset int) (int, error) {
 	return len(buf), nil
 }
 
-func (tun *netTun) WriteNotify() {
-	pkt := tun.ep.Read()
-	if pkt == nil {
-		return
-	}
-
-	view := pkt.ToView()
-	pkt.DecRef()
-
-	select { // PGC: upstream sends on incomingPacket, which Close closes (panic)
-	case tun.incomingPacket <- view: // Read owns the view now.
-	case <-tun.done:
-		view.Release()
-	}
-}
-
 func (tun *netTun) Close() error {
 	tun.closeOnce.Do(func() {
 		close(tun.done)
 		tun.stack.RemoveNIC(1)
 		tun.stack.Close()
-		tun.ep.RemoveNotify(tun.notifyHandle)
-		tun.ep.Close()
-		// PGC: upstream also closes incomingPacket, racing WriteNotify.
-		// events is only written at creation, so closing it is safe.
+		tun.ep.Close() // PGC: also ends a waiting Read or ReadContext
+		// PGC: events is only written at creation, so closing it is safe.
 		if tun.events != nil {
 			close(tun.events)
 		}

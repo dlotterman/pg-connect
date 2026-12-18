@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"sync/atomic"
 	"time"
 
 	"gvisor.dev/gvisor/pkg/tcpip"
@@ -60,15 +61,58 @@ func (c *Conn) Abort() {
 // the gVisor counterpart of ENOBUFS.
 var ErrNoBuffers = errors.New("netstack: no buffer space")
 
+// ErrHandshakeTimeout is returned by Accept when the peer didn't complete the
+// handshake in time.
+var ErrHandshakeTimeout = errors.New("netstack: handshake timeout")
+
+// handshakeRetry is how often Accept wakes a handshake that ran out of time,
+// in case the first wake came before gVisor started waiting.
+const handshakeRetry = 100 * time.Millisecond
+
 // Accept completes the handshake and returns the connection. A failure also
 // answers with an RST. The keepalive probes start after Idle.
-func (s *SYN) Accept(ka Keepalive) (net.Conn, error) {
+//
+// A positive handshake bounds the wait for the peer's ACK. gVisor's forwarder
+// waits for it without a deadline and ignores TCPSynRetriesOption, so a peer
+// that sends one SYN and goes silent would otherwise hold the caller, and the
+// backend connection it dialed, for about two minutes of SYN-ACK retries.
+func (s *SYN) Accept(ka Keepalive, handshake time.Duration) (net.Conn, error) {
 	var wq waiter.Queue
+	var timedOut atomic.Bool
+	if handshake > 0 {
+		// gVisor waits for a writable event on wq, then checks whether the
+		// endpoint is connected; if not, it closes it, which resets the peer.
+		finished := make(chan struct{})
+		defer close(finished)
+		go func() {
+			t := time.NewTimer(handshake)
+			defer t.Stop()
+			select {
+			case <-finished:
+				return
+			case <-t.C:
+			}
+			timedOut.Store(true)
+			tick := time.NewTicker(handshakeRetry)
+			defer tick.Stop()
+			for {
+				wq.Notify(waiter.WritableEvents)
+				select {
+				case <-finished:
+					return
+				case <-tick.C:
+				}
+			}
+		}()
+	}
 	ep, terr := s.r.CreateEndpoint(&wq)
 	if terr != nil {
 		s.r.Complete(true)
 		if _, ok := terr.(*tcpip.ErrNoBufferSpace); ok {
 			return nil, ErrNoBuffers
+		}
+		if timedOut.Load() {
+			return nil, ErrHandshakeTimeout
 		}
 		return nil, errors.New("netstack: CreateEndpoint: " + terr.String())
 	}
