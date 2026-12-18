@@ -8,10 +8,11 @@
 #   F  transports: the server forced to h3, then h2, by reload; the same psql checks on each
 #   R  reload: limits under an open session, refused and malformed settings, recovery; PostgreSQL never restarts
 #   G  payload: 8 MiB COPY each way, timings only
+#   Q  SQL setup: a second server set up only with the pg_connect functions; its key never leaves PostgreSQL
 #   S  no secrets (keys, tokens) in any log
 # Objects are named pgc-live-<name> with label app=pgc-live. KEEP=1 keeps the Connectors/bindings;
 # the gateway $GATEWAY (pgc-live) is created if missing and is never deleted by this script.
-# Env: STAGES (default ACDEFRGS)  KEEP  PROJECT  GATEWAY  HTTP_PROXY is NOT used in containers.
+# Env: STAGES (default ACDEFRGQS)  KEEP  PROJECT  GATEWAY  HTTP_PROXY is NOT used in containers.
 # Prereqs: helper/scripts/build.sh; image localhost/pgc-sup-pg18:oauth; connectd built into
 #   test/live/work/connectd from github.com/datum-cloud/connect connect-daemon (cmd/connectd), e.g.
 #   podman run --rm -e GOTOOLCHAIN=local -e GOMODCACHE=/cache/gomod -v SRC/connect-daemon:/src:ro \
@@ -20,10 +21,10 @@
 set -euo pipefail
 . "$(dirname "$0")/lib.sh"
 exec > >(tee "$W/live.out") 2>&1
-STAGES=${STAGES:-ACDEFRGS}
+STAGES=${STAGES:-ACDEFRGQS}
 on() { [[ $STAGES == *$1* ]]; }
 trap 'down_all; [ "${KEEP:-0}" = 1 ] || cleanup_objs' EXIT
-cleanup_objs() { for n in db1 cli1; do rm_binding $n >/dev/null 2>&1 || true; rm_connector $n >/dev/null 2>&1 || true; done; }
+cleanup_objs() { for n in db1 cli1 db2; do rm_binding $n >/dev/null 2>&1 || true; rm_connector $n >/dev/null 2>&1 || true; done; }
 [ -x "$CONNECTD" ] || { echo "missing $CONNECTD (see header)"; exit 2; }
 SIP=127.0.1.17
 
@@ -137,9 +138,43 @@ if on G && [ -n "${CADDR:-}" ]; then
   pstat db1 "state||' '||transport||' reconnects='||reconnects||' dropped='||tunnel_packets_dropped||' accepted='||sessions_accepted" | sed 's/^/  stats: /'
 fi
 
+if on Q && [ -n "${CADDR:-}" ]; then
+  echo; echo "== Q. SQL setup: preload only, then the pg_connect functions"
+  pg_up_sql db2
+  st2() { psql_srv db2 "select concat_ws('/', mode, state) from pg_connect_status()"; }
+  check "status before setup: sql/not_configured" '[ "$(st2)" = sql/not_configured ]'
+  pub2=$(psql_srv db2 "select pg_connect_public_key()")
+  check "the helper next to postgres made a key" '[[ "$pub2" =~ ^[0-9a-f]{64}$ ]]'
+  mk_connector_pub db2 "$pub2" >/dev/null; mk_binding db2 >/dev/null
+  t=$(wait_binding db2 900) || t=timeout
+  check "binding $PFX-db2 Ready ($t s)" '[ "$t" != timeout ]'
+  load_binding db2
+  psql_srv db2 "select pg_connect_configure('$B_AUTH', '$B_VPC')" >/dev/null
+  check "pg_connect_allow() gives the gVPC network 127.0.1.17" '[ "$(psql_srv db2 "select pg_connect_allow('"'"'$B_NET'"'"')")" = 127.0.1.17 ]'
+  t0=$(now); psql_srv db2 "select pg_connect_start()" >/dev/null
+  t=$(wait_ready db2 180) || t=timeout; echo "  ready $t s after pg_connect_start()"
+  check "the tunnel starts with the key from SQL" '[ "$t" != timeout ] && wait_up db2'
+  check "status: sql/ready" '[ "$(st2)" = sql/ready ]'
+  S2=$(pstat db2 "host(address)"); echo "  server address: $S2  transport=$(pstat db2 transport)"
+  echo "  first psql through the tunnel $(cli_data cli1 "$S2" db2 120 || echo TIMEOUT) s after ready"
+  check "psql reaches the SQL-configured server as 127.0.1.17" '[ "$(cpsql cli1 "$S2" "select inet_client_addr()" db2)" = 127.0.1.17 ]'
+  g2=$(pstat db2 generation)
+  psql_srv db2 "select pg_connect_deny('$B_NET')" >/dev/null; sleep 1
+  check "pg_connect_deny(): refused, same helper" '! CT=6 cpsql cli1 "$S2" "select 1" db2 2>/dev/null && [ "$(pstat db2 generation)" = "$g2" ]'
+  psql_srv db2 "select pg_connect_allow('$B_NET')" >/dev/null; sleep 1
+  check "pg_connect_allow() again: admitted, same helper" '[ "$(cpsql cli1 "$S2" "select 1" db2)" = 1 ] && [ "$(pstat db2 generation)" = "$g2" ]'
+  check "the server tunnel stayed up" '[ "$(pstat db2 "state in ('"'"'up'"'"','"'"'fallback'"'"')")" = t ]'
+  psql_srv db2 "select pg_connect_stop()" >/dev/null; sleep 1
+  check "pg_connect_stop() stops the tunnel" '[ "$(st2)" = sql/stopped ] && ! ready db2'
+  podman logs "$(pgname db2)" 2>&1 | grep -E 'lifecycle event=|reads its setup' | tail -8 | cut -c1-200 | sed 's/^/  log: /'
+fi
+
 if on S; then
   echo; echo "== S. secrets"
-  all=$(podman logs "$(pgname db1)" 2>&1; podman logs "$(cliname cli1)" 2>&1) || true
+  all=$(podman logs "$(pgname db1)" 2>&1; podman logs "$(cliname cli1)" 2>&1; podman logs "$(pgname db2)" 2>&1) || true
+  if seed2=$(psql_srv db2 "select private_key from pgconnect.settings" 2>/dev/null) && [ -n "$seed2" ]; then
+    check "db2 key from SQL absent from logs" '[ ${#seed2} = 64 ] && ! grep -qF "$seed2" <<<"$all"'
+  fi
   for k in db1 cli1; do
     check "$k private key absent from logs" '! grep -qF "$(cat "$SEC/$k.key")" <<<"$all"'
   done

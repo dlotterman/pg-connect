@@ -1,6 +1,6 @@
 comment = 'Datum Connect transport supervisor and status'
-default_version = '0.1.2'
+default_version = '0.2.0'
 module_pathname = '$libdir/pg_connect'
-relocatable = true
+relocatable = false
 superuser = true
 trusted = false

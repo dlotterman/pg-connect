@@ -102,7 +102,7 @@ class Cluster:
     template = None
     _tlock = threading.Lock()
 
-    def __init__(self, ctx, name, script='S;R;loop', enabled=True, conf='', key=True, create_ext=True):
+    def __init__(self, ctx, name, script='S;R;loop', enabled=True, conf='', key=True, create_ext=True, sql_mode=False):
         self.ctx, self.name = ctx, name
         self.dir = Path(tempfile.mkdtemp(prefix=f'pgc-{name}-', dir='/tmp'))
         shutil.chown(self.dir, 'postgres', 'postgres')
@@ -133,7 +133,10 @@ class Cluster:
                  "shared_preload_libraries = 'pg_connect'", "log_line_prefix = '%m [%p] '",
                  'shared_buffers = 8MB', 'max_connections = 20', 'max_wal_senders = 0', 'wal_level = minimal',
                  'fsync = off', 'max_worker_processes = 8', f"pg_connect.enabled = {'on' if enabled else 'off'}"]
-        if enabled:
+        if enabled and sql_mode:
+            # The setup comes from SQL; the fake helper finds its control file through ca_file.
+            lines += [f"pg_connect.helper_path = '{self.helper}'", f"pg_connect.ca_file = '{self.control}'"]
+        elif enabled:
             lines += [f"pg_connect.helper_path = '{self.helper}'", "pg_connect.authority = 'gw.example:443'",
                       "pg_connect.vpc = 'ns/vpc'", f"pg_connect.policy_file = '{self.control}'"]
             if key:
@@ -160,6 +163,11 @@ class Cluster:
     def try_start(self):
         return self.pg_ctl('-l', str(self.log), '-w', '-t', '20', 'start')
 
+    def start_existing(self):
+        p = self.try_start()
+        assert p.returncode == 0, p.stdout + p.stderr + self.logtext()
+        return self
+
     def start(self):
         p = self.try_start()
         assert p.returncode == 0, p.stdout + p.stderr + self.logtext()
@@ -170,8 +178,8 @@ class Cluster:
     def stop(self, mode='fast', timeout=60):
         return self.pg_ctl('-m', mode, '-w', '-t', str(timeout), 'stop', timeout=timeout + 15)
 
-    def sql(self, q, user='postgres', check=True):
-        p = sh(f'{BIN}/psql', '-XAtq', '-h', str(self.dir), '-U', user, '-d', 'postgres', '-v', 'ON_ERROR_STOP=1',
+    def sql(self, q, user='postgres', check=True, db='postgres'):
+        p = sh(f'{BIN}/psql', '-XAtq', '-h', str(self.dir), '-U', user, '-d', db, '-v', 'ON_ERROR_STOP=1',
                '-c', q, user='postgres', check=check, timeout=30)
         return p.stdout.strip() if check else p
 
@@ -879,12 +887,174 @@ def t_disabled(ctx):
     assert c.sql('SHOW pg_connect.enabled') == 'off'
 
 
+def status(c):
+    return c.row('SELECT * FROM pg_connect_status()')
+
+
+def sql_error(c, q, want, **kw):
+    p = c.sql(q, check=False, **kw)
+    assert p.returncode != 0 and want in p.stderr, (q, p.stderr)
+
+
+def t_sql_setup(ctx):
+    """The SQL functions set up, change and stop the tunnel; changes apply at commit; the key stays hidden."""
+    c = ctx.cluster(sql_mode=True, script='S;R;loop').start()
+    wait_until(lambda: status(c)['state'] == 'not_configured', 5, 'not_configured after CREATE EXTENSION')
+    assert status(c)['mode'] == 'sql' and 'pg_connect_public_key' in status(c)['detail']
+    sql_error(c, 'SELECT pg_connect_start()', "isn't set up yet")
+    pub = c.sql('SELECT pg_connect_public_key()')
+    assert re.fullmatch('[0-9a-f]{64}', pub) and c.sql('SELECT pg_connect_public_key()') == pub
+    sql_error(c, "SELECT pg_connect_configure('gw example', 'ns/vpc')", 'invalid authority')
+    sql_error(c, "SELECT pg_connect_configure('gw.example:443', 'vpc')", 'invalid vpc')
+    c.sql("SELECT pg_connect_configure('gw.example:443', 'ns/vpc')")
+    assert c.sql("SELECT pg_connect_allow('fd20::/64')") == '127.0.1.17'
+    assert c.sql("SELECT pg_connect_allow('fd21::/64', '127.0.1.40')") == '127.0.1.40'
+    assert c.sql("SELECT pg_connect_allow('fd22::/64')") == '127.0.1.41', 'past the explicit 127.0.1.40'
+    assert c.sql("SELECT pg_connect_allow('fd20::/64')") == '127.0.1.17', 'a second allow keeps the source'
+    sql_error(c, "SELECT pg_connect_allow('10.0.0.0/8')", 'not an IPv6 prefix')
+    sql_error(c, "SELECT pg_connect_allow('::ffff:0:0/96')", 'IPv4 address in IPv6 form')
+    sql_error(c, "SELECT pg_connect_allow('fd23::/64', '127.0.0.1')", 'must not be 127.0.0.1')
+    sql_error(c, "SELECT pg_connect_allow('fd23::/64', '10.0.0.1')", '127.0.0.0/8')
+    wait_until(lambda: status(c)['state'] == 'stopped', 5, 'stopped before start')
+    assert not c.helper_pids()
+
+    c.sql('SELECT pg_connect_start()')
+    c.wait_ready()
+    assert status(c) == {'mode': 'sql', 'state': 'ready', 'detail': None}, status(c)
+    settings = parse_facts(wait_facts(c, 1))[-1]['settings']
+    key = [x for x in settings if x.startswith('key=')]
+    assert len(key) == 1 and re.fullmatch('key=[0-9a-f]{64}', key[0]), settings
+    assert 'authority=gw.example:443' in settings and 'vpc=ns/vpc' in settings, settings
+    text = [x for x in settings if x.startswith('policy-text=')][0]
+    for rule in ('fd20::/64 127.0.1.17', 'fd21::/64 127.0.1.40', 'fd22::/64 127.0.1.41'):
+        assert rule in text, (rule, text)
+    assert not any(x.startswith(('policy=', 'key-file=')) for x in settings), settings
+    pid = c.helper_pids()[0]
+
+    # Peers change while sessions stay open; a rolled-back change sends nothing.
+    assert c.sql("SELECT pg_connect_allow('fd24::/64')") == '127.0.1.42'
+    wait_until(lambda: c.updates() == 1, 5, 'live update')
+    assert 'fd24::/64 127.0.1.42' in c.hup_out.read_text()
+    assert c.sql("SELECT pg_connect_deny('fd24::/64')") == 't' and c.sql("SELECT pg_connect_deny('fd24::/64')") == 'f'
+    wait_until(lambda: c.updates() == 2, 5, 'live update after deny')
+    # One statement sees its own earlier changes. A denied peer's address is never handed out again.
+    assert c.sql("SELECT pg_connect_deny('fd22::/64') || ',' || pg_connect_deny('fd22::/64') || ',' || "
+                 "host(pg_connect_allow('fd22::/64')) || ',' || host(pg_connect_allow('fd22::/64'))") == 'true,false,127.0.1.43,127.0.1.43'
+    assert c.sql("SELECT pg_connect_allow('fd26::/64', '127.0.1.42')") == '127.0.1.42', 'deliberate reuse'
+    assert c.sql("SELECT pg_connect_deny('fd26::/64')") == 't'
+    time.sleep(1)
+    n = c.updates()
+    c.sql("BEGIN; SELECT pg_connect_allow('fd25::/64'); ROLLBACK")
+    time.sleep(1)
+    assert c.updates() == n and c.helper_pids() == [pid]
+    assert c.sql("SELECT string_agg(prefix || ' ' || host(source), ',' ORDER BY source) FROM pg_connect_peers()") \
+        == 'fd20::/64 127.0.1.17,fd21::/64 127.0.1.40,fd22::/64 127.0.1.43', c.sql('SELECT * FROM pg_connect_peers()')
+
+    # Nobody reads the tables directly, not even pg_read_all_data; no one but a superuser runs the functions.
+    c.sql('CREATE ROLE pgc_reader LOGIN IN ROLE pg_read_all_data')
+    assert c.sql('SELECT count(*) FROM pgconnect.settings', user='pgc_reader') == '0'
+    assert c.sql('SELECT count(*) FROM pgconnect.peers', user='pgc_reader') == '0'
+    for f in ('pg_connect_public_key()', 'pg_connect_peers()', 'pg_connect_status()'):
+        sql_error(c, f'SELECT * FROM {f}', 'permission denied', user='pgc_reader')
+    sql_error(c, "INSERT INTO pgconnect.peers VALUES ('fd30::/64', '127.0.1.99')", 'permission denied', user='pgc_reader')
+    c.sql('ANALYZE pgconnect.settings')
+    assert c.sql("SELECT count(*) FROM pg_stats WHERE schemaname = 'pgconnect' AND attname LIKE '%key'") == '0'
+
+    # Only another database: the functions refuse.
+    c.sql('CREATE DATABASE other')
+    c.sql('CREATE EXTENSION pg_connect', db='other')
+    sql_error(c, 'SELECT pg_connect_public_key()', 'is set up in database "postgres"', db='other')
+
+    # A new key: the first step changes nothing, the second switches with a quick drain.
+    new = c.sql('SELECT pg_connect_rotate_key()')
+    assert new != pub and c.sql('SELECT pg_connect_rotate_key()') == new and c.sql('SELECT pg_connect_public_key()') == pub
+    time.sleep(1)
+    assert c.helper_pids() == [pid] and c.updates() == n
+    assert c.sql('SELECT pg_connect_rotate_key(true)') == new and c.sql('SELECT pg_connect_public_key()') == new
+    wait_until(lambda: len(c.helper_pids()) == 2, 10, 'helper with the new key')
+    c.wait_ready()
+    assert c.hup_out.with_suffix('.out.term').read_text().splitlines() == ['int'], 'a replaced helper drains quickly'
+    sql_error(c, 'SELECT pg_connect_rotate_key(true)', 'no new device key')
+
+    # Stop; start again; a server restart keeps the tunnel started.
+    c.sql('SELECT pg_connect_stop()')
+    wait_until(lambda: status(c)['state'] == 'stopped', 10, 'stopped')
+    assert not c.ready() and c.hup_out.with_suffix('.out.term').read_text().splitlines() == ['int', 'term']
+    c.sql('SELECT pg_connect_start()')
+    c.wait_ready()
+    assert c.stop().returncode == 0
+    c.start_existing()
+    c.wait_ready(15)
+
+    # DROP EXTENSION stops the tunnel.
+    c.sql('DROP EXTENSION pg_connect')
+    pid = c.helper_pids()[-1]
+    wait_until(lambda: status_any(c)['state'] == 'not_installed', 10, 'not_installed')
+    assert not alive(pid)
+    c.assert_no_zombies()
+
+
+def status_any(c):
+    """pg_connect_status() without the extension: load the library function directly."""
+    c.sql("CREATE OR REPLACE FUNCTION public.pgc_status(OUT mode text, OUT state text, OUT detail text) "
+          "AS '$libdir/pg_connect', 'pg_connect_status' LANGUAGE C")
+    return c.row('SELECT * FROM public.pgc_status()')
+
+
+def t_sql_park(ctx):
+    """A replaced session parks the SQL setup; peer changes don't resume it; pg_connect_start() does. A key the helper can't make fails cleanly."""
+    c = ctx.cluster(sql_mode=True, script='S;R;exit:4', conf='max_prepared_transactions = 2').start()
+    (c.dir / 'keygen.fail').touch()
+    sql_error(c, 'SELECT pg_connect_public_key()', 'did not create a key')
+    (c.dir / 'keygen.fail').unlink()
+    c.sql("SELECT pg_connect_public_key(); SELECT pg_connect_configure('gw.example:443', 'ns/vpc'); "
+          "SELECT pg_connect_allow('fd20::/64'); SELECT pg_connect_start()")
+    wait_until(lambda: status(c)['state'] == 'parked', 10, 'parked')
+    assert 'pg_connect_start()' in status(c)['detail']
+    c.set_script('S;R;loop')
+    c.sql("SELECT pg_connect_allow('fd21::/64')")
+    # A start that a savepoint took back doesn't unpark.
+    c.sql("BEGIN; SAVEPOINT a; SELECT pg_connect_start(); ROLLBACK TO a; COMMIT")
+    time.sleep(1.5)
+    assert status(c)['state'] == 'parked' and len(c.helper_pids()) == 1
+    # A stop that a savepoint took back doesn't cancel the start before it.
+    c.sql("BEGIN; SELECT pg_connect_start(); SAVEPOINT a; SELECT pg_connect_stop(); ROLLBACK TO a; COMMIT")
+    c.wait_ready()
+    assert len(c.helper_pids()) == 2
+    # A change can't be prepared: COMMIT PREPARED would tell the worker nothing.
+    sql_error(c, "BEGIN; SELECT pg_connect_allow('fd22::/64'); PREPARE TRANSACTION 'x'",
+              'cannot PREPARE a transaction that changed the pg_connect setup')
+    sql_error(c, "BEGIN; DROP EXTENSION pg_connect; PREPARE TRANSACTION 'y'",
+              'cannot PREPARE a transaction that changed the pg_connect setup')
+    # Other extensions can still be prepared.
+    c.sql("BEGIN; CREATE EXTENSION citext; PREPARE TRANSACTION 'z'")
+    c.sql("COMMIT PREPARED 'z'")
+    assert c.sql("SELECT count(*) FROM pg_prepared_xacts") == '0' and c.ready()
+
+
+def t_sql_logical(ctx):
+    """With a FOR ALL TABLES publication, every function works and logical decoding never sees a key or a peer."""
+    c = ctx.cluster(sql_mode=True, script='S;R;loop',
+                    conf='wal_level = logical\nmax_wal_senders = 2\nmax_replication_slots = 2').start()
+    c.sql('CREATE PUBLICATION everything FOR ALL TABLES')
+    c.sql("SELECT pg_create_logical_replication_slot('s', 'test_decoding')")
+    c.sql("SELECT pg_connect_public_key(); SELECT pg_connect_configure('gw.example:443', 'ns/vpc'); "
+          "SELECT pg_connect_allow('fd20::/64'); SELECT pg_connect_allow('fd21::/64'); SELECT pg_connect_deny('fd21::/64'); "
+          "SELECT pg_connect_rotate_key(); SELECT pg_connect_rotate_key(true); SELECT pg_connect_start(); SELECT pg_connect_stop()")
+    seed = c.sql('SELECT private_key FROM pgconnect.settings')
+    pub = c.sql('SELECT pg_connect_public_key()')
+    changes = c.sql("SELECT coalesce(string_agg(data, E'\\n'), '') FROM pg_logical_slot_get_changes('s', NULL, NULL)")
+    assert len(seed) == 64 and seed not in changes and pub not in changes, changes
+    assert 'fd20' not in changes and 'gw.example' not in changes and 'INSERT' not in changes, changes
+    c.sql('SELECT pg_drop_replication_slot(\'s\')')
+    ctx.note = f'{changes.count(chr(10)) + 1 if changes else 0} decoded lines, none with setup data'
+
+
 CONFIG_ERRORS = [
     ("pg_connect.key_file = '/k'\npg_connect.grant_file = '/g'", 'exactly one of pg_connect.key_file'),
     ('__nokey__', 'exactly one of pg_connect.key_file'),
     ("pg_connect.authority = ''", 'pg_connect.authority must be set'),
     ("pg_connect.vpc = ''", 'pg_connect.vpc must be set'),
-    ("pg_connect.helper_path = ''", 'helper_path must be an absolute path'),
     ("pg_connect.helper_path = 'fake_helper'", 'Use an absolute path'),
     ("pg_connect.key_file = 'key'", 'Use an absolute path'),
     ("pg_connect.grant_file = 'g'", 'Use an absolute path'),
@@ -898,7 +1068,6 @@ CONFIG_ERRORS = [
     ("pg_connect.backend_address = 'localhost:5432'", 'IPv4 loopback'),
     ("pg_connect.backend_address = '127.0.0.01:5432'", 'IPv4 loopback'),
     ("pg_connect.backend_address = '[::1]:5432'", 'IPv4 loopback'),
-    ("pg_connect.backend_address = ''", 'IPv4 loopback'),
     ('pg_connect.max_connections = 0', 'Valid values are'), ('pg_connect.max_connections = 1025', 'Valid values are'),
     ('pg_connect.max_pending = 0', 'Valid values are'), ('pg_connect.max_connections_per_peer = 1025', 'Valid values are'),
     ('pg_connect.setup_timeout_ms = 0', 'Valid values are'), ('pg_connect.drain_timeout_ms = 120001', 'Valid values are'),
@@ -959,7 +1128,7 @@ def t_guc_access(ctx):
     p = c.sql("SET pg_connect.vpc = 'a/b'", check=False)
     assert p.returncode != 0 and 'cannot be changed now' in p.stderr, p.stderr
     assert c.sql("SELECT string_agg(name, ',' ORDER BY name) FROM pg_settings WHERE name LIKE 'pg\\_connect.%' AND context <> 'sighup'") \
-        == 'pg_connect.enabled,pg_connect.helper_path'
+        == 'pg_connect.database,pg_connect.enabled,pg_connect.helper_path'
     p = c.sql('SET pg_connect.bogus = 1', check=False)
     assert p.returncode != 0 and 'invalid configuration parameter name' in p.stderr, p.stderr
     p = c.sql('SELECT pg_connect_ready()', user='pgc_plain', check=False)

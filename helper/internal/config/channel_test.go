@@ -46,6 +46,39 @@ func TestDecode(t *testing.T) {
 	}
 }
 
+// The worker can send the key and the policy themselves. `run` can't: they would
+// be on its command line.
+func TestInlineKeyAndPolicy(t *testing.T) {
+	seed := strings.Repeat("ab", 32)
+	args := []string{"--authority", "a", "--vpc", "n/v", "--policy-text", "# none\nfd20::/64 127.0.1.1\n", "--key", seed}
+	c, err := Decode(Encode(args))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p, err := c.ReadPolicy(); err != nil || !strings.Contains(string(p), "fd20::/64") {
+		t.Fatalf("%q %v", p, err)
+	}
+	if k, err := c.SigningKey(); err != nil || k.Seed()[0] != 0xab {
+		t.Fatal(err)
+	}
+	if _, err := Parse(args); err == nil || strings.Contains(err.Error(), seed) {
+		t.Fatalf("on the command line: %v", err)
+	}
+	bad := strings.Repeat("xy", 32)
+	for name, extra := range map[string][]string{
+		"two keys":     {"--key-file", "/k"},
+		"two policies": {"--policy", "/p"},
+	} {
+		if _, err := Decode(Encode(append(args[:len(args):len(args)], extra...))); err == nil {
+			t.Errorf("%s accepted", name)
+		}
+	}
+	args[len(args)-1] = bad
+	if _, err := Decode(Encode(args)); err == nil || strings.Contains(err.Error(), bad) {
+		t.Fatalf("bad key: %v", err)
+	}
+}
+
 func TestSameTunnel(t *testing.T) {
 	parse := func(extra ...string) Config {
 		t.Helper()

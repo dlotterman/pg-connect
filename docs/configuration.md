@@ -133,23 +133,33 @@ It keeps the gateway, which other devices can use, and the local key file.
 ## Server settings
 
 Prefix each name below with `pg_connect.`. Invalid setting values can prevent
-PostgreSQL from starting. When `enabled` is on, the library also checks that
-all required settings are present and exactly one credential is configured.
+PostgreSQL from starting.
+
+The tunnel is set up in one of two ways:
+
+- **In `postgresql.conf`**, if any of `authority`, `vpc`, `key_file`, `grant_file`
+  and `policy_file` is set. The library then checks at server start that all of
+  them that are required are present and exactly one credential is configured.
+- **With SQL functions**, if none of them is set. The worker reads the gateway, the
+  device key and the peers from the extension's tables in the database `database`
+  names. See [Set up with SQL](#set-up-with-sql).
+
 The [file checks](#checks-at-every-helper-start) run later.
 
 | Setting | Default | Valid values | Applies |
 | --- | --- | --- | --- |
-| `enabled` | `off` | bool | Restart |
-| `helper_path` | `''` | absolute path; required when enabled | Restart |
-| `authority` | `''` | non-empty, no whitespace; required when enabled | New helper |
+| `enabled` | `on` | bool | Restart |
+| `database` | `postgres` | database name | Restart |
+| `helper_path` | `''` | absolute path; empty means `pg-connect-helper` next to `postgres` | Restart |
+| `authority` | `''` | non-empty, no whitespace; required in `postgresql.conf` setups | New helper |
 | `endpoint` | `''` | no whitespace; empty means the authority | New helper |
 | `server_name` | `''` | TLS name verified on the provider's certificate; empty means the authority's host | New helper |
-| `vpc` | `''` | `namespace/name`; required when enabled | New helper |
+| `vpc` | `''` | `namespace/name`; required in `postgresql.conf` setups | New helper |
 | `ca_file` | `''` | absolute path; empty means system roots | New helper |
 | `key_file` | `''` | absolute path | New helper |
 | `grant_file` | `''` | absolute path | New helper |
-| `policy_file` | `''` | absolute path; required when enabled | Live |
-| `backend_address` | `127.0.0.1:5432` | IPv4 `127.x.y.z:port`, port 1-65535 | New helper |
+| `policy_file` | `''` | absolute path; required in `postgresql.conf` setups | Live |
+| `backend_address` | `''` (= `127.0.0.1:` and the server's `port`) | IPv4 `127.x.y.z:port`, port 1-65535 | New helper |
 | `listen_port` | `5432` | 1-65535 | New helper |
 | `http` | `auto` | `auto`, `h3`, `h2` | New helper |
 | `max_connections` | `64` | 1-1024 | Live |
@@ -165,7 +175,7 @@ The [file checks](#checks-at-every-helper-start) run later.
 | `oauth_socket` | `''` (= `$PGDATA/pg_connect_oauth.sock`) | absolute path, at most 107 bytes | New helper |
 | `oauth_timeout_ms` | `2000` | 50-60000 ms | Live |
 
-Exactly one of `key_file` and `grant_file` must be set when enabled. Time settings
+Exactly one of `key_file` and `grant_file` must be set in a `postgresql.conf` setup. Time settings
 accept PostgreSQL units (`3s`). On shutdown the supervisor sends SIGTERM and waits
 `drain_timeout_ms` + 2 s before SIGKILL. If you lowered `drain_timeout_ms` while the
 helper was running, the supervisor still allows for the highest value it sent.
@@ -204,7 +214,7 @@ Exit 4 means another client took the session with the same credential.
 The supervisor then **parks** and logs
 `lifecycle event=parked reason=session_replaced` at WARNING.
 `pg_connect_ready()` stays false. Stop the other client, then run
-`SELECT pg_reload_conf()` (logs `event=unparked`), send SIGINT to the
+`SELECT pg_reload_conf()` or `SELECT pg_connect_start()` (logs `event=unparked`), send SIGINT to the
 `pg_connect supervisor` process, or restart the server. The worker doesn't restart
 the helper automatically, because the two clients would then take the session from
 each other indefinitely.
@@ -241,6 +251,8 @@ with the [usual backoff](#when-the-helper-exits).
 - `helper_path` must point to an executable regular file owned by root or
   the server user. It must have no group or world write permission, setuid
   or setgid bit, or Linux file capabilities.
+- An empty `helper_path` means `pg-connect-helper` in the directory of the
+  `postgres` executable, where `make install` puts it.
 - The policy, key, grant, and CA files (including `oauth_ca_file`) must be
   regular files owned by the server user and smaller than 64 KiB. The last
   path component cannot be a symlink. Keys and grants require mode `0600`.
@@ -255,8 +267,49 @@ here gives `helper_exit` with code 2. PostgreSQL stays running in both cases.
 `pg_connect_stats()` returns one row with the latest valid statistics. Until the
 current generation sends a sample, every column except `stale` is NULL. `stale` is
 true when no packet has arrived for more than 3 seconds, and the last values stay
-visible. Only superusers can call both functions until you grant access. Dropping
-the extension doesn't stop the worker.
+visible. `pg_connect_status()` returns the mode (`files` or `sql`), what the worker is
+doing (`ready`, `starting`, `retrying`, `parked`, `refused`, `stopped`, `not_installed`
+or `not_configured`), and why. Only superusers can call these functions until you
+grant access. In a `postgresql.conf` setup, dropping the extension doesn't stop the
+worker.
+
+## Set up with SQL
+
+Leave the tunnel settings out of `postgresql.conf`; keep
+`shared_preload_libraries = 'pg_connect'`. Run these in the database that
+`pg_connect.database` names, `postgres` by default.
+
+```sql
+CREATE EXTENSION pg_connect;
+SELECT pg_connect_public_key();      -- register this key with Datum Connect
+SELECT pg_connect_configure('gateway.example:443', 'my-namespace/my-vpc');
+SELECT pg_connect_allow('fd12:3456:789a::/48');   -- returns 127.0.1.17
+SELECT pg_connect_start();
+SELECT * FROM pg_connect_status();
+```
+
+Each change takes effect when its transaction commits. A change rolled back to a
+savepoint is taken back, and a transaction that changed the setup, including
+`DROP EXTENSION pg_connect`, can't be prepared with `PREPARE TRANSACTION`.
+
+| Function | What it does |
+| --- | --- |
+| `pg_connect_public_key()` | Returns the device's public key, and creates the key the first time. |
+| `pg_connect_configure(authority, vpc)` | Sets the gateway. A change starts a new helper. |
+| `pg_connect_allow(prefix [, source])` | Admits peers in an IPv6 prefix and returns the loopback address their sessions come from, for `pg_hba.conf`. Without `source`, it picks an address from `127.0.1.17` upward that was never handed out before, so a new peer can't match a `pg_hba.conf` rule left over for a denied one. To reuse an address on purpose, pass it as `source`. Live. |
+| `pg_connect_deny(prefix)` | Removes a prefix and resets its sessions. Live. |
+| `pg_connect_peers()` | Lists the prefixes and their addresses. |
+| `pg_connect_start()`, `pg_connect_stop()` | Start or stop the tunnel. It stays started across server restarts. `pg_connect_start()` also resumes a parked worker. |
+| `pg_connect_rotate_key([apply])` | Creates a new key and returns its public key. Register it, then call `pg_connect_rotate_key(true)` to switch; that starts a new helper. |
+
+The other settings, such as `ca_file`, `http` and the limits, still come from
+`postgresql.conf`.
+
+The device key is stored in the table `pgconnect.settings`. No role but a superuser can
+read it, `pg_read_all_data` included, and no function returns it. Logical replication
+doesn't carry it and `pg_dump` doesn't dump it, so a restored dump needs a new key.
+Physical backups and replicas hold it, like the rest of the data directory.
+`DROP EXTENSION pg_connect` stops the tunnel and deletes the key.
 
 ## Datum identity login (PostgreSQL 18+)
 

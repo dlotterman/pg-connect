@@ -143,6 +143,42 @@ grep -E "helper_stopping|helper_exit|helper reaped|database system is shut down"
 check "helper exited 0 (clean stop) and was reaped" 'grep -q "helper_exit .*exit_code=0" "$W/shutdown.log" && grep -q "helper reaped on shutdown" "$W/shutdown.log"'
 check "PostgreSQL shut down cleanly" 'grep -q "database system is shut down" "$W/shutdown.log"'
 
+echo; echo "== 8. SQL setup: no files, settings from the pg_connect functions"
+podman start $PG >/dev/null
+for i in $(seq 60); do podman exec $PG pg_isready -q -U postgres 2>/dev/null && break; sleep 0.5; done
+for k in authority vpc grant_file policy_file helper_path; do sql "alter system reset pg_connect.$k"; done
+podman restart -t 20 $PG >/dev/null
+for i in $(seq 60); do podman exec $PG pg_isready -q -U postgres 2>/dev/null && break; sleep 0.5; done
+st() { sql "select concat_ws('/', mode, state) from pg_connect_status()"; }
+for i in $(seq 25); do [ "$(st)" = sql/not_configured ] && break; sleep 0.2; done
+check "status: sql mode, not configured" '[ "$(st)" = sql/not_configured ]'
+pub=$(sql "select pg_connect_public_key()")
+check "the helper next to postgres made a key" '[[ "$pub" =~ ^[0-9a-f]{64}$ ]]'
+podman exec $HARNESS /bin-h/pgc-harness ctl allow-key "$pub" >/dev/null
+sql "select pg_connect_configure('$AUTH', '$VPC')" >/dev/null
+check "peer A gets 127.0.1.17" '[ "$(sql "select pg_connect_allow('"'"'fd20:0:ff:a::/64'"'"')")" = 127.0.1.17 ]'
+sql "select pg_connect_start()" >/dev/null
+check "ready with the key from SQL" wait_ready
+check "status: sql/ready" '[ "$(st)" = sql/ready ]'
+check "peer A reaches the database over a dck1 key" '[ "$(tpsql 6432 "select inet_client_addr()")" = "127.0.1.17" ]'
+check "peer B (not allowed yet) is refused" '! tpsql 6433 "select 1" 2>/dev/null'
+g3=$(gen)
+sql "select pg_connect_allow('fd20:0:ff:b::/64', '127.0.1.17')" >/dev/null; sleep 1
+check "pg_connect_allow() admits peer B without a new helper" '[ "$(tpsql 6433 "select inet_client_addr()")" = "127.0.1.17" ] && [ "$(gen)" = "$g3" ]'
+sql "select pg_connect_deny('fd20:0:ff:b::/64')" >/dev/null; sleep 1
+check "pg_connect_deny() refuses peer B again, same helper" '! tpsql 6433 "select 1" 2>/dev/null && [ "$(gen)" = "$g3" ]'
+new=$(sql "select pg_connect_rotate_key()")
+sleep 1; check "a new key alone changes nothing" '[ "$(gen)" = "$g3" ] && [ "$new" != "$pub" ]'
+podman exec $HARNESS /bin-h/pgc-harness ctl allow-key "$new" >/dev/null
+sql "select pg_connect_rotate_key(true)" >/dev/null; sleep 0.5
+check "the switch starts a helper with the new key" 'wait_ready && [ "$(gen)" -gt "$g3" ] && [ "$(tpsql 6432 "select 1")" = 1 ]'
+check "the old helper got a quick drain" 'plog | grep -q "helper_stopping .*signal=INT timeout_ms=3000"'
+sql "select pg_connect_stop()" >/dev/null; sleep 1
+check "pg_connect_stop() stops the tunnel" '[ "$(st)" = sql/stopped ] && ! podman exec $PG pgrep -f pg-connect-helper >/dev/null'
+seed=$(sql "select private_key from pgconnect.settings")
+plog >/dev/null
+check "device key absent from server log" '[ ${#seed} = 64 ] && ! grep -qF "$seed" "$W/pg.log"'
+
 echo; echo "== secrets: no grant token in the PostgreSQL log"
 tok=$(python3 -I -c "import json,sys;print(json.load(open(sys.argv[1]))['credential'])" "$W/grant.json")
 plog >/dev/null

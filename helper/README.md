@@ -91,6 +91,6 @@ an explicit refusal by the manager.
 | Trace startup, tunnel events, and shutdown | [main.go](cmd/pg-connect-helper/main.go), [serve.go](cmd/pg-connect-helper/serve.go), [events.go](cmd/pg-connect-helper/events.go), [shutdown.go](cmd/pg-connect-helper/shutdown.go), [device.go](cmd/pg-connect-helper/device.go) |
 | Trace enrollment and DNS publication | [register.go](cmd/pg-connect-helper/register.go), [datumapi](internal/datumapi), [enroll](internal/enroll/) |
 | Check flags, file permissions, or source prefixes | [config](internal/config/), [policy](internal/policy/) |
-| Trace a status field from the wire to SQL | [status](internal/status/status.go), [worker](../src/pg_connect.c), [SQL](../sql/pg_connect--0.1.2.sql) |
+| Trace a status field from the wire to SQL | [status](internal/status/status.go), [worker](../src/pg_connect.c), [SQL](../sql/pg_connect--0.2.0.sql) |
 | Follow device credentials or PostgreSQL login | [dck1](internal/dck1/) signs device credentials. [oauth](internal/oauth/) verifies user tokens. |
 | Run the local provider, address changes, or OAuth fixtures | [harness](test/harness/), [addr-harness](test/addr-harness/), [fakeissuer](test/fakeissuer/), [oauthfake](test/oauthfake/) |

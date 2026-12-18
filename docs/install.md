@@ -91,20 +91,21 @@ world-writable. It must have no setuid or setgid bit and no file capabilities.
 `sudo make install` into the system prefix meets these requirements. The worker
 checks them before every start.
 
-## Upgrade from 0.1.0 or 0.1.1
+## Upgrade from an earlier version
 
 Install the new files and restart the cluster so PostgreSQL loads the new
 module. In each database that already has the extension, run the following
 as the extension owner or a superuser.
 
 ```sql
-ALTER EXTENSION pg_connect UPDATE TO '0.1.2';
+ALTER EXTENSION pg_connect UPDATE TO '0.2.0';
 SELECT extversion, pg_connect_version()
 FROM pg_extension WHERE extname = 'pg_connect';
 ```
 
-Both versions should be `0.1.2`. The update keeps the existing functions and
-grants. The worker still uses the cluster settings in `postgresql.conf`.
+Both versions should be `0.2.0`. The update keeps the existing functions and
+grants, and adds the [SQL setup](configuration.md#set-up-with-sql) functions. A
+worker set up in `postgresql.conf` keeps using those settings.
 
 ## Enable the worker
 
@@ -155,7 +156,7 @@ As a database superuser, in a database of your choice:
 
 ```sql
 CREATE EXTENSION pg_connect;
-SELECT pg_connect_version();   -- 0.1.2
+SELECT pg_connect_version();   -- 0.2.0
 SELECT pg_connect_ready();     -- t once the helper serves its gVPC address
 SELECT stale, state, transport, listener_bound, address FROM pg_connect_stats();
 ```

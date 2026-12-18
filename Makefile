@@ -6,9 +6,10 @@
 .DEFAULT_GOAL := all
 EXTENSION = pg_connect
 MODULE_big = pg_connect
-OBJS = src/pg_connect.o
+OBJS = src/pg_connect.o src/pg_connect_sql.o
 DATA = sql/pg_connect--0.1.0.sql sql/pg_connect--0.1.0--0.1.1.sql \
-       sql/pg_connect--0.1.1.sql sql/pg_connect--0.1.1--0.1.2.sql sql/pg_connect--0.1.2.sql
+       sql/pg_connect--0.1.1.sql sql/pg_connect--0.1.1--0.1.2.sql sql/pg_connect--0.1.2.sql \
+       sql/pg_connect--0.1.2--0.2.0.sql sql/pg_connect--0.2.0.sql
 REGRESS = package
 REGRESS_OPTS += --inputdir=$(srcdir)/test/pgxs
 # The OAuth validator module (src/pg_connect_oauth.c) needs PostgreSQL >= 18 headers
@@ -53,7 +54,8 @@ $(error PGXS makefile '$(PGXS)' from PG_CONFIG='$(PG_CONFIG)' does not exist; in
 endif
 include $(PGXS)
 
-src/pg_connect.o src/pg_connect.bc: $(srcdir)/src/parent_death.h $(srcdir)/src/pg_connect_oauth.h
+src/pg_connect.o src/pg_connect.bc: $(srcdir)/src/parent_death.h $(srcdir)/src/pg_connect_oauth.h $(srcdir)/src/pg_connect.h
+src/pg_connect_sql.o src/pg_connect_sql.bc: $(srcdir)/src/pg_connect.h
 src/pg_connect_oauth.o: $(srcdir)/src/pg_connect_oauth.h
 
 .PHONY: install-helper uninstall-helper helper

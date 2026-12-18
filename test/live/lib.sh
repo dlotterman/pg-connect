@@ -46,6 +46,14 @@ metadata: {name: $PFX-$1, namespace: default, labels: {app: pgc-live}}
 spec: {publicKey: "$(cat "$SEC/$1.pub")", classRef: connect-masque-v1}
 Y
 }
+mk_connector_pub() { # name public_key_hex  (the private key stays where it was made)
+  apply_yaml <<Y
+apiVersion: connect.datumapis.com/v1alpha1
+kind: Connector
+metadata: {name: $PFX-$1, namespace: default, labels: {app: pgc-live}}
+spec: {publicKey: "$2", classRef: connect-masque-v1}
+Y
+}
 mk_binding() {
   apply_yaml <<Y
 apiVersion: connect.datumapis.com/v1alpha1
@@ -119,19 +127,21 @@ wait_ready() { # name [timeout_s] -> seconds on stdout; rc 1 on timeout
   since "$t0"
 }
 
-# pg_up name keyname backend_ip   -- PostgreSQL + pg_connect supervising the helper; the extension is
-# configured from the binding status of $PFX-<keyname> (authority, vpc) and its own key. No overrides.
-pg_up() {
-  local n=$1 k=$2 bip=$3 c; c=$(pgname "$n")
-  load_binding "$k"
+# pg_box name [sql]  -- a PostgreSQL container with pg_connect built and installed, TLS, pg_hba and a
+# password; preloaded but not yet set up. With "sql", the helper is installed next to postgres (the default
+# helper_path); otherwise in /usr/local/lib/pg-connect.
+pg_box() {
+  local n=$1 c; c=$(pgname "$n")
   podman rm -f -t 5 "$c" >/dev/null 2>&1 || true
   "${RUN[@]}" --name "$c" -e POSTGRES_PASSWORD=live -v "$ROOT:/repo:ro" "$IMG" >/dev/null
   wait_pg "$n"; sleep 1
-  podman exec -u root "$c" bash -ec '
+  podman exec -u root -e MODE="${2:-}" "$c" bash -ec '
     rm -rf /build && mkdir /build && cp -r /repo/Makefile /repo/pg_connect.control /repo/src /repo/sql /build/
-    cd /build && make -s -j1 with_llvm=no >/dev/null && make -s with_llvm=no install >/dev/null
-    install -d -o root -m 0755 /usr/local/lib/pg-connect
-    install -o root -m 0755 /repo/helper/bin/pg-connect-helper /usr/local/lib/pg-connect/pg-connect-helper
+    cd /build && make -s -j1 with_llvm=no HELPER_BUILD=no >/dev/null
+    if [ "$MODE" = sql ]; then make -s with_llvm=no HELPER_BUILD=no HELPER=/repo/helper/bin/pg-connect-helper install >/dev/null
+    else make -s with_llvm=no HELPER_BUILD=no install >/dev/null
+      install -d -o root -m 0755 /usr/local/lib/pg-connect
+      install -o root -m 0755 /repo/helper/bin/pg-connect-helper /usr/local/lib/pg-connect/pg-connect-helper; fi
     d=/var/lib/postgresql/certs; mkdir -p $d; cd $d
     openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 2 -subj "/CN=live CA" -keyout ca.key -out ca.crt 2>/dev/null
     openssl req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -subj "/CN=db.live" -keyout server.key -out server.csr 2>/dev/null
@@ -139,28 +149,44 @@ pg_up() {
     openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial -days 2 -extfile ext.cnf -out server.crt 2>/dev/null
     chown postgres:postgres *; chmod 600 server.key ca.key
     install -d -o postgres -m 0700 /var/lib/postgresql/pgc'
-  podman cp "$SEC/$k.key" "$c:/var/lib/postgresql/pgc/key"
   podman cp "$c:/var/lib/postgresql/certs/ca.crt" "$W/$n-ca.crt"
-  podman exec -u root "$c" sh -c 'chown postgres:postgres /var/lib/postgresql/pgc/key && chmod 600 /var/lib/postgresql/pgc/key'
-  set_policy "$n" "$B_NET $bip" noreload
   podman exec -u postgres "$c" bash -ec "cat > \$PGDATA/pg_hba.conf <<HBA
 local   all all                trust
 hostssl all all 127.0.1.0/24  scram-sha-256
 host    all all 0.0.0.0/0      reject
 HBA"
   psql_srv "$n" "alter system set shared_preload_libraries = 'pg_connect'" >/dev/null
-  for kv in "enabled=on" "helper_path='/usr/local/lib/pg-connect/pg-connect-helper'" "authority='$B_AUTH'" \
-    "vpc='$B_VPC'" "key_file='/var/lib/postgresql/pgc/key'" "policy_file='/var/lib/postgresql/pgc/policy'" "drain_timeout_ms=3000"; do
-    psql_srv "$n" "alter system set pg_connect.$kv" >/dev/null
-  done
   psql_srv "$n" "alter system set ssl=on" >/dev/null
   psql_srv "$n" "alter system set ssl_cert_file='/var/lib/postgresql/certs/server.crt'" >/dev/null
   psql_srv "$n" "alter system set ssl_key_file='/var/lib/postgresql/certs/server.key'" >/dev/null
   psql_srv "$n" "alter system set client_connection_check_interval = 1000" >/dev/null
+  psql_srv "$n" "alter system set pg_connect.drain_timeout_ms = 3000" >/dev/null
   psql_srv "$n" "alter user postgres password 'live'" >/dev/null
+}
+
+# pg_up name keyname backend_ip   -- PostgreSQL + pg_connect supervising the helper; the extension is
+# configured from the binding status of $PFX-<keyname> (authority, vpc) and its own key. No overrides.
+pg_up() {
+  local n=$1 k=$2 bip=$3 c; c=$(pgname "$n")
+  load_binding "$k"
+  pg_box "$n"
+  podman cp "$SEC/$k.key" "$c:/var/lib/postgresql/pgc/key"
+  podman exec -u root "$c" sh -c 'chown postgres:postgres /var/lib/postgresql/pgc/key && chmod 600 /var/lib/postgresql/pgc/key'
+  set_policy "$n" "$B_NET $bip" noreload
+  for kv in "enabled=on" "helper_path='/usr/local/lib/pg-connect/pg-connect-helper'" "authority='$B_AUTH'" \
+    "vpc='$B_VPC'" "key_file='/var/lib/postgresql/pgc/key'" "policy_file='/var/lib/postgresql/pgc/policy'"; do
+    psql_srv "$n" "alter system set pg_connect.$kv" >/dev/null
+  done
   podman restart -t 20 "$c" >/dev/null; wait_pg "$n"
   psql_srv "$n" "create extension if not exists pg_connect" >/dev/null   # the SQL functions must exist before pg_connect_ready()
   wait_ready "$n" "${READY_TIMEOUT:-180}" >/dev/null && wait_up "$n"
+}
+
+# pg_up_sql name  -- PostgreSQL with only shared_preload_libraries set; the setup is left to SQL.
+pg_up_sql() {
+  pg_box "$1" sql
+  podman restart -t 20 "$(pgname "$1")" >/dev/null; wait_pg "$1"
+  psql_srv "$1" "create extension pg_connect" >/dev/null
 }
 pg_restart() { # name -> seconds until pg_connect_ready()
   local c; c=$(pgname "$1")
