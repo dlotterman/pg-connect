@@ -24,8 +24,8 @@ Then set up the tunnel in one of two ways:
 
 ## Set up with SQL
 
-Leave the tunnel settings out of `postgresql.conf`. As a superuser, run the following
-statements in the database that `pg_connect.database` names, `postgres` by default.
+Leave the tunnel settings out of `postgresql.conf`. As a superuser, or a role you
+[granted the functions](#let-another-role-run-the-tunnel), run the following statements in the database that `pg_connect.database` names, `postgres` by default.
 The worker doesn't stay connected to that database: a short-lived worker reads the
 setup after each change. You can drop the database or copy it as a template. If
 it's missing, `pg_connect_status()` says so and the tunnel stays stopped.
@@ -33,7 +33,7 @@ it's missing, `pg_connect_status()` says so and the tunnel stays stopped.
 ```sql
 CREATE EXTENSION pg_connect;
 SELECT pg_connect_public_key();      -- register this key with Datum Connect
--- register --public-key prints this statement with your values; see the next section:
+-- Registration gives the gateway and the network; see Register the database:
 SELECT pg_connect_configure(authority => 'gateway.example:443', vpc => 'my-namespace/my-vpc');
 SELECT pg_connect_allow('fd12:3456:789a::/48');   -- returns 127.0.1.17
 SELECT pg_connect_start();
@@ -48,8 +48,10 @@ transaction that changed the setup, including one that ran
 | Function | What it does |
 | --- | --- |
 | `pg_connect_public_key()` | Returns the device's public key, and creates the key the first time. |
-| `pg_connect_configure([authority] [, vpc] [, require_tls])` | Sets the gateway, and whether peers must use TLS. An argument left out or `NULL` keeps its value; the first call needs `authority` and `vpc`. A new gateway starts a new helper; `require_tls` is live. See [Require TLS](#require-tls). |
-| `pg_connect_allow(prefix [, source])` | Admits peers in an IPv6 prefix and returns the loopback address their sessions come from, for `pg_hba.conf`. Without `source`, it picks an address from `127.0.1.17` upward that was never handed out before, so a new peer can't match a `pg_hba.conf` rule left over for a denied one. To reuse an address on purpose, pass it as `source`. Live. |
+| `pg_connect_registration(name, gateway [, network] [, namespace] [, public_key])` | Returns the Datum objects that register the device, for `datumctl apply`. See [Register from SQL](#register-from-sql). |
+| `pg_connect_configure([authority] [, vpc] [, require_tls])` | Sets the gateway, and whether peers must use TLS. An argument left out or `NULL` keeps its value; the first call needs `authority` and `vpc`. A new gateway starts a new helper; `require_tls` is live. Only a superuser can turn the TLS check off. See [Require TLS](#require-tls). |
+| `pg_connect_configure_from(binding)` | Sets the gateway from a Ready `ConnectNetworkBinding`, and returns the device's address. See [Register from SQL](#register-from-sql). |
+| `pg_connect_allow(prefix [, source])` | Admits peers in an IPv6 prefix and returns the loopback address their sessions come from, for `pg_hba.conf`. Without `source`, it picks an address from `127.0.1.17` upward that was never handed out before, so a new peer can't match a `pg_hba.conf` rule left over for a denied one. To reuse an address on purpose, a superuser passes it as `source`. Live. |
 | `pg_connect_deny(prefix)` | Removes a prefix and resets its sessions. Live. |
 | `pg_connect_peers()` | Lists the prefixes and their addresses. |
 | `pg_connect_start()`, `pg_connect_stop()` | Start or stop the tunnel. It stays started across server restarts; see [Restored copies and failover](#restored-copies-and-failover). `pg_connect_start()` also resumes a parked or held worker, on the server where it runs. |
@@ -63,6 +65,35 @@ The table `pgconnect.settings` holds the device key. Only a superuser can read i
 doesn't carry it and `pg_dump` doesn't dump it, so a restored dump needs a new key.
 Physical backups and replicas hold it, like the rest of the data directory.
 `DROP EXTENSION pg_connect` stops the tunnel and deletes the key.
+
+### Let another role run the tunnel
+
+The functions are revoked from `PUBLIC`. To let a role that isn't a superuser run the
+tunnel, grant it the functions. The role doesn't get access to the tables, and can't
+read the private key:
+
+```sql
+CREATE ROLE tunnel_admin NOLOGIN;
+GRANT EXECUTE ON FUNCTION
+    pg_connect_public_key(), pg_connect_registration(text, text, text, text, text),
+    pg_connect_configure(text, text, boolean), pg_connect_configure_from(jsonb),
+    pg_connect_allow(cidr, inet), pg_connect_deny(cidr), pg_connect_peers(),
+    pg_connect_start(), pg_connect_stop(), pg_connect_rotate_key(boolean),
+    pg_connect_status(), pg_connect_ready(), pg_connect_stats()
+  TO tunnel_admin;
+GRANT tunnel_admin TO alice;
+```
+
+Two choices stay with a superuser, because they decide who can log in:
+
+- **The source address.** `pg_connect_allow()` with `source` could map peers to an
+  address that `pg_hba.conf` trusts. Other roles get a new address from
+  `127.0.1.17` to `127.0.255.254`. Don't give that range a `trust` rule.
+- **Turning the TLS check off.** Other roles can turn it on.
+
+Any other role with these functions can admit peers, change the gateway, rotate the
+key, and stop the tunnel. Grant only what a role needs: for monitoring,
+`pg_connect_status()`, `pg_connect_ready()` and `pg_connect_stats()` are enough.
 
 ### Require TLS
 
@@ -139,7 +170,60 @@ A held tunnel has the state `held` in `pg_connect_status()`, and the server log 
 why. Run `pg_connect_start()` to move the tunnel to this server. Setups in
 `postgresql.conf` always start the tunnel.
 
-## Register the database: `pg-connect-helper register`
+## Register the database
+
+Registration makes the database a device on a Datum network. It creates a
+`Connector` for the device's public key and a `ConnectNetworkBinding` that joins it
+to the network through a gateway. The binding's status then gives the gateway and
+the network that `pg_connect_configure()` needs. There are two ways to register:
+
+- [From SQL](#register-from-sql), with `datumctl` or the Datum portal on any machine.
+  Use this when you can't run programs on the database server.
+- [With `pg-connect-helper register`](#register-with-pg-connect-helper-register),
+  which also creates a gateway and a private DNS name if you ask it to. It's the only
+  way for a setup in `postgresql.conf`.
+
+### Register from SQL
+
+You need `datumctl`, signed in to the project, and an existing `managed-network-v1`
+gateway on the network. List the gateways with `datumctl get connectgateways`.
+
+1. Print the objects for the device, and apply them. In this example, the device
+   is `db1` and the gateway is `my-gateway`:
+
+   ```sh
+   psql -XAt -d postgres -c "SELECT pg_connect_registration('db1', 'my-gateway')" \
+       | datumctl apply -f - --project my-project
+   ```
+
+   `pg_connect_registration()` creates the device key on first use. The network and
+   namespace default to `default`; pass `network =>` or `namespace =>` to change them.
+   You can also paste the objects into the Datum portal.
+
+2. Wait until the binding is ready. In tests this took from 6 seconds to almost 8
+   minutes:
+
+   ```sh
+   datumctl get connectnetworkbindings db1 --project my-project -o json > db1-binding.json
+   ```
+
+   Repeat until `status.conditions` has `Ready` with status `True`.
+
+3. Set up the gateway from the binding:
+
+   ```sh
+   psql -XAt -d postgres -v "binding=$(cat db1-binding.json)" \
+       <<<"SELECT pg_connect_configure_from(:'binding')"
+   ```
+
+   The function returns the device's address, which clients connect to. It refuses a
+   binding that isn't ready, or whose status is older than its spec.
+
+The objects carry the label `app.kubernetes.io/managed-by: pg-connect`, so
+[`unregister`](#remove-a-device-pg-connect-helper-unregister) can remove them. With
+`datumctl`, delete the binding and then the Connector.
+
+### Register with `pg-connect-helper register`
 
 `register` makes the database a device on the network. It needs a
 [Datum credential](#datum-credentials) and no other program. For a SQL setup,

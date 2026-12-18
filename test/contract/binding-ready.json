@@ -1,0 +1,53 @@
+{
+  "_comment": "A Ready ConnectNetworkBinding in the shape datumctl get -o json prints, and the settings both pg_connect_configure_from() and pg-connect-helper register read from it. Values are examples.",
+  "binding": {
+    "apiVersion": "connect.datumapis.com/v1alpha1",
+    "kind": "ConnectNetworkBinding",
+    "metadata": {
+      "name": "db1",
+      "namespace": "default",
+      "generation": 2,
+      "labels": {
+        "app.kubernetes.io/managed-by": "pg-connect"
+      }
+    },
+    "spec": {
+      "connectorRef": "db1",
+      "gatewayRef": "gw1",
+      "networkRef": "default"
+    },
+    "status": {
+      "observedGeneration": 2,
+      "location": "us-central-1",
+      "conditions": [
+        {
+          "type": "Ready",
+          "status": "True",
+          "reason": "Ready",
+          "message": "",
+          "observedGeneration": 2
+        }
+      ],
+      "networkPlan": {
+        "expectedPrefix": "fd20:1:2:3:4:5::/96",
+        "destinationPrefixes": [
+          "fd20:1:2::/48"
+        ],
+        "mtu": 1280
+      },
+      "transport": {
+        "type": "masque.connect.datum.net/v1",
+        "authority": "gw1.connect.example:443",
+        "vpcSelector": "default/vpc-1",
+        "transports": [
+          "h3"
+        ]
+      }
+    }
+  },
+  "settings": {
+    "authority": "gw1.connect.example:443",
+    "vpc": "default/vpc-1",
+    "address": "fd20:1:2:3:4:5:0:1"
+  }
+}

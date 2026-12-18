@@ -21,6 +21,8 @@ These notes record findings from building pg-connect. The
   rotation against Datum Connect, from December 18, 2026.
 - [Set up from SQL](sql-setup.md): a proposed design for setup and changes without
   files or restarts, with the tests behind its key storage.
+- [Run from SQL without a superuser](sql-admin.md): the 0.3.0 design for a delegated
+  administrator role and registration from SQL.
 
 The live test scripts that produced these results are in
 [`test/live/`](../../test/live/). They need a Datum project you own.

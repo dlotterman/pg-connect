@@ -139,7 +139,8 @@ start TLS. `pg_connect_configure(require_tls => false)` turns this off.
 
 The functions are revoked from `PUBLIC`, and the tables have no grants. A superuser
 can grant `EXECUTE` to an administrator role, which then manages the tunnel without
-being a superuser. No function returns the private key.
+being a superuser. No function returns the private key. 0.3.0 keeps two choices for a superuser; see
+[Run from SQL without a superuser](sql-admin.md).
 
 ## Steps
 

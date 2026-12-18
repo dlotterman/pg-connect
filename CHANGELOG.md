@@ -14,6 +14,21 @@ extension and the helper are versioned separately.
 
 ## [Unreleased]
 
+### Added
+
+- `pg_connect_registration()` returns the `Connector` and `ConnectNetworkBinding`
+  for the device key, for `datumctl apply`. `pg_connect_configure_from()` sets up
+  the gateway from a Ready binding. Together they register a database without
+  `pg-connect-helper register`.
+- Guides for letting a role that isn't a superuser run the tunnel with
+  `GRANT EXECUTE`.
+
+### Changed
+
+- Only a superuser can pass `source` to `pg_connect_allow()` or turn the TLS check
+  off with `pg_connect_configure()`. Other roles with `EXECUTE` get a new address
+  from the automatic range, and can turn the TLS check on.
+
 ## [0.2.0] - 2026-12-18
 
 ### Added

@@ -74,6 +74,10 @@ represents your database in Datum, and the binding makes it a member of the netw
 `register` waits for the binding to be ready, and then prints the SQL statement that
 points the database at the network's gateway.
 
+If you can't run programs outside PostgreSQL, or you already use `datumctl`, you can
+[register from SQL](configuration.md#register-from-sql) instead. That path doesn't
+publish a DNS name.
+
 Run `register` on any Linux machine that has the helper and the Datum credential: your
 workstation, or the database server. In this example, `datum.json` is a service
 account file with mode 0600:
@@ -123,7 +127,7 @@ The running helper never calls the Datum API; only `register` does. If you ran
 You can run `register` again with the same settings. It reuses the Connector, and
 it recreates a binding stuck at `ConnectorNotFound`.
 
-[Configuration](configuration.md#register-the-database-pg-connect-helper-register)
+[Configuration](configuration.md#register-with-pg-connect-helper-register)
 describes every `register` option.
 
 ## 4. Give PostgreSQL a TLS certificate

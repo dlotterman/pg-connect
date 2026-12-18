@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -125,5 +126,68 @@ func TestManifests(t *testing.T) {
 	bs := b["spec"].(map[string]any)
 	if bs["connectorRef"] != "db1" || bs["gatewayRef"] != "gw" || bs["networkRef"] != "default" {
 		t.Errorf("binding %v", b)
+	}
+}
+
+// contractFile reads a file that the SQL functions are tested against too
+// (test/contract, mounted at PGC_CONTRACT_DIR in the test container).
+func contractFile(t *testing.T, name string, v any) {
+	t.Helper()
+	dir := os.Getenv("PGC_CONTRACT_DIR")
+	if dir == "" {
+		dir = filepath.Join("..", "..", "..", "test", "contract")
+	}
+	b, err := os.ReadFile(filepath.Join(dir, name))
+	if err != nil {
+		t.Fatalf("contract file: %v", err)
+	}
+	if err := json.Unmarshal(b, v); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The manifests pg_connect_registration() makes must stay the ones register makes.
+func TestRegistrationContract(t *testing.T) {
+	var c struct {
+		Args struct {
+			Name, Gateway, Network, Namespace string
+			PublicKey                         string `json:"public_key"`
+		}
+		Objects []map[string]any
+	}
+	contractFile(t, "registration.json", &c)
+	pub, err := ParsePublicKey(c.Args.PublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := c.Args
+	for i, m := range [][]byte{ConnectorManifest(a.Namespace, a.Name, pub), BindingManifest(a.Namespace, a.Name, a.Name, a.Gateway, a.Network)} {
+		var got map[string]any
+		if err := json.Unmarshal(m, &got); err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(got, c.Objects[i]) {
+			t.Errorf("object %d:\n got %v\nwant %v", i, got, c.Objects[i])
+		}
+	}
+}
+
+// register and pg_connect_configure_from() read the same settings from a binding.
+func TestBindingContract(t *testing.T) {
+	var c struct {
+		Binding  json.RawMessage
+		Settings struct{ Authority, VPC, Address string }
+	}
+	contractFile(t, "binding-ready.json", &c)
+	var b Binding
+	if err := json.Unmarshal(c.Binding, &b); err != nil {
+		t.Fatal(err)
+	}
+	s, err := b.Settings()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.Authority != c.Settings.Authority || s.VPC != c.Settings.VPC || s.Address.String() != c.Settings.Address {
+		t.Errorf("got %+v, want %+v", s, c.Settings)
 	}
 }

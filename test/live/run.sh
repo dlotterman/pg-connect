@@ -9,7 +9,8 @@
 #   R  reload: limits under an open session, refused and malformed settings, recovery; PostgreSQL never restarts
 #   G  payload: 8 MiB COPY each way, timings only
 #   Q  SQL setup: a second server set up only with the pg_connect functions; its key never leaves PostgreSQL.
-#      register --public-key prints the statement; the TLS check; autostart after a restart; key rotation
+#      a delegated role registers with pg_connect_registration() + datumctl apply and pg_connect_configure_from();
+#      the TLS check; autostart after a restart; key rotation with register --public-key
 #   S  no secrets (keys, tokens) in any log
 # Objects are named pgc-live-<name> with label app=pgc-live. KEEP=1 keeps the Connectors/bindings;
 # the gateway $GATEWAY (pgc-live) is created if missing and is never deleted by this script.
@@ -146,15 +147,23 @@ if on Q && [ -n "${CADDR:-}" ]; then
   pg_up_sql db2
   st2() { psql_srv db2 "select concat_ws('/', mode, state) from pg_connect_status()"; }
   check "status before setup: sql/not_configured" '[ "$(st2)" = sql/not_configured ]'
-  pub2=$(psql_srv db2 "select pg_connect_public_key()")
+  # A role that isn't a superuser does the setup, with EXECUTE on the functions (docs/research/sql-admin.md).
+  psql_srv db2 "create role pgc_admin login; grant execute on function pg_connect_public_key(), pg_connect_registration(text, text, text, text, text), pg_connect_configure(text, text, boolean), pg_connect_configure_from(jsonb), pg_connect_allow(cidr, inet), pg_connect_start(), pg_connect_status() to pgc_admin" >/dev/null
+  psql_adm() { podman exec -i "$(pgname db2)" psql -X -qAt -U pgc_admin -d postgres -v ON_ERROR_STOP=1 "$@"; }
+  pub2=$(psql_adm -c "select pg_connect_public_key()")
   check "the helper next to postgres made a key" '[[ "$pub2" =~ ^[0-9a-f]{64}$ ]]'
   t0=$(now)
-  check "register --public-key prints the statement" 'reg register --name $PFX-db2 --gateway $GATEWAY --public-key "$pub2" --timeout 15m > "$W/q-register.sql" 2> "$W/q-register.err" && grep -q "^SELECT pg_connect_configure(" "$W/q-register.sql"'
-  echo "  register: $(since "$t0") s; $(grep -o 'Ready: address [^,]*' "$W/q-register.err" | tail -1)"
-  check "the printed statement runs" 'podman exec -i "$(pgname db2)" psql -X -q -U postgres -v ON_ERROR_STOP=1 < "$W/q-register.sql" >/dev/null && [ "$(st2)" != sql/not_configured ]'
+  check "pg_connect_registration() prints objects that datumctl applies" 'psql_adm -c "select pg_connect_registration('"'"'$PFX-db2'"'"', '"'"'$GATEWAY'"'"')" > "$W/q-objects.yaml" && grep -q "\"publicKey\": \"$pub2\"" "$W/q-objects.yaml" && dc apply -f - < "$W/q-objects.yaml" > "$W/q-apply.out" 2>&1'
+  t=$(wait_binding db2 900) || t=timeout
+  echo "  binding Ready $t s after apply ($(since "$t0") s in all)"
+  dc get connectnetworkbindings.connect.datumapis.com "$PFX-db2" -o json > "$W/q-binding.json" 2>/dev/null || true
+  addr2=$(psql_adm -v "b=$(cat "$W/q-binding.json")" <<<"select pg_connect_configure_from(:'b')" 2>"$W/q-configure.err") || addr2=
+  echo "  device address $addr2"
+  check "pg_connect_configure_from() takes the Ready binding" '[ "$t" != timeout ] && [ -n "$addr2" ] && [ "$(st2)" != sql/not_configured ]'
+  check "the delegated role can't choose a source or turn off the TLS check" '! psql_adm -c "select pg_connect_allow('"'"'fd00::/64'"'"', '"'"'127.0.1.99'"'"')" 2>/dev/null && ! psql_adm -c "select pg_connect_configure(require_tls => false)" 2>/dev/null'
   load_binding db2
-  check "pg_connect_allow() gives the gVPC network 127.0.1.17" '[ "$(psql_srv db2 "select pg_connect_allow('"'"'$B_NET'"'"')")" = 127.0.1.17 ]'
-  t0=$(now); psql_srv db2 "select pg_connect_start()" >/dev/null
+  check "pg_connect_allow() gives the gVPC network 127.0.1.17" '[ "$(psql_adm -c "select pg_connect_allow('"'"'$B_NET'"'"')")" = 127.0.1.17 ]'
+  t0=$(now); psql_adm -c "select pg_connect_start()" >/dev/null
   t=$(wait_ready db2 180) || t=timeout; echo "  ready $t s after pg_connect_start()"
   check "the tunnel starts with the key from SQL" '[ "$t" != timeout ] && wait_up db2'
   check "status: sql/ready" '[ "$(st2)" = sql/ready ]'

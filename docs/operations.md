@@ -124,8 +124,9 @@ restarts the whole cluster.
 
 ## Change the admitted peers
 
-In a SQL setup, admit and remove prefixes as a superuser in the database that
-`pg_connect.database` names:
+In a SQL setup, admit and remove prefixes in the database that
+`pg_connect.database` names, as a superuser or a role you
+[granted the functions](configuration.md#let-another-role-run-the-tunnel):
 
 ```sql
 SELECT pg_connect_allow('fd12:3456:789a::7:0:0/96');   -- returns its loopback address
@@ -225,6 +226,12 @@ In a SQL setup:
    with `--dns-name` so the name follows the new address. Clients that use the name
    can't reach the database between the two commands, and they can keep the old
    address for up to 30 seconds, the record's TTL.
+
+If you [registered from SQL](configuration.md#register-from-sql), do steps 3 and 4
+with the SQL functions. Under a new name, print the objects for the new key with
+`pg_connect_registration('db1-b', 'my-gateway', public_key => pg_connect_rotate_key())`
+and apply them. Once the new binding is ready, run `pg_connect_rotate_key(true)` and
+`pg_connect_configure_from()` with the new binding in one transaction.
 
 To roll back before step 4, keep the current key: remove the new device with
 `unregister`. If you already removed the old device in step 2, register the

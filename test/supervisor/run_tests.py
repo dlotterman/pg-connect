@@ -1011,6 +1011,130 @@ def t_sql_setup(ctx):
     c.assert_no_zombies()
 
 
+ADMIN_FUNCTIONS = ('pg_connect_public_key()', 'pg_connect_registration(text, text, text, text, text)',
+                   'pg_connect_configure(text, text, boolean)', 'pg_connect_configure_from(jsonb)',
+                   'pg_connect_allow(cidr, inet)', 'pg_connect_deny(cidr)', 'pg_connect_peers()',
+                   'pg_connect_start()', 'pg_connect_stop()', 'pg_connect_rotate_key(boolean)', 'pg_connect_status()')
+CONTRACT = Path('/repo/test/contract')
+
+
+def contract(name):
+    return json.loads((CONTRACT / name).read_text())
+
+
+def literal(v):
+    return "'" + v.replace("'", "''") + "'"
+
+
+def manifests(text):
+    docs = text.split('\n---\n')
+    return [json.loads(d) for d in docs]
+
+
+def t_sql_delegate(ctx):
+    """A role granted EXECUTE runs the tunnel; only a superuser picks a source or turns the TLS check off."""
+    c = ctx.cluster(sql_mode=True, script='S;R;loop').start()
+    c.sql('CREATE ROLE pgc_admin LOGIN')
+    c.sql(f"GRANT EXECUTE ON FUNCTION {', '.join(ADMIN_FUNCTIONS)} TO pgc_admin")
+    a = {'user': 'pgc_admin'}
+    pub = c.sql('SELECT pg_connect_public_key()', **a)
+    objs = manifests(c.sql("SELECT pg_connect_registration('db1', 'gw1')", **a))
+    assert objs[0]['spec']['publicKey'] == pub and objs[1]['spec']['gatewayRef'] == 'gw1', objs
+    ready = contract('binding-ready.json')
+    assert c.sql(f"SELECT pg_connect_configure_from({literal(json.dumps(ready['binding']))})", **a) \
+        == ready['settings']['address']
+    assert c.sql("SELECT pg_connect_allow('fd20::/64')", **a) == '127.0.1.17'
+    sql_error(c, "SELECT pg_connect_allow('fd21::/64', '127.0.1.40')", 'only a superuser can choose the source', **a)
+    sql_error(c, "SELECT pg_connect_allow('fd20::/64', '127.0.1.17')", 'only a superuser can choose the source', **a)
+    sql_error(c, 'SELECT pg_connect_configure(require_tls => false)', 'only a superuser can turn off the TLS check', **a)
+    c.sql('SELECT pg_connect_configure(require_tls => true)', **a)
+    c.sql('SELECT pg_connect_start()', **a)
+    c.wait_ready()
+    settings = parse_facts(wait_facts(c, 1))[-1]['settings']
+    assert f"authority={ready['settings']['authority']}" in settings and f"vpc={ready['settings']['vpc']}" in settings, settings
+    assert settings[-1] == 'require-tls=on', settings
+    assert status(c)['state'] == 'ready' and c.sql('SELECT count(*) FROM pg_connect_status()', **a) == '1'
+
+    # A superuser's choices stand; the delegate can turn the TLS check back on, and can't read the tables.
+    c.sql('SELECT pg_connect_configure(require_tls => false)')
+    c.sql('SELECT pg_connect_configure(require_tls => false)', **a)
+    c.sql('SELECT pg_connect_configure(require_tls => true)', **a)
+    assert c.sql("SELECT pg_connect_allow('fd21::/64', '127.0.1.40')") == '127.0.1.40'
+    assert c.sql("SELECT string_agg(host(source), ',' ORDER BY source) FROM pg_connect_peers()", **a) == '127.0.1.17,127.0.1.40'
+    assert c.sql("SELECT pg_connect_deny('fd21::/64')", **a) == 't'
+    for t in ('pgconnect.settings', 'pgconnect.peers'):
+        sql_error(c, f'SELECT * FROM {t}', 'permission denied', **a)
+
+    # Rotation: register the new key under a new name, then switch.
+    new = c.sql('SELECT pg_connect_rotate_key()', **a)
+    objs = manifests(c.sql("SELECT pg_connect_registration('db1-b', 'gw1', public_key => pg_connect_rotate_key())", **a))
+    assert new != pub and objs[0]['spec']['publicKey'] == new and objs[0]['metadata']['name'] == 'db1-b', objs
+    assert c.sql('SELECT pg_connect_rotate_key(true)', **a) == new
+    wait_until(lambda: len(c.helper_pids()) == 2, 10, 'helper with the new key')
+    c.wait_ready()
+    c.sql('SELECT pg_connect_stop()', **a)
+    wait_until(lambda: status(c)['state'] == 'stopped', 10, 'stopped')
+
+    # Broad roles without EXECUTE get nothing.
+    c.sql('CREATE ROLE pgc_writer LOGIN IN ROLE pg_write_all_data, pg_read_all_data')
+    for f in ('pg_connect_public_key()', "pg_connect_registration('db2', 'gw1')", 'pg_connect_start()'):
+        sql_error(c, f'SELECT {f}', 'permission denied', user='pgc_writer')
+    c.assert_no_zombies()
+
+
+def t_sql_registration(ctx):
+    """pg_connect_registration() makes the objects register makes; pg_connect_configure_from() takes only a current Ready binding."""
+    c = ctx.cluster(sql_mode=True, script='S;R;loop').start()
+    reg = contract('registration.json')
+    args = ', '.join(f'{k} => {literal(v)}' for k, v in reg['args'].items())
+    text = c.sql(f'SELECT pg_connect_registration({args})')
+    assert manifests(text) == reg['objects'], text
+    # Without public_key it registers the device key, creating it on first use.
+    objs = manifests(c.sql("SELECT pg_connect_registration('db1', 'gw1')"))
+    assert objs[0]['spec']['publicKey'] == c.sql('SELECT pg_connect_public_key()')
+    assert objs[1]['metadata']['namespace'] == 'default' and objs[1]['spec']['networkRef'] == 'default'
+    for bad, want in (("'DB1', 'gw1'", 'invalid name'), ("'db1', 'gw_1'", 'invalid gateway'), ("'db1', NULL", 'invalid gateway'),
+                      ("'db1', 'gw1', network => '-x'", 'invalid network'), ("'db1', 'gw1', namespace => ''", 'invalid namespace'),
+                      ("'db1', 'gw1', public_key => 'ABC'", 'invalid public_key')):
+        sql_error(c, f'SELECT pg_connect_registration({bad})', want)
+
+    ready = contract('binding-ready.json')
+
+    def configure_from(b):
+        return f'SELECT pg_connect_configure_from({literal(json.dumps(b))})'
+
+    def variant(change):
+        b = json.loads(json.dumps(ready['binding']))
+        change(b)
+        return b
+
+    st = lambda b: b['status']
+    cases = [
+        (variant(lambda b: b.update(kind='Connector')), 'not a ConnectNetworkBinding'),
+        ([ready['binding']], 'not a ConnectNetworkBinding'),
+        (variant(lambda b: st(b).update(conditions=[{'type': 'Ready', 'status': 'False', 'reason': 'Pending',
+                                                      'message': 'waiting for the gateway'}])), 'waiting for the gateway'),
+        (variant(lambda b: st(b).pop('conditions')), 'is not Ready'),
+        (variant(lambda b: (b['metadata'].update(generation=3))), 'older version of its spec'),
+        (variant(lambda b: st(b)['transport'].update(type='wireguard')), 'is not MASQUE'),
+        (variant(lambda b: st(b)['transport'].pop('authority')), 'lacks transport.authority'),
+        (variant(lambda b: st(b)['networkPlan'].update(expectedPrefix='10.0.0.0/8')), 'not an IPv6 prefix'),
+        (variant(lambda b: st(b)['networkPlan'].update(expectedPrefix='bogus')), 'not an IPv6 prefix'),
+        (variant(lambda b: st(b)['transport'].update(authority='gw one')), 'invalid authority'),
+        (variant(lambda b: st(b)['transport'].update(vpcSelector='novpc')), 'invalid vpc'),
+    ]
+    for b, want in cases:
+        sql_error(c, configure_from(b), want)
+    sql_error(c, 'SELECT pg_connect_start()', "isn't set up yet")
+    # The Ready condition's observedGeneration counts when the status's own lags.
+    b = variant(lambda b: (b['metadata'].update(generation=3), st(b)['conditions'][0].update(observedGeneration=3)))
+    assert c.sql(configure_from(b)) == ready['settings']['address']
+    c.sql('SELECT pg_connect_start()')
+    c.wait_ready()
+    settings = parse_facts(wait_facts(c, 1))[-1]['settings']
+    assert f"authority={ready['settings']['authority']}" in settings and f"vpc={ready['settings']['vpc']}" in settings, settings
+
+
 def status_any(c):
     """pg_connect_status() without the extension: load the library function directly."""
     c.sql("CREATE OR REPLACE FUNCTION public.pgc_status(OUT mode text, OUT state text, OUT detail text) "

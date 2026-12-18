@@ -534,7 +534,12 @@ pg_connect_configure(PG_FUNCTION_ARGS)
         ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE), errmsg("authority and vpc are required"),
                         errhint("Pass the values that registration printed.")));
     if (!PG_ARGISNULL(2))
+    {
+        if (!PG_GETARG_BOOL(2) && DatumGetBool(s.values[SET_REQUIRE_TLS]) && !superuser())
+            ereport(ERROR, (errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+                            errmsg("only a superuser can turn off the TLS check")));
         s.values[SET_REQUIRE_TLS] = BoolGetDatum(PG_GETARG_BOOL(2));
+    }
     store_settings(rel, &s);
     end_change(rel);
     PG_RETURN_VOID();
@@ -648,7 +653,14 @@ pg_connect_allow(PG_FUNCTION_ARGS)
     prefix = PG_GETARG_INET_PP(0);
     check_prefix(prefix);
     if (!PG_ARGISNULL(1))
+    {
         chosen = source_number(PG_GETARG_INET_PP(1));
+        /* A chosen address could be one that pg_hba.conf trusts (docs/research/sql-admin.md). */
+        if (!superuser())
+            ereport(ERROR, (errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+                            errmsg("only a superuser can choose the source address"),
+                            errhint("Leave out source: pg_connect_allow() then picks a new address.")));
+    }
     lock = begin_change("pg_connect_allow()");
     load_settings(lock, &s);
     next = s.nulls[SET_NEXT_SOURCE] ? FIRST_SOURCE : (uint32) Max(DatumGetInt64(s.values[SET_NEXT_SOURCE]), FIRST_SOURCE);
