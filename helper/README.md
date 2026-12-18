@@ -42,6 +42,13 @@ It writes results to `work/integration.out`. See the
 [test guide](../test/README.md) for tests with the PostgreSQL worker and the
 [research notes](../docs/research/README.md) for previous results.
 
+When you upgrade gVisor, run `scripts/test.sh` and keep the netstack tests
+passing. Two fixes depend on gVisor's internals, not its API:
+`TestHandshakeTimeout` checks how the handshake deadline wakes gVisor's
+forwarder, and `TestCanceledReadLeavesPackets` checks how its outbound queue
+handles a canceled read. See `internal/netstack/forwarder.go` and
+`tun.go`.
+
 Format only the source directories with `gofmt -w cmd internal test`.
 Formatting the entire tree can change the module cache and patched dependency.
 To regenerate the status packet fixture after an intentional protocol change,

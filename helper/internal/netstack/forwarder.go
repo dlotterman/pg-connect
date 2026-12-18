@@ -82,6 +82,11 @@ func (s *SYN) Accept(ka Keepalive, handshake time.Duration) (net.Conn, error) {
 	if handshake > 0 {
 		// gVisor waits for a writable event on wq, then checks whether the
 		// endpoint is connected; if not, it closes it, which resets the peer.
+		// This relies on gVisor internals, not its API: in the pinned
+		// version, ForwarderRequest.CreateEndpoint calls performHandshake,
+		// which waits on wq and rechecks the state on each wake. Check that
+		// path on every gVisor upgrade; TestHandshakeTimeout fails if it
+		// changes.
 		finished := make(chan struct{})
 		defer close(finished)
 		go func() {
