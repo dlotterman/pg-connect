@@ -17,6 +17,13 @@ since() { python3 -I -c "import sys;print(round(float(sys.argv[2])-float(sys.arg
 
 DATUMCTL=${DATUMCTL:-datumctl}
 dc() { "$DATUMCTL" "$@" --project "$PROJECT"; }
+# reg register|unregister ...  -- the helper's own enrollment, with a datumctl token on stdin.
+# REGWRAP runs it with the network settings the Datum API needs here (empty: none).
+reg() {
+  local cmd=$1; shift
+  "$DATUMCTL" auth get-token | ${REGWRAP:-} "$ROOT/helper/bin/pg-connect-helper" "$cmd" \
+    --project "$PROJECT" --token-file - "$@"
+}
 
 # ---- key material (hex Ed25519 seed, 0600; the same file works for connectd and our helper) ----
 gen_key() { # name -> secrets/name.key (seed) and name.pub (public key hex); never printed
