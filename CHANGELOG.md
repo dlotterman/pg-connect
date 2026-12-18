@@ -66,6 +66,17 @@ extension and the helper are versioned separately.
 - CI tests PostgreSQL 19 on each pull request. The other major versions run locally or
   on request, and release tags still cover 15 to 19.
 
+### Fixed
+
+- A stalled tunnel no longer blocks the helper's TCP/IP stack. Before, while
+  connect-go reconnected, keepalives and user timeouts stopped ending
+  sessions and closing a session could hang. The helper now drops packets the
+  tunnel can't take, and TCP sends them again. Its outbound queue is 256
+  packets instead of 1024.
+- A peer that sends a SYN and never completes the handshake is reset after
+  `setup_timeout_ms`, and its backend connection is closed. Before, it held a
+  session slot and a PostgreSQL connection for about two minutes.
+
 ## [0.1.2] - 2026-12-17
 
 First release published on GitHub.

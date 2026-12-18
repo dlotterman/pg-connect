@@ -22,7 +22,7 @@ func BenchmarkTCPStream(b *testing.B) {
 	want := sha256.Sum256(payload)
 	sent := make(chan error, 1)
 	srv.SetSYNHandler(8, func(s *SYN) {
-		c, err := s.Accept(Keepalive{})
+		c, err := s.Accept(Keepalive{}, 0)
 		if err == nil {
 			defer c.Close()
 			c.SetWriteDeadline(time.Now().Add(30 * time.Second))

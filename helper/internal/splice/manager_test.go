@@ -35,12 +35,14 @@ type fakeSYN struct {
 	peer          net.Conn // the test's end, set by Accept
 	result        chan string
 	accept        func() (net.Conn, error)
+	handshake     time.Duration // what Accept was given
 }
 
 func (s *fakeSYN) Local() netip.AddrPort  { return s.local }
 func (s *fakeSYN) Remote() netip.AddrPort { return s.remote }
 func (s *fakeSYN) Reject()                { s.result <- "reject" }
-func (s *fakeSYN) Accept(netstack.Keepalive) (net.Conn, error) {
+func (s *fakeSYN) Accept(_ netstack.Keepalive, handshake time.Duration) (net.Conn, error) {
+	s.handshake = handshake
 	if s.accept != nil {
 		return s.accept()
 	}
@@ -586,6 +588,35 @@ func TestAcceptFailureReleasesEverything(t *testing.T) {
 	waitFor(t, "permits back", e.idle)
 	if e.m.bo.delay == 0 {
 		t.Fatal("ENOBUFS did not engage the backoff")
+	}
+}
+
+// A peer that doesn't finish its handshake within the setup timeout gives back
+// its backend connection and its permits, and is counted, without the
+// resource backoff.
+func TestHandshakeTimeoutReleasesEverything(t *testing.T) {
+	e := newEnv(t, admission.Limits{Pending: 4, Global: 4, PerRule: 4}, 1500*time.Millisecond)
+	s := e.syn(peerA)
+	s.accept = func() (net.Conn, error) { return nil, netstack.ErrHandshakeTimeout }
+	fin := make(chan struct{})
+	go func() { defer close(fin); e.m.HandleSYN(s) }()
+	<-fin
+	if s.handshake != 1500*time.Millisecond {
+		t.Fatalf("handshake bound %v, want the setup timeout", s.handshake)
+	}
+	bc := <-e.backends
+	bc.SetReadDeadline(time.Now().Add(time.Second))
+	if _, err := bc.Read(make([]byte, 1)); err == nil {
+		t.Fatal("backend connection left open")
+	} else if ne, ok := err.(net.Error); ok && ne.Timeout() {
+		t.Fatal("backend connection left open")
+	}
+	waitFor(t, "permits back", e.idle)
+	if st := e.m.Stats(); st.HandshakeTimeouts != 1 || st.Open != 0 {
+		t.Fatalf("stats %+v", st)
+	}
+	if e.m.bo.delay != 0 {
+		t.Fatal("a handshake timeout engaged the resource backoff")
 	}
 }
 
