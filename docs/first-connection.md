@@ -60,7 +60,7 @@ The examples use these placeholders. Replace them with your own values:
    ```
 
    The first call creates the device key and returns its public half, 64 hex
-   characters. The private key stays in the database: no role but a superuser can
+   characters. The private key stays in the database: only a superuser can
    read it, and no function returns it.
 
 ## 3. Register the database
@@ -71,7 +71,7 @@ represents your database in Datum, and the binding makes it a member of the netw
 `register` waits for the binding to be ready, and then prints the SQL statement that
 points the database at the network's gateway.
 
-Run it on any Linux machine that has the helper and the Datum credential: your
+Run `register` on any Linux machine that has the helper and the Datum credential: your
 workstation, or the database server. In this example, `datum.json` is a service
 account file with mode 0600:
 
@@ -114,10 +114,11 @@ prefix.
 Run the printed statement as a superuser in the `postgres` database. The values
 aren't secret.
 
-- The running helper never calls the Datum API; only `register` does. If you ran
-  `register` on the database server, delete `datum.json` from it.
-- With the same settings, `register` reuses the Connector. It may recreate a
-  binding stuck at `ConnectorNotFound`.
+The running helper never calls the Datum API; only `register` does. If you ran
+`register` on the database server, delete `datum.json` from it.
+
+You can run `register` again with the same settings. It reuses the Connector, and
+it recreates a binding stuck at `ConnectorNotFound`.
 
 [Configuration](configuration.md#register-the-database-pg-connect-helper-register)
 describes every `register` option.
@@ -180,14 +181,16 @@ Peers arrive from these source addresses:
   `fd12:3456:789a::7:0:0`.
 - **A joined device** (`connectd`, another pg-connect server) uses its prefix
   plus one, for example `fd12:3456:789a::3:0:1`.
-- Address layouts differ between regions. In one test, an instance in a second
-  region was at `fd12:3456:789a:1:0:7::`, outside any `fd12:3456:789a::/96` near the
-  first region's instances.
+
+Address layouts differ between regions. In one test, an instance in a second region
+was at `fd12:3456:789a:1:0:7::`, outside any `fd12:3456:789a::/96` near the first
+region's instances.
 
 For these reasons, start with the `/48`, watch which peers connect, and narrow the
 rules later. The helper logs each session with the peer and the source it used:
-`msg=session peer=fd12:3456:789a::7:0:0 source=127.0.1.17`. For example, to give
-one Compute workload its own login rules:
+`msg=session peer=fd12:3456:789a::7:0:0 source=127.0.1.17`.
+
+To give one Compute workload its own login rules, admit its `/96`:
 
 ```sql
 SELECT pg_connect_allow('fd12:3456:789a::7:0:0/96');   -- returns 127.0.1.18
@@ -236,7 +239,7 @@ ALTER SYSTEM SET client_connection_check_interval = 1000;
 SELECT pg_reload_conf();
 ```
 
-Then check it:
+Check the tunnel:
 
 ```sql
 SELECT * FROM pg_connect_status();
@@ -244,9 +247,14 @@ SELECT pg_connect_ready();
 SELECT state, transport, address FROM pg_connect_stats();
 ```
 
-When the tunnel is up, `pg_connect_status()` returns `sql`, `ready`,
-`pg_connect_ready()` returns `t`, `state` is `up` or `fallback`, and `address` is
-the address that `register` printed. Otherwise, the `detail` column says why; see
+When the tunnel is up, the results show the following:
+
+- `pg_connect_status()` returns `sql` and `ready`.
+- `pg_connect_ready()` returns `t`.
+- `state` is `up` or `fallback`.
+- `address` is the address that `register` printed.
+
+Otherwise, the `detail` column of `pg_connect_status()` says why. See
 [Troubleshooting](#10-troubleshooting).
 
 The tunnel stays started across server restarts, on this server only. A copy
@@ -330,13 +338,12 @@ datumctl apply -f app-db-cred.yaml --project my-project
 datumctl apply -f app-workload.yaml --project my-project
 ```
 
-- `PGHOST` is the name in the certificate, and `PGHOSTADDR` is the device address.
-  If `register --dns-name` published the name, omit `PGHOSTADDR`, because
-  instances already use the network's resolver. This was tested from a Compute
-  workload.
-- On the server, the helper log shows `msg=session peer=... source=127.0.1.17`
-  for each connection, and `pg_stat_activity` shows the client as
-  `127.0.1.17`.
+`PGHOST` is the name in the certificate, and `PGHOSTADDR` is the device address.
+If `register --dns-name` published the name, omit `PGHOSTADDR`: instances already
+use the network's resolver. A Compute workload in the live test connected this way.
+
+On the server, the helper log shows `msg=session peer=... source=127.0.1.17` for
+each connection, and `pg_stat_activity` shows the client as `127.0.1.17`.
 
 In the live test, the first row arrived 22 seconds after the instance was
 created, from `us-central-1` and from a second region.
@@ -385,8 +392,8 @@ psql "host=db1.datum.internal hostaddr=fd12:3456:789a::5:0:1 dbname=app user=app
 
 The machine's own resolver does not know `datum.internal`, so `hostaddr` gives
 the address. To use the name alone, send `datum.internal` queries to the
-network's resolver `fd53::53` through the tunnel (not tested on a host; tested
-in a container whose `resolv.conf` named `fd53::53`).
+network's resolver `fd53::53` through the tunnel. This worked in a container whose
+`resolv.conf` named `fd53::53`, but it hasn't been tested on a host.
 
 In one test run, an idle `connectd` tunnel dropped after about 39 seconds, and the
 gateway refused to reconnect it for about as long. The cause isn't confirmed. To
@@ -397,7 +404,7 @@ regularly.
 
 | Symptom | Likely cause and what to do |
 | --- | --- |
-| `register` keeps logging `no status yet` | Connect has not processed the binding. This has lasted many minutes in production. `register` waits until `--timeout`; deleting and recreating the binding later may help. |
+| `register` keeps logging `no status yet` | Connect has not processed the binding. The wait has lasted many minutes in production. `register` waits until `--timeout`; deleting and recreating the binding later may help. |
 | `register` says `no managed-network-v1 gateway` | Add `--gateway NAME --create-gateway`. |
 | `register` says `several gateways serve network` | Name one with `--gateway`. |
 | `register` says the connector `exists with a different public key` | Another key made that device. Use the key file it was made from, or another `--name`. |
@@ -415,6 +422,6 @@ regularly.
 | The client times out | Check `state` in `pg_connect_stats()`, the `hostaddr`, and that the client's tunnel is up. |
 | `no pg_hba.conf entry for host "127.0.1.17"` | Add a `hostssl` rule for that address. |
 | `server certificate for "..." does not match host name` | `host` must be the name in the certificate. |
-| `connectd` gets `503 Service Unavailable` after a restart | Connect still holds the previous session. It was refused for 17 to 26 seconds after a clean stop in the tests; wait and retry. |
+| `connectd` gets `503 Service Unavailable` after a restart | Connect still holds the previous session. In the tests, Connect refused the new one for 17 to 26 seconds after a clean stop. Wait and retry. |
 
 For logs, exit codes, and recovery, see [Operations](operations.md).

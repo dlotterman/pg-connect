@@ -38,7 +38,7 @@ and nothing runs as root.
 
 - **The postmaster** registers a background worker, `pg_connect supervisor`,
   when `pg_connect` is preloaded and `pg_connect.enabled` is on. Only
-  `enabled`, `database` and `helper_path` are fixed at server start.
+  `enabled`, `database`, and `helper_path` are fixed at server start.
 - **The worker** gets the setup. In a SQL setup, it starts a short-lived worker
   that reads the extension's tables in `pg_connect.database` and passes the setup
   back through shared memory, at start and after each committed change. The

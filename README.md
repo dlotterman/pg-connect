@@ -24,7 +24,7 @@ Connector, like any other device that joins a gVPC from outside the platform. Se
 - **Managed by PostgreSQL.** A background worker starts, monitors, and stops the
   tunnel with the server. There is no separate service to deploy.
 - **Set up from SQL.** The device key, the gateway, and the admitted peers live in
-  the database. After the library is preloaded, setup and changes need no file on
+  the database. After you preload the library, setup and changes need no file on
   the server and no restart.
 - **Unprivileged.** The tunnel and its TCP/IP stack run in userspace, as the
   PostgreSQL OS user. They need no root access, TUN device, or kernel routes.
@@ -76,7 +76,7 @@ high-availability support.
 | Area | Tested with |
 | --- | --- |
 | Extension and worker | PostgreSQL 15 to 19 on Linux amd64 |
-| Setup with SQL | PostgreSQL 15 to 19 with a test helper, and the full path on PostgreSQL 18 with a local test provider. Against Datum Connect on PostgreSQL 18 on 2026-12-17, before the reader worker, `pg_connect.autostart` and the TLS check were added |
+| SQL setup | PostgreSQL 15 to 19 with a test helper, and the full path on PostgreSQL 18 with a local test provider. Ran against Datum Connect on PostgreSQL 18 on 2026-12-17, before the reader worker, `pg_connect.autostart`, and the TLS check were added |
 | Full path over Datum Connect | PostgreSQL 18 on Linux, with a setup in `postgresql.conf`, against the production service on 2026-12-16 |
 | Container image | Builds and starts on PostgreSQL 15 to 19; full path on PostgreSQL 18 and 19 with a local test provider |
 | Login with a Datum identity (OAuth) | PostgreSQL 18, for labs only until Datum offers a [per-database audience](docs/authentication.md#datum-identity-login-with-oauth-postgresql-18-lab-only) |
@@ -124,14 +124,14 @@ The rest of the setup is SQL.
 
 ### 3. Create the device key
 
-As a superuser, in the `postgres` database:
+As a superuser, run the following in the `postgres` database:
 
 ```sql
 CREATE EXTENSION pg_connect;
 SELECT pg_connect_public_key();
 ```
 
-The private key stays in the database. No role but a superuser can read it.
+The private key stays in the database, and only a superuser can read it.
 
 ### 4. Register the database
 
@@ -150,8 +150,8 @@ on stderr gives the device's address and the network's routes.
 
 ### 5. Admit peers and start
 
-Run the statement that `register` printed. Then admit the network's prefix, the
-first route that `register` printed, and start the tunnel:
+Run the statement that `register` printed. Then admit the network's prefix, which
+is the first route that `register` printed, and start the tunnel:
 
 ```sql
 SELECT pg_connect_configure(authority => 'GATEWAY', vpc => 'NAMESPACE/NETWORK');
@@ -172,6 +172,8 @@ Peers that match the same prefix share one `pg_hba.conf` identity and one limit 
 [narrow the prefixes](docs/first-connection.md#5-admit-peers).
 
 ### 6. Check the tunnel
+
+Check that the tunnel is up:
 
 ```sql
 SELECT * FROM pg_connect_status();

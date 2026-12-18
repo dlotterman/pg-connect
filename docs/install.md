@@ -105,12 +105,12 @@ FROM pg_extension WHERE extname = 'pg_connect';
 
 Both versions should be `0.2.0`. The update keeps the existing functions and
 grants, and adds the [SQL setup](configuration.md#set-up-with-sql) functions. A
-worker set up in `postgresql.conf` keeps using those settings. To move to a setup
-with SQL, see [Move a setup to SQL](#move-a-setup-to-sql).
+worker set up in `postgresql.conf` keeps using those settings. To move to a SQL
+setup, see [Move a setup to SQL](#move-a-setup-to-sql).
 
 ## Enable the worker
 
-The worker belongs to the cluster, so the library must be preloaded. Add it to
+The worker belongs to the cluster, so you must preload the library. Add it to
 `shared_preload_libraries` in `postgresql.conf`, appending to any existing list, and
 restart PostgreSQL:
 
@@ -137,13 +137,15 @@ PostgreSQL must accept TCP on `127.0.0.1:5432` (the default
 
 ## Check the worker
 
-As a database superuser, in the `postgres` database:
+As a database superuser, run the following in the `postgres` database:
 
 ```sql
 CREATE EXTENSION pg_connect;
 SELECT pg_connect_version();         -- 0.2.0
 SELECT * FROM pg_connect_status();   -- sql | not_configured | ...
 ```
+
+Keep the following in mind:
 
 - `pg_connect` is not a trusted extension, so a superuser must create it.
 - The worker reads a SQL setup from the database that `pg_connect.database` names,
@@ -155,7 +157,7 @@ SELECT * FROM pg_connect_status();   -- sql | not_configured | ...
 
 ## Check readiness
 
-Once the tunnel is set up and started:
+After you set up and start the tunnel, check readiness:
 
 ```sql
 SELECT pg_connect_ready();     -- t once the helper serves its gVPC address
@@ -163,7 +165,7 @@ SELECT stale, state, transport, listener_bound, address FROM pg_connect_stats();
 ```
 
 `pg_connect_ready()` is true once the current helper has its address and serves it.
-For current tunnel health, check that `stale` is false, `listener_bound` is true and
+For current tunnel health, check that `stale` is false, `listener_bound` is true, and
 `state` is `up` or `fallback`.
 
 To let a monitoring role call the restricted functions, grant it access:
@@ -174,15 +176,15 @@ GRANT EXECUTE ON FUNCTION pg_connect_stats() TO monitoring;
 GRANT EXECUTE ON FUNCTION pg_connect_status() TO monitoring;
 ```
 
-If readiness stays false, look at `pg_connect_status()` and for
+If readiness stays false, check `pg_connect_status()`, and look for
 `pg_connect lifecycle` lines in the server log. [Operations](operations.md)
 explains them.
 
 ## Move a setup to SQL
 
 A worker set up in `postgresql.conf` keeps that setup until you remove the tunnel
-settings. The SQL setup makes its own key, so it is a new device in Datum. To move
-without an outage, register it under a new name and switch clients over:
+settings. The SQL setup makes its own key, so Datum sees it as a new device. To move
+without an outage, register the new device under a new name and switch clients over:
 
 1. In the database that `pg_connect.database` names, create or
    [update](#upgrade-from-an-earlier-version) the extension, and get the new
@@ -192,8 +194,8 @@ without an outage, register it under a new name and switch clients over:
    SELECT pg_connect_public_key();
    ```
 
-2. Register it under a new name, without `--dns-name`, and run the statement that
-   `register` prints:
+2. Register the public key under a new name, without `--dns-name`, and run the
+   statement that `register` prints:
 
    ```sh
    pg-connect-helper register --project my-project --name db1-sql \
@@ -208,8 +210,9 @@ without an outage, register it under a new name and switch clients over:
    SELECT pg_connect_start();
    ```
 
-   While the tunnel settings are in `postgresql.conf`, the worker ignores these.
-4. Remove `authority`, `vpc`, `key_file`, `grant_file` and `policy_file` from
+   While the tunnel settings are in `postgresql.conf`, the worker ignores these
+   rows.
+4. Remove `authority`, `vpc`, `key_file`, `grant_file`, and `policy_file` from
    `postgresql.conf`, including the file that `register` wrote, and restart
    PostgreSQL. The worker now uses the SQL setup and the new device's address.
 5. Remove the old device with `unregister --name db1`. If it had a DNS name, run

@@ -18,11 +18,11 @@ extension and the helper are versioned separately.
 
 - Set up the tunnel with SQL instead of files: `pg_connect_public_key()`,
   `pg_connect_configure()`, `pg_connect_allow()`, `pg_connect_deny()`,
-  `pg_connect_peers()`, `pg_connect_start()`, `pg_connect_stop()` and
+  `pg_connect_peers()`, `pg_connect_start()`, `pg_connect_stop()`, and
   `pg_connect_rotate_key()`. Changes take effect at commit; peer changes keep open
-  sessions. The device key is stored in an extension table that no role but a
-  superuser can read, and that logical replication and `pg_dump` leave out. The SQL
-  setup is used when no tunnel setting is in `postgresql.conf`. Tested on
+  sessions. An extension table holds the device key. Only a superuser can read it,
+  and logical replication and `pg_dump` leave it out. The worker uses the SQL setup
+  when `postgresql.conf` has no tunnel setting. Tested on
   PostgreSQL 15-19 with the local test provider, and on PostgreSQL 18 against Datum
   Connect.
 - `pg_connect_status()` says whether the setup comes from files or SQL, what the
@@ -35,9 +35,9 @@ extension and the helper are versioned separately.
   The worker doesn't stay connected to it: a short-lived worker reads the setup after
   each change, so `DROP DATABASE` and `CREATE DATABASE ... TEMPLATE` work on it, and
   a missing database is the status `no_database` rather than a worker that restarts.
-- A setup with SQL refuses a peer whose session doesn't start with TLS, because the
+- A SQL setup refuses a peer whose session doesn't start with TLS, because the
   tunnel ends at the Connect gateway. `pg_connect_configure(require_tls => false)`
-  turns the check off. Its arguments are now optional and `NULL` keeps a value.
+  turns the check off. Its arguments are now optional, and `NULL` keeps a value.
 - `pg-connect-helper register --public-key` without `--key-file` prints the
   `pg_connect_configure()` statement to run.
 - `pg-connect-helper keygen --key-file -` prints a new key instead of storing it.
@@ -72,11 +72,11 @@ extension and the helper are versioned separately.
 - **Breaking:** `register` calls the Datum API itself and no longer needs
   `datumctl`. Pass `--credentials-file` (a service account) or `--token-file`. The
   `--datumctl` option is removed. The helper gains no new Go modules.
-- The README, the guides and the container guide set up the tunnel with SQL. The
+- The README, the guides, and the container guide set up the tunnel with SQL. The
   only line pg-connect needs in `postgresql.conf` is `shared_preload_libraries`,
-  and the container needs no key or policy file. The setup in `postgresql.conf` is
-  described as the alternative, and [Installation](docs/install.md) shows how to
-  move from it.
+  and the container needs no key or policy file. The guides describe the setup in
+  `postgresql.conf` as the alternative, and [Installation](docs/install.md) shows
+  how to move from it.
 - The README and guides explain that pg-connect is built on connect-go and how it
   relates to Datum Connect, Connectors, gVPC, and Galactic. They link to Datum's
   documentation, source code, and blog posts.
