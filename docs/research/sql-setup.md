@@ -188,8 +188,15 @@ Each step is one pull request that leaves the extension working:
   one snapshot, sends the setup through a `shm_mq` in a dynamic shared memory
   segment, and exits. The worker never runs a transaction, and reading errors stay in
   the reader.
-- A reader that can't connect still says why: it records the first error it reports
-  in the segment, and the worker reads the error code once the reader has stopped.
+- A reader that can't connect still says why. An error context callback records the
+  SQLSTATE of each error in the segment, and the worker reads it once the reader has
+  stopped. PostgreSQL runs context callbacks for every error whatever the log
+  settings, so `log_min_messages = panic` doesn't hide a missing database. The
+  message text comes from `emit_log_hook`, which runs only for logged messages.
+- A reload reads the setup again at once, and so does any change, even while a
+  failed read waits to retry.
+- A reader that can't get shared memory leaves the supervisor and the helper
+  running, and is tried again like any failed read.
 - A missing database stops the tunnel with the status `no_database`, and nothing is
   retried until something wakes the worker. `CREATE`, `ALTER` and `DROP DATABASE`
   wake it, as `CREATE EXTENSION` and a reload already did.

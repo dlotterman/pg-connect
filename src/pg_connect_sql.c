@@ -846,18 +846,26 @@ pgc_sql_read(PgcSqlConfig *config)
 static PgcReaderShared *reader_shared = NULL;
 static emit_log_hook_type previous_log_hook = NULL;
 
-/* Keep the first error, often a FATAL from connecting, for the supervisor's status. */
+/*
+ * Record the code of each error for the supervisor. PostgreSQL calls context callbacks
+ * for every ERROR and FATAL whatever the log settings, so the last code recorded is the
+ * one the reader stops on, such as a FATAL from connecting. The log hook runs only for
+ * messages that are logged, so it supplies the text when it can.
+ */
+static void
+reader_error_context(void *arg)
+{
+    reader_shared->sqlerrcode = geterrcode();
+    reader_shared->message[0] = '\0';
+}
+
 static void
 reader_log(ErrorData *edata)
 {
     if (previous_log_hook)
         previous_log_hook(edata);
-    if (reader_shared != NULL && edata->elevel >= ERROR && reader_shared->sqlerrcode == 0)
-    {
-        reader_shared->sqlerrcode = edata->sqlerrcode;
-        strlcpy(reader_shared->message, edata->message ? edata->message : "unknown error",
-                sizeof(reader_shared->message));
-    }
+    if (edata->elevel >= ERROR && edata->sqlerrcode == reader_shared->sqlerrcode)
+        strlcpy(reader_shared->message, edata->message ? edata->message : "", sizeof(reader_shared->message));
 }
 
 void
@@ -868,6 +876,7 @@ pg_connect_reader_main(Datum arg)
     shm_mq_handle *mqh;
     PgcSqlConfig config;
     StringInfoData message;
+    ErrorContextCallback context;
     bool done;
 
     BackgroundWorkerUnblockSignals();
@@ -877,6 +886,10 @@ pg_connect_reader_main(Datum arg)
     reader_shared = dsm_segment_address(seg);
     previous_log_hook = emit_log_hook;
     emit_log_hook = reader_log;
+    context.callback = reader_error_context;
+    context.arg = NULL;
+    context.previous = error_context_stack;
+    error_context_stack = &context;
     mq = (shm_mq *) ((char *) reader_shared + MAXALIGN(sizeof(PgcReaderShared)));
     shm_mq_set_sender(mq, MyProc);
     mqh = shm_mq_attach(mq, seg, NULL);
