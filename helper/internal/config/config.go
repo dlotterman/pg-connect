@@ -39,6 +39,7 @@ type Config struct {
 	ListenPort uint16
 	HTTP       string
 	RequireTLS bool // refuse a peer whose session doesn't start with TLS (contract section 1)
+	Sandbox    bool // confine the helper once it runs (internal/sandbox)
 
 	MaxConnections int
 	MaxPending     int
@@ -70,6 +71,7 @@ func Defaults() Config {
 		SetupTimeout:   10 * time.Second,
 		DrainTimeout:   10 * time.Second,
 		Keepalive:      5 * time.Second,
+		Sandbox:        true,
 		LogLevel:       "info",
 	}
 }
@@ -185,6 +187,11 @@ func (c *Config) set(name, v string, supervised bool) error {
 			return errors.New("want on or off")
 		}
 		c.RequireTLS = v == "on"
+	case "sandbox":
+		if v != "on" && v != "off" {
+			return errors.New("want on or off")
+		}
+		c.Sandbox = v == "on"
 	case "max-connections":
 		return numInto(&c.MaxConnections, v, 1, 1024)
 	case "max-pending":

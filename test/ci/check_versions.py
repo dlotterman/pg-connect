@@ -6,7 +6,7 @@ compiled module (pg_connect_version() in src/pg_connect.c), the helper
 (pg-connect-helper --version), the install script sql/pg_connect--<v>.sql and
 CHANGELOG.md must all agree, and the operator guides (README.md, docs/*.md) must
 not name another version. The launch word (pgc-supervised-v2) and the
-status format (PGCS0001) are versioned separately and are not checked here.
+status format (PGCS0002) are versioned separately and are not checked here.
 """
 import pathlib
 import re

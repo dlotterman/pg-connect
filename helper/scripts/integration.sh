@@ -63,7 +63,7 @@ printf 'fd20::/64 127.0.1.1\nfd20::/64 127.0.1.2\n' > "$W/neg/policy-dup.txt"; c
 neg "policy duplicate prefix"  2 pgc-supervised-v2 "${ok[@]}" --policy /work/neg/policy-dup.txt --grant-file /work/grant.json
 fi
 
-section "2. supervised start: S, R and PGCS0001 packets on fd 3"
+section "2. supervised start: S, R and PGCS0002 packets on fd 3"
 sup_start "${HF[@]}" --drain-timeout-ms 8000
 check "helper reported R (listener bound)" sup_ready
 suplog | grep -E '^SUP (started|S|R)$|^SUP started' | head -5

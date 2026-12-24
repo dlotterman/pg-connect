@@ -46,6 +46,10 @@ import (
 // was 1024, about 1.3 MB in front of a short query when the tunnel is slow.
 const queueLength = 256
 
+// BufferSize (PGC) is the largest TCP send or receive buffer of a session in
+// the userspace stack. 1 MiB fills about 80 Mbit/s at 100 ms round trip.
+const BufferSize = 1 << 20
+
 type netTun struct {
 	ep           *channel.Endpoint
 	stack        *stack.Stack
@@ -80,6 +84,17 @@ func CreateNetTUN(localAddresses []netip.Addr, mtu int) (tun.Device, *Net, error
 	tcpipErr := dev.stack.SetTransportProtocolOption(tcp.ProtocolNumber, &sackEnabledOpt)
 	if tcpipErr != nil {
 		return nil, nil, fmt.Errorf("could not enable TCP SACK: %v", tcpipErr)
+	}
+	// PGC: fix each session's buffers at BufferSize each way, so that the
+	// helper's memory is bounded by its session limit (sandbox.MemoryLimit).
+	// gVisor would otherwise let a send buffer grow to 4 MiB.
+	sndRange := tcpip.TCPSendBufferSizeRangeOption{Min: 4096, Default: BufferSize, Max: BufferSize}
+	rcvRange := tcpip.TCPReceiveBufferSizeRangeOption{Min: 4096, Default: BufferSize, Max: BufferSize}
+	if err := dev.stack.SetTransportProtocolOption(tcp.ProtocolNumber, &sndRange); err != nil {
+		return nil, nil, fmt.Errorf("TCP send buffer range: %v", err)
+	}
+	if err := dev.stack.SetTransportProtocolOption(tcp.ProtocolNumber, &rcvRange); err != nil {
+		return nil, nil, fmt.Errorf("TCP receive buffer range: %v", err)
 	}
 	tcpipErr = dev.stack.CreateNIC(1, dev.ep)
 	if tcpipErr != nil {

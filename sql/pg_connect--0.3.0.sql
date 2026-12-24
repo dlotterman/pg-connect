@@ -49,6 +49,25 @@ REVOKE ALL ON FUNCTION pg_connect_stats() FROM PUBLIC;
 COMMENT ON FUNCTION pg_connect_stats() IS
   'Latest validated helper statistics, one row; all columns but stale are NULL without a current-generation sample; stale after 3 seconds; counters reset per generation';
 
+CREATE FUNCTION pg_connect_resources(
+    OUT generation bigint,
+    OUT observed_at timestamptz,
+    OUT stale boolean,
+    OUT memory_bytes bigint,
+    OUT memory_limit_bytes bigint,
+    OUT open_files bigint,
+    OUT open_files_limit bigint,
+    OUT goroutines bigint,
+    OUT threads bigint,
+    OUT sandbox text[],
+    OUT landlock_abi integer
+) RETURNS record
+AS 'MODULE_PATHNAME', 'pg_connect_resources'
+LANGUAGE C VOLATILE PARALLEL SAFE;
+REVOKE ALL ON FUNCTION pg_connect_resources() FROM PUBLIC;
+COMMENT ON FUNCTION pg_connect_resources() IS
+  'The helper''s memory, files, goroutines, threads and confinement from its latest validated sample, one row; NULLs and stale as in pg_connect_stats()';
+
 -- Set up the tunnel from SQL (docs/research/sql-setup.md). The supervisor reads these
 -- tables in the database that pg_connect.database names. Only the functions below
 -- write them: they bypass row-level security, which has no policy so that no role

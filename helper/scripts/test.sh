@@ -19,6 +19,8 @@ go vet -tags testhooks ./cmd/... ./internal/oauth ./internal/config ./test/fakei
 echo ok
 echo "== go test -race ./...   (public go.mod)"
 go test -race -count=1 ./...
+echo "== go test ./internal/sandbox   (no cgo, as the release: the sandbox needs AllThreadsSyscall)"
+CGO_ENABLED=0 go test -count=1 -v -run TestSandbox ./internal/sandbox
 echo "== go test -race -tags harness  (netstack SYN handler, dck1 verifier)"
 go test -race -count=1 -modfile=go.harness.mod -tags harness ./internal/netstack ./internal/dck1
 echo "== go test -race -tags testhooks  (OAuth verifier + socket server against the fake issuer; http allowed)"

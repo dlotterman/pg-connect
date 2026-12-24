@@ -3,7 +3,7 @@
  *
  * Ported from pg-iroh's supervisor (public domain). The helper contract is
  * docs/helper-contract.md (launch name pgc-supervised-v2, configuration PGCC0001,
- * status PGCS0001).
+ * status PGCS0002).
  */
 #include "postgres.h"
 #include "fmgr.h"
@@ -55,8 +55,12 @@
 #define CONFIG_HEADER "PGCC0001"
 /* The helper refuses longer configuration messages (contract section 1). */
 #define CONFIG_MAX_BYTES (128 * 1024)
-#define PGCS_LENGTH 232
-#define PGCS_WORDS 28
+#define PGCS_HEADER "PGCS0002"
+#define PGCS_LENGTH 296
+#define PGCS_WORDS 36
+/* Word 34: flag bits 0-5 and the Landlock ABI in bits 8-15 (contract section 2). */
+#define PGCS_SANDBOX_BITS 0xFF3F
+#define PGCS_LANDLOCK_ABI_SHIFT 8
 #define STALE_MS 3000
 /* The package version; test/ci/check_versions.py keeps it equal to pg_connect.control. */
 #define PG_CONNECT_VERSION "0.3.0"
@@ -94,6 +98,7 @@ static int max_connections_per_peer = 8;
 static int setup_timeout_ms = 10000;
 static int drain_timeout_ms = 10000;
 static int keepalive_ms = 5000;
+static bool sandbox = true;
 /* OAuth (PG 18 validator module pg_connect_oauth). The validator reads
  * oauth_socket and oauth_timeout_ms with GetConfigOption(); defining them all
  * here keeps one validated set in the postmaster, visible to every backend. */
@@ -394,6 +399,59 @@ pg_connect_stats(PG_FUNCTION_ARGS)
             values[13] = DirectFunctionCall1(inet_in, CStringGetDatum(text));
         }
         values[14] = Int64GetDatum((int64) f[13]);   /* validated <= max_connections */
+    }
+    PG_RETURN_DATUM(HeapTupleGetDatum(heap_form_tuple(BlessTupleDesc(desc), values, nulls)));
+}
+
+#define NRESOURCES_COLUMNS 11
+PG_FUNCTION_INFO_V1(pg_connect_resources);
+Datum
+pg_connect_resources(PG_FUNCTION_ARGS)
+{
+    StatusSnapshot copy;
+    TupleDesc desc;
+    Datum values[NRESOURCES_COLUMNS] = {0};
+    bool nulls[NRESOURCES_COLUMNS];
+    uint64 now;
+    bool fresh;
+    int i;
+    /* The bits of word 34 in the order the column lists them (contract section 2). */
+    static const struct { uint64 bit; const char *name; } sandbox_names[] = {
+        {1 << 5, "seccomp"}, {1 << 2, "landlock-fs"}, {1 << 3, "landlock-net"},
+        {1 << 4, "landlock-scope"}, {1 << 0, "no-new-privs"}, {1 << 1, "not-dumpable"}
+    };
+
+    if (get_call_result_type(fcinfo, NULL, &desc) != TYPEFUNC_COMPOSITE)
+        elog(ERROR, "pg_connect_resources requires a composite result");
+    memset(&copy, 0, sizeof(copy));
+    if (snapshot != NULL)
+    {
+        SpinLockAcquire(&snapshot->mutex);
+        memcpy(&copy, snapshot, sizeof(copy));
+        SpinLockRelease(&snapshot->mutex);
+    }
+    now = monotonic_ms_or_zero();
+    fresh = copy.sampled && now >= copy.fields[1] && now - copy.fields[1] <= STALE_MS;
+    for (i = 0; i < NRESOURCES_COLUMNS; i++)
+        nulls[i] = !copy.sampled;
+    values[2] = BoolGetDatum(!fresh);
+    nulls[2] = false;
+    if (copy.sampled)
+    {
+        const uint64 *f = copy.fields;
+        Datum on[lengthof(sandbox_names)];
+        int n = 0;
+
+        values[0] = Int64GetDatum(copy.generation);
+        values[1] = TimestampTzGetDatum(copy.observed);
+        for (i = 0; i < 6; i++)
+            values[3 + i] = Int64GetDatum((int64) f[28 + i]);   /* validated <= INT64_MAX */
+        for (i = 0; i < (int) lengthof(sandbox_names); i++)
+            if (f[34] & sandbox_names[i].bit)
+                on[n++] = CStringGetTextDatum(sandbox_names[i].name);
+        values[9] = PointerGetDatum(n == 0 ? construct_empty_array(TEXTOID) :
+                                    construct_array(on, n, TEXTOID, -1, false, TYPALIGN_INT));
+        values[10] = Int32GetDatum((int32) ((f[34] >> PGCS_LANDLOCK_ABI_SHIFT) & 0xFF));
     }
     PG_RETURN_DATUM(HeapTupleGetDatum(heap_form_tuple(BlessTupleDesc(desc), values, nulls)));
 }
@@ -770,6 +828,8 @@ static int64 generation = 0;
 static int helper_config = -1;
 static StringInfoData config_sent;
 static int config_fixed = 0;
+/* The real directory of the policy file the running helper's Landlock rules let it read. */
+static char config_policy_dir[MAXPGPATH] = "";
 /*
  * The highest values sent to this helper. Lowering max_connections ends no session,
  * and the helper keeps its old settings if it can't load the policy that came with
@@ -801,6 +861,9 @@ monotonic_ms_or_fatal(void)
     return (int64) now.tv_sec * 1000 + now.tv_nsec / 1000000;
 }
 
+/* Stale packets dropped since the last accepted one (drain_helper_status). */
+static int status_dropped = 0;
+
 static void
 clear_helper_status(void)
 {
@@ -810,10 +873,11 @@ clear_helper_status(void)
     helper_entered = helper_ready = false;
     publish_readiness(false);
     last_sequence = last_sample_ms = 0;
+    status_dropped = 0;
 }
 
 /*
- * PGCS0001: 8-byte header then 28 LE u64 words (contract section 2). Returns the
+ * PGCS0002: 8-byte header then 36 LE u64 words (contract section 2). Returns the
  * name of the violated rule, or NULL. Never casts the wire to a C struct.
  */
 static const char *
@@ -822,7 +886,7 @@ decode_packet(const unsigned char *packet, ssize_t length, uint64 *fields, uint6
     int i, j;
     if (length != PGCS_LENGTH)
         return "bad_length";
-    if (memcmp(packet, "PGCS0001", 8) != 0)
+    if (memcmp(packet, PGCS_HEADER, 8) != 0)
         return "bad_header";
     for (i = 0; i < PGCS_WORDS; i++)
     {
@@ -836,8 +900,6 @@ decode_packet(const unsigned char *packet, ssize_t length, uint64 *fields, uint6
         return "time_went_backwards";
     if (fields[1] > now)
         return "time_in_future";
-    if (now - fields[1] > STALE_MS)
-        return "time_too_old";
     if (fields[2] > 4)
         return "state_out_of_range";
     if (fields[3] > 2)
@@ -852,8 +914,16 @@ decode_packet(const unsigned char *packet, ssize_t length, uint64 *fields, uint6
         return "bound_without_address";
     if (fields[13] > (uint64) sessions_limit)
         return "sessions_open_above_limit";
-    if (fields[27] != 0)
+    for (i = 28; i <= 33; i++)
+        if (fields[i] > (uint64) PG_INT64_MAX)
+            return "resource_out_of_range";
+    if ((fields[34] & ~(uint64) PGCS_SANDBOX_BITS) != 0)
+        return "sandbox_out_of_range";
+    if (fields[27] != 0 || fields[35] != 0)
         return "reserved_word_nonzero";
+    /* Last: only a packet that is valid in every other way is dropped as stale. */
+    if (now - fields[1] > STALE_MS)
+        return "time_too_old";
     return NULL;
 }
 
@@ -938,11 +1008,36 @@ drain_helper_status(bool live)
         {
             reason = publish_packet(message, n, live);
             if (reason == NULL)
+            {
+                if (status_dropped > 0)
+                {
+                    elog(LOG, "pg_connect lifecycle event=status_resumed generation=%lld pid=%d dropped=%d",
+                         (long long) generation, (int) helper, status_dropped);
+                    status_dropped = 0;
+                }
                 continue;
+            }
+            /*
+             * A packet that is only too old was queued while this process could not
+             * run (a stopped or starved supervisor, a frozen host). The helper did
+             * nothing wrong: drop it and keep the channel, so the next fresh packet
+             * counts (contract section 2).
+             */
+            if (strcmp(reason, "time_too_old") == 0)
+            {
+                if (status_dropped++ == 0)
+                    elog(LOG, "pg_connect lifecycle event=status_dropped generation=%lld pid=%d reason=time_too_old",
+                         (long long) generation, (int) helper);
+                continue;
+            }
         }
-        elog(LOG, "pg_connect lifecycle event=status_unavailable generation=%lld pid=%d received_bytes=%zd reason=%s expected_status=S/R/PGCS0001; check installed supervisor/helper compatibility and preceding helper stderr",
+        elog(LOG, "pg_connect lifecycle event=status_unavailable generation=%lld pid=%d received_bytes=%zd reason=%s expected_status=S/R/" PGCS_HEADER "; check installed supervisor/helper compatibility and preceding helper stderr",
              (long long) generation, (int) helper, n, reason);
         clear_helper_status();
+        /* The helper may still serve the tunnel; say why its state is unknown. */
+        set_phasef(current_mode(), "running",
+                   "The helper's status was rejected (%s), so readiness is unknown. "
+                   "Check that the helper and the extension are the same version; see the server log.", reason);
     }
 }
 
@@ -1212,6 +1307,9 @@ build_config(StringInfo message)
         put_setting(message, "oauth-ca-file", oauth_ca_file);
         put_setting(message, "oauth-socket", path);
     }
+    /* Only off is sent: a setting left out means its default, on (contract section 1). */
+    if (!sandbox)
+        put_setting(message, "sandbox", "off");
     fixed = message->len;
     if (files)
         put_setting(message, "policy", policy_file);
@@ -1226,6 +1324,26 @@ build_config(StringInfo message)
     if (!files)
         put_setting(message, "require-tls", sql_setup.require_tls ? "on" : "off");
     return fixed;
+}
+
+/*
+ * policy_dir finds the directory a sandboxed helper may read the policy file in,
+ * as the helper does: the file's real path, then its directory. Empty when the
+ * helper reads no policy file or isn't sandboxed. A reload that moves the file to
+ * another directory needs a new helper, since Landlock keeps the old one out of it.
+ */
+static void
+policy_dir(char *out, size_t size)
+{
+    char *real;
+
+    out[0] = '\0';
+    if (!files_mode() || !sandbox || policy_file == NULL || policy_file[0] == '\0')
+        return;
+    real = realpath(policy_file, NULL);
+    pgc_strlcpy(out, real != NULL ? real : policy_file, size);
+    free(real);
+    get_parent_directory(out);
 }
 
 /*
@@ -1299,6 +1417,7 @@ reconfigure_helper(void)
     bool same;
     bool sent;
     int send_errno;
+    char dir[MAXPGPATH];
 
     if (problem != NULL)
     {
@@ -1316,7 +1435,9 @@ reconfigure_helper(void)
         pfree(next.data);
         return;
     }
-    same = fixed == config_fixed && memcmp(next.data, config_sent.data, fixed) == 0;
+    policy_dir(dir, sizeof(dir));
+    same = fixed == config_fixed && memcmp(next.data, config_sent.data, fixed) == 0 &&
+        strcmp(dir, config_policy_dir) == 0;
     /* In files mode the helper reads the policy file again; in SQL mode nothing changed. */
     if (same && !files_mode() && next.len == config_sent.len && memcmp(next.data, config_sent.data, next.len) == 0)
     {
@@ -1426,6 +1547,7 @@ start_helper(void)
     /* Queue the settings before the fork: the helper never waits for them. */
     drain_limit_ms = sessions_limit = 0;
     config_fixed = build_config(&config_sent);
+    policy_dir(config_policy_dir, sizeof(config_policy_dir));
     if (!send_config(config[0], &config_sent))
     {
         elog(LOG, "pg_connect could not queue helper configuration: %m");
@@ -1843,6 +1965,7 @@ _PG_init(void)
     reject_invalid_setting("pg_connect.setup_timeout_ms", SETTING_INT, 1, 120000, GUC_UNIT_MS, NULL, NULL);
     reject_invalid_setting("pg_connect.drain_timeout_ms", SETTING_INT, 1, 120000, GUC_UNIT_MS, NULL, NULL);
     reject_invalid_setting("pg_connect.keepalive_ms", SETTING_INT, 1000, 120000, GUC_UNIT_MS, NULL, NULL);
+    reject_invalid_setting("pg_connect.sandbox", SETTING_BOOL, 0, 0, 0, NULL, NULL);
     reject_invalid_setting("pg_connect.oauth_issuer", SETTING_STRING, 0, 0, 0, NULL, validate_issuer);
     reject_invalid_setting("pg_connect.oauth_audience", SETTING_STRING, 0, 0, 0, NULL, validate_audience);
     reject_invalid_setting("pg_connect.oauth_identity_claim", SETTING_STRING, 0, 0, 0, NULL, validate_claim);
@@ -1893,6 +2016,8 @@ _PG_init(void)
                             NULL, &drain_timeout_ms, 10000, 1, 120000, PGC_SIGHUP, GUC_SUPERUSER_ONLY | GUC_UNIT_MS, NULL, NULL, NULL);
     DefineCustomIntVariable("pg_connect.keepalive_ms", "TCP keepalive interval for tunnel and backend sockets in milliseconds.",
                             NULL, &keepalive_ms, 5000, 1000, 120000, PGC_SIGHUP, GUC_SUPERUSER_ONLY | GUC_UNIT_MS, NULL, NULL, NULL);
+    DefineCustomBoolVariable("pg_connect.sandbox", "Confine the helper with seccomp, Landlock and no new privileges where the kernel offers them; a change starts a new helper.",
+                             NULL, &sandbox, true, PGC_SIGHUP, GUC_SUPERUSER_ONLY, NULL, NULL, NULL);
     DefineCustomStringVariable("pg_connect.oauth_issuer", "OAuth issuer (https URL, exact iss) accepted by the pg_connect_oauth validator; empty disables the helper's verifier.",
                                NULL, &oauth_issuer, "", PGC_SIGHUP, GUC_SUPERUSER_ONLY, check_issuer, NULL, NULL);
     DefineCustomStringVariable("pg_connect.oauth_audience", "Audience (aud) the OAuth token must carry; use a value dedicated to this database.",
@@ -1915,6 +2040,15 @@ _PG_init(void)
     pgc_sql_init();
     if (!enabled)
         return;
+    /*
+     * pg_upgrade starts both servers with -b. A helper started then would join the
+     * network with the device key and take the tunnel from the server in service.
+     */
+    if (IsBinaryUpgrade)
+    {
+        elog(LOG, "pg_connect lifecycle event=start_skipped reason=binary_upgrade");
+        return;
+    }
     /* A misconfiguration is refused at server start rather than retried forever. */
     if ((problem = validate_config()) != NULL)
         ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE), errmsg("%s", problem)));
@@ -2114,7 +2248,7 @@ pg_connect_main(Datum arg)
                 /* Missing S is not proof of a version mismatch: exec, loader,
                  * signal or status-channel failure can also precede entry. */
                 if (helper_status >= 0 && !helper_entered)
-                    elog(LOG, "pg_connect lifecycle event=helper_startup_unconfirmed generation=%lld pid=%d expected_launch=" LAUNCH_NAME " expected_status=S/R/PGCS0001; check installed supervisor/helper compatibility and preceding helper stderr", (long long) generation, (int) helper);
+                    elog(LOG, "pg_connect lifecycle event=helper_startup_unconfirmed generation=%lld pid=%d expected_launch=" LAUNCH_NAME " expected_status=S/R/" PGCS_HEADER "; check installed supervisor/helper compatibility and preceding helper stderr", (long long) generation, (int) helper);
                 clear_helper_status();
                 close_helper_config();
                 log_helper_exit(status);
@@ -2135,7 +2269,12 @@ pg_connect_main(Datum arg)
                 if (monotonic_ms_or_fatal() - started >= 60000)
                     delay = 1;
                 next_start = monotonic_ms_or_fatal() + (int64) delay * 1000;
-                if (WIFEXITED(status))
+                if (WIFEXITED(status) && WEXITSTATUS(status) == 3 && !files_mode() && sql_setup.key_pending)
+                    set_phase(current_mode(), "retrying",
+                              "The helper exited with code 3 (credential_revoked): the gateway refused the device key. "
+                              "pg_connect_rotate_key() made a new key that isn't in use yet; if you registered it, "
+                              "run pg_connect_rotate_key(true) to switch to it.");
+                else if (WIFEXITED(status))
                     set_phasef(current_mode(), "retrying", "The helper exited with code %d (%s); see the server log.",
                                WEXITSTATUS(status), exit_meaning(WEXITSTATUS(status)));
                 else

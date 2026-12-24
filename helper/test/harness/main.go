@@ -349,6 +349,12 @@ func (h *harness) exec(f []string) string {
 		return "ERR empty"
 	}
 	switch f[0] {
+	case "allow-key", "refuse-h3", "assign":
+		if len(f) < 2 {
+			return "ERR usage: " + f[0] + " <argument>"
+		}
+	}
+	switch f[0] {
 	case "end-session":
 		h.prov.EndSession()
 		return "OK"
