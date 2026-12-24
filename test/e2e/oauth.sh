@@ -80,7 +80,8 @@ echo; echo "== 1. supervisor starts the helper; tunnel and verifier come up toge
 check "pg_connect_ready() becomes true" wait_ready
 SOCK=$(sql "show data_directory")/pg_connect_oauth.sock
 check "the verifier socket exists under \$PGDATA, mode 600, owned by postgres" '[ "$(podman exec $PG stat -c "%a %U" $SOCK)" = "600 postgres" ]'
-check "helper argv carries the --oauth-* flags (no token anywhere)" 'podman exec $PG sh -c "tr \\\\0 \\\\n < /proc/\$(pgrep -f \"pg-connect-helper pgc\" | head -1)/cmdline" | grep -q -- "--oauth-issuer"'
+# Settings, OAuth ones included, travel over fd 4; the command line has only descriptors.
+check "helper argv carries no settings" 'a=$(podman exec $PG sh -c "tr \\\\0 \" \" < /proc/\$(pgrep -x -o pg-connect-help)/cmdline"); [[ "$a" == *" pgc-supervised-v2 --status-fd 3 --config-fd 4 " && "$a" != *--oauth* ]]'
 tok alice-rs --key rs1 --claims '{"email":"alice@example.test"}'
 tok bob-es --key es1 --claims '{"email":"bob@example.test"}'
 tok bad --key rs1 --tamper

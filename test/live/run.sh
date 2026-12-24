@@ -51,6 +51,10 @@ if on C; then
   check "server tunnel up with a gVPC address" '[ "$(pstat db1 "state in ('"'"'up'"'"','"'"'fallback'"'"') and address is not null")" = t ]'
   SADDR=$(pstat db1 "host(address)"); echo "  server address: $SADDR  transport=$(pstat db1 transport)"
   podman logs "$(pgname db1)" 2>&1 | grep -E 'pg-connect-helper|lifecycle event=' | tail -6 | sed 's/^/  log: /'
+  t=$(wait_resources db1) || t=timeout
+  check "server helper confined (seccomp, landlock-fs, no-new-privs)" \
+    '[ "$(psql_srv db1 "select sandbox @> array['"'"'seccomp'"'"','"'"'landlock-fs'"'"','"'"'no-new-privs'"'"'] from pg_connect_resources()")" = t ]'
+  echo "  resources: $(psql_srv db1 "select format('sandbox=%s landlock_abi=%s memory=%s/%s MiB files=%s/%s threads=%s', sandbox, landlock_abi, memory_bytes>>20, memory_limit_bytes>>20, open_files, open_files_limit, threads) from pg_connect_resources()")"
 fi
 
 if on D; then
@@ -264,5 +268,21 @@ if on S; then
     check "$k private key absent from logs" '! grep -qF "$(cat "$SEC/$k.key")" <<<"$all"'
   done
   check "no dck1 token in logs" '! grep -q "dck1\." <<<"$all"'
+fi
+if on C; then
+  echo; echo "== Z. the sandboxed helper after every stage"
+  check "server helper still confined" \
+    '[ "$(psql_srv db1 "select sandbox @> array['"'"'seccomp'"'"','"'"'landlock-fs'"'"','"'"'no-new-privs'"'"'] from pg_connect_resources()")" = t ]'
+  echo "  resources: $(psql_srv db1 "select format('generation=%s memory=%s MiB files=%s threads=%s goroutines=%s', generation, memory_bytes>>20, open_files, threads, goroutines) from pg_connect_resources()")"
+  # A call the seccomp filter refuses fails with EPERM; one it kills for ends in SIGSYS (signal 31).
+  check "no helper killed by the sandbox (signal 31) or ended by a netstack error (exit 5)" \
+    '! podman logs "$(pgname db1)" 2>&1 | grep -qE "event=helper_exit .*(signal=31|exit_code=5) "'
+  # Exit code 2 comes from stage R's refused settings and 0 from planned stops.
+  { podman logs "$(pgname db1)" 2>&1 | grep 'event=helper_exit' | grep -oE 'exit_code=[0-9]+ reason=[a-z_]+|signal=[0-9]+' | sort | uniq -c | sed 's/^/  helper exits: /'; } || true
+  # A call seccomp refuses fails with EPERM, one Landlock refuses with EACCES; the helper may survive either.
+  # Stage R's malformed policy also logs "policy reload failed", with a parse error: not counted here.
+  denied=$(podman logs "$(pgname db1)" 2>&1 | grep '^time=' | grep -iE 'operation not permitted|permission denied' || true)
+  check "no helper log line shows a refused system call or file" '[ -z "$denied" ]'
+  [ -z "$denied" ] || cut -c1-200 <<<"$denied" | sort | uniq -c | head -5 | sed 's/^/  refused: /'
 fi
 echo; [ $fails = 0 ] && echo "ALL LIVE CHECKS PASSED" || { echo "$fails CHECK(S) FAILED"; exit 1; }
