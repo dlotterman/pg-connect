@@ -59,7 +59,7 @@ offline once the module cache is filled. The heavier suites are listed in
   and helper belong to the cluster and start from `postgresql.conf`. Never
   blur the two, and never infer tunnel readiness from `CREATE EXTENSION`.
 - The launch word `pgc-supervised-v2`, the exit codes, the `PGCC0001` configuration
-  message and the `PGCS0001` status packet are a contract between the C worker and the helper
+  message and the `PGCS0002` status packet are a contract between the C worker and the helper
   ([docs/helper-contract.md](docs/helper-contract.md)). Change both sides and
   the contract together.
 - Keep test-only code out of the production binary: `scripts/build.sh` fails if

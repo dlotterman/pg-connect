@@ -120,4 +120,4 @@ check "new connection works on the new address" '[ "$(podman exec -e PGPASSWORD 
 podman logs -t $PG > "$W/pg.log" 2>&1
 echo "--- postgres server log: lifecycle events (full log: $W/pg.log)"
 grep -E "pg_connect lifecycle|terminated|crash|restart" "$W/pg.log" | cut -c1-200
-echo; [ $fails = 0 ] && echo "E2E ADDR CHECKS PASSED" || echo "$fails CHECK(S) FAILED"
+echo; [ $fails = 0 ] && echo "E2E ADDR CHECKS PASSED" || { echo "$fails CHECK(S) FAILED"; exit 1; }

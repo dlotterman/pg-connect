@@ -338,22 +338,50 @@ def check_row(r, words):
         assert got == v, f'{k}: sql={got!r} expected={v!r}'
 
 
+# Word 34's flag bits, in the order pg_connect_resources() lists them (contract section 2).
+SANDBOX_BITS = [(5, 'seccomp'), (2, 'landlock-fs'), (3, 'landlock-net'), (4, 'landlock-scope'),
+                (0, 'no-new-privs'), (1, 'not-dumpable')]
+
+
+def resources(c):
+    return c.row('SELECT * FROM pg_connect_resources()')
+
+
+def expected_resources(words):
+    w = words
+    return {'memory_bytes': w[28], 'memory_limit_bytes': w[29], 'open_files': w[30], 'open_files_limit': w[31],
+            'goroutines': w[32], 'threads': w[33], 'sandbox': [n for b, n in SANDBOX_BITS if w[34] >> b & 1],
+            'landlock_abi': w[34] >> 8 & 0xff}
+
+
+def check_resources(r, words, generation):
+    exp = expected_resources(words)
+    exp.update(generation=generation, stale=False)
+    for k, v in exp.items():
+        assert r[k] == v, f'{k}: sql={r[k]!r} expected={v!r}'
+    assert r['observed_at'] is not None
+
+
 def t_stats_decode(ctx):
     """Every column decoded from the default fake packet (words are distinct small numbers)."""
     c = ctx.cluster(script='S;R;P;hold').start()
     c.wait_ready()
     wait_until(lambda: c.row()['generation'] is not None, 3, 'packet')
     r = c.row()
-    words = [r['sequence'], 0, 1, 1, 2] + [10, 11, 12, 13, 14] + [1, 0x20010db800000001, 2, 3] + list(range(14, 27)) + [0]
+    words = [r['sequence'], 0, 1, 1, 2] + [10, 11, 12, 13, 14] + [1, 0x20010db800000001, 2, 3] + list(range(14, 27)) + [0] \
+        + list(range(28, 34)) + [0x053F, 0]
     check_row(r, words)
     assert r['address'] == '2001:db8:0:1::2', r['address']
     assert r['observed_at'] is not None and r['stale'] is False
+    # A later packet may have arrived: only its sequence differs, and resources has none.
+    check_resources(resources(c), words, r['generation'])
+    assert resources(c)['sandbox'] == ['seccomp', 'landlock-fs', 'landlock-net', 'landlock-scope', 'no-new-privs', 'not-dumpable']
 
 
 def golden_words(path):
     raw = bytes.fromhex(Path(path).read_text().split()[0])
-    assert len(raw) == 232 and raw[:8] == b'PGCS0001', 'golden vector malformed'
-    words = [int.from_bytes(raw[8 + 8 * i:16 + 8 * i], 'little') for i in range(28)]
+    assert len(raw) == 296 and raw[:8] == b'PGCS0002', 'golden vector malformed'
+    words = [int.from_bytes(raw[8 + 8 * i:16 + 8 * i], 'little') for i in range(36)]
     meta = Path(path).with_suffix('.json')
     if meta.exists():                       # cross-check the vector's own description against the hex
         doc = json.loads(meta.read_text())
@@ -362,6 +390,9 @@ def golden_words(path):
         if 'address_words_11_12' in doc:
             import ipaddress
             assert ipaddress.IPv6Address((words[11] << 64) | words[12]) == ipaddress.IPv6Address(doc['address_words_11_12'])
+        for k in ('sandbox', 'landlock_abi'):
+            if k in doc.get('expect', {}):
+                assert expected_resources(words)[k] == doc['expect'][k], f'{meta.name}: {k} differs from the hex'
     return words
 
 
@@ -375,13 +406,14 @@ def golden_case(ctx, path):
     r = c.row()
     assert not c.events('status_unavailable'), c.events('status_unavailable')
     check_row(r, words)
+    check_resources(resources(c), words, r['generation'])
     return words
 
 
 def t_golden_vectors(ctx):
     """Decode the golden vectors through the real supervisor (word 1 patched to now by the fake helper)."""
     found = []
-    for p in (HERE / 'pgcs0001-vector.hex', Path('/repo/test/contract/pgcs0001-vector.hex')):
+    for p in (HERE / 'pgcs0002-vector.hex', Path('/repo/test/contract/pgcs0002-vector.hex')):
         if p.exists():
             ctx.golden = p
             golden_case(ctx, str(p))
@@ -391,12 +423,13 @@ def t_golden_vectors(ctx):
 
 
 MALFORMED = [
-    ('bad_length', 'S;P:len=231'), ('bad_length', 'S;P:len=233'), ('bad_length', 'S;empty'),
+    ('bad_length', 'S;P:len=295'), ('bad_length', 'S;P:len=297'), ('bad_length', 'S;empty'),
     ('bad_length', 'S;raw:58'), ('bad_length', 'S;raw:5052'),
-    ('bad_header', 'S;P:hdr=PGCS0002'), ('bad_header', 'S;P:hdr=pgcs0001'), ('bad_header', 'S;P:hdr=PGIS0001'),
+    ('bad_length', 'S;P:hdr=PGCS0001,len=232'),   # the old packet from an old helper
+    ('bad_header', 'S;P:hdr=PGCS0001'), ('bad_header', 'S;P:hdr=pgcs0002'), ('bad_header', 'S;P:hdr=PGIS0002'),
     ('sequence_not_increasing', 'S;P;P:w0=1'), ('sequence_not_increasing', 'S;P:w0=5;P:w0=4'),
     ('sequence_not_increasing', 'S;P:w0=0'),
-    ('time_went_backwards', 'S;P;P:t=-100'), ('time_in_future', 'S;P:t=+10000'), ('time_too_old', 'S;P:t=-3500'),
+    ('time_went_backwards', 'S;P;P:t=-100'), ('time_in_future', 'S;P:t=+10000'),
     ('state_out_of_range', 'S;P:w2=5'), ('transport_out_of_range', 'S;P:w3=3'),
     ('state_transport_mismatch', 'S;P:w2=1,w3=0'), ('state_transport_mismatch', 'S;P:w2=2,w3=0'),
     ('state_transport_mismatch', 'S;P:w2=0,w3=1'), ('state_transport_mismatch', 'S;P:w2=3,w3=2'),
@@ -405,7 +438,13 @@ MALFORMED = [
     ('unbound_with_address', 'S;P:w10=0'), ('unbound_with_address', 'S;P:w10=0,w11=0,w12=9'),
     ('bound_without_address', 'S;P:w10=1,w11=0,w12=0'),
     ('sessions_open_above_limit', 'S;P:w13=65'),
-    ('reserved_word_nonzero', 'S;P:w27=1'),
+    ('reserved_word_nonzero', 'S;P:w27=1'), ('reserved_word_nonzero', 'S;P:w35=1'),
+    ('reserved_word_nonzero', 'S;P:w35=0x8000000000000000'),
+    ('resource_out_of_range', 'S;P:w28=0x8000000000000000'), ('resource_out_of_range', 'S;P:w29=0xffffffffffffffff'),
+    ('resource_out_of_range', 'S;P:w30=0x8000000000000000'), ('resource_out_of_range', 'S;P:w31=0x8000000000000000'),
+    ('resource_out_of_range', 'S;P:w32=0x8000000000000000'), ('resource_out_of_range', 'S;P:w33=0x8000000000000000'),
+    ('sandbox_out_of_range', 'S;P:w34=0x40'), ('sandbox_out_of_range', 'S;P:w34=0x80'),
+    ('sandbox_out_of_range', 'S;P:w34=0x10000'), ('sandbox_out_of_range', 'S;P:w34=0x8000000000000000'),
     ('r_without_s', 'R'), ('packet_before_s', 'P;S'), ('duplicate_s', 'S;S'), ('duplicate_r', 'S;R;R'),
 ]
 
@@ -426,6 +465,8 @@ def t_malformed(ctx):
             assert not c.ready()
             r = c.row()
             assert r['generation'] is None and r['stale'] is True, r
+            st = c.row('SELECT * FROM pg_connect_status()')
+            assert st['state'] == 'starting' and f'rejected ({reason})' in (st['detail'] or ''), st
             assert alive(int(c.events('child_forked')[-1]['kv']['pid'])), 'channel closure must not kill the helper'
         except AssertionError as e:
             failures.append(f'{reason} / {script}: {e}')
@@ -445,6 +486,8 @@ def t_malformed_sticky(ctx):
 def t_valid_edges(ctx):
     """Boundary values that must be accepted: no status_unavailable; last packet is visible."""
     script = ('S;R;P:t=-2000;P:w13=64;P:w2=3,w3=0;P:w2=2,w3=2;P:w2=1,w3=2;P:w2=0,w3=0,w10=0,w11=0,w12=0;'
+              'P:w28=0x7fffffffffffffff,w29=0x7fffffffffffffff,w30=0x7fffffffffffffff,w31=0x7fffffffffffffff,'
+              'w32=0x7fffffffffffffff,w33=0x7fffffffffffffff,w34=0xff3f;P:w28=0,w29=0,w30=0,w31=0,w32=0,w33=0,w34=0;'
               'P:w2=4,w3=0,w10=0,w11=0,w12=0,w0=18446744073709551615;hold')
     c = ctx.cluster(script=script).start()
     c.wait_ready()
@@ -484,6 +527,95 @@ def t_stale(ctx):
     assert not c.events('status_unavailable')
 
 
+def t_stale_packet_dropped(ctx):
+    """A packet older than 3 s is dropped, not a violation: the channel stays open and the next fresh packet counts."""
+    c = ctx.cluster(script='S;R;P:t=-3500;sleep:300;P;hold').start()
+    c.wait_ready()
+    wait_until(lambda: c.events('status_resumed'), 5, 'status_resumed')
+    assert len(c.events('status_dropped')) == 1 and c.events('status_resumed')[0]['kv']['dropped'] == '1'
+    assert not c.events('status_unavailable')
+    r = c.row()
+    assert r['generation'] is not None and r['stale'] is False, r
+    assert c.ready()
+
+
+def t_stalled_supervisor(ctx):
+    """A supervisor stopped for 4.5 s finds old packets queued; it drops them and keeps the same helper and channel."""
+    c = ctx.cluster(script='S;R;loop').start()
+    c.wait_ready()
+    wait_until(lambda: c.row()['generation'] is not None, 3, 'packet')
+    pids = c.helper_pids()
+    c.signal_worker(signal.SIGSTOP)
+    try:
+        time.sleep(4.5)
+    finally:
+        c.signal_worker(signal.SIGCONT)
+    wait_until(lambda: c.events('status_resumed'), 5, 'status_resumed')
+    assert not c.events('status_unavailable'), [e['line'] for e in c.events('status_unavailable')]
+    wait_until(lambda: c.row()['stale'] is False, 3, 'fresh stats')
+    assert c.ready() and c.helper_pids() == pids
+    ctx.note = f"dropped {c.events('status_resumed')[0]['kv']['dropped']} stale packets"
+
+
+def t_binary_upgrade(ctx):
+    """pg_upgrade starts servers with -b: the supervisor must not start, so no helper joins with the device key."""
+    c = ctx.cluster(script='S;R;loop')
+    p = c.pg_ctl('-l', str(c.log), '-o', '-b', '-w', '-t', '20', 'start')
+    assert p.returncode == 0, p.stdout + p.stderr + c.logtext()
+    time.sleep(2)
+    assert c.events('start_skipped') and c.events('start_skipped')[0]['kv']['reason'] == 'binary_upgrade'
+    assert not c.events('child_forked') and c.worker() is None
+    c.stop()
+    c.start()
+    c.wait_ready()
+
+
+def t_resources(ctx):
+    """pg_connect_resources(): NULL before a sample, the largest values and every flag, stale after 3 s, an empty sandbox list."""
+    big = 0x7fffffffffffffff
+    edge = ','.join(f'w{i}={big}' for i in range(28, 34)) + ',w34=0xff3f'
+    c = ctx.cluster(script=f'S;sleep:1500;R;P:{edge};hold').start()
+    wait_until(lambda: c.events('helper_entered'), 5, 'helper_entered')
+    r = resources(c)
+    assert r['stale'] is True and all(v is None for k, v in r.items() if k != 'stale'), r
+    c.wait_ready()
+    wait_until(lambda: resources(c)['generation'] is not None, 3, 'first packet')
+    r = resources(c)
+    assert r['generation'] == c.row()['generation'] == int(c.events('child_forked')[-1]['kv']['generation']), r
+    words = [0] * 28 + [big] * 6 + [0xff3f, 0]
+    check_resources(r, words, r['generation'])
+    assert r['sandbox'] == [n for _, n in SANDBOX_BITS] and r['landlock_abi'] == 255, r
+    time.sleep(3.4)
+    r = resources(c)
+    assert r['stale'] is True and r['memory_bytes'] == big and r['landlock_abi'] == 255, r
+    # Nothing on: an empty list, not NULL.
+    c.restart_helper('S;R;P:w34=0;hold')
+    gen = int(c.events('child_forked')[-1]['kv']['generation'])
+    wait_until(lambda: resources(c)['generation'] == gen, 5, 'packet of the new generation')
+    r = resources(c)
+    assert r['sandbox'] == [] and r['landlock_abi'] == 0 and r['stale'] is False and r['threads'] == 33, r
+    assert not c.events('status_unavailable'), [e['line'] for e in c.events('status_unavailable')]
+
+
+def t_sandbox_setting(ctx):
+    """pg_connect.sandbox: on sends nothing; off reaches the helper and needs a new one; back on restarts again."""
+    c = ctx.cluster(script='S;R;loop').start()
+    c.wait_ready()
+    assert c.sql('SHOW pg_connect.sandbox') == 'on'
+    assert not any(x.startswith('sandbox=') for x in parse_facts(wait_facts(c, 1))[-1]['settings'])
+    pid = c.helper_pids()[0]
+    for value, want in (('off', ['sandbox=off']), ('on', [])):
+        n = len(c.helper_pids())
+        c.sql(f"ALTER SYSTEM SET pg_connect.sandbox = {value}")
+        c.sql('SELECT pg_reload_conf()')
+        wait_until(lambda: len(c.helper_pids()) == n + 1, 10, f'new helper for sandbox = {value}')
+        c.wait_ready()
+        got = [x for x in parse_facts(wait_facts(c, n + 1))[-1]['settings'] if x.startswith('sandbox=')]
+        assert got == want, (value, got)
+    assert len(c.events('reload_restart')) == 2 and c.updates() == 0 and not alive(pid)
+    c.assert_no_zombies()
+
+
 def t_launch_hygiene(ctx):
     """argv and settings exactly per contract, empty GUCs omitted, fds/stdin/signals/parent-death, huge nofile limit."""
     c = ctx.cluster(script='S;R;loop')
@@ -504,6 +636,7 @@ def t_launch_hygiene(ctx):
               'drain-timeout-ms=10000', 'keepalive-ms=5000']
     launch = ['pgc-supervised-v2', '--status-fd', '3', '--config-fd', '4']
     assert f['args'] == [str(c.helper)] + launch, f['args']
+    # sandbox is on by default, and only off is sent.
     assert f['settings'] == ['authority=gw.example:443', 'vpc=ns/vpc', f'key-file={c.keyf}', 'backend=127.0.0.1:5432',
                              'listen-port=5432', 'http=auto', f'policy={c.control}'] + limits, f['settings']
     assert f['fds'] == [0, 1, 2, 3, 4], f['fds']
@@ -521,14 +654,14 @@ def t_launch_hygiene(ctx):
         f"pg_connect.ca_file = '{ctx.dir_of('ca')}'", "pg_connect.http = 'h2'", 'pg_connect.listen_port = 5433',
         "pg_connect.backend_address = '127.0.0.9:6543'", 'pg_connect.max_connections = 7', 'pg_connect.max_pending = 3',
         'pg_connect.max_connections_per_peer = 2', 'pg_connect.setup_timeout_ms = 2500',
-        'pg_connect.drain_timeout_ms = 3s', 'pg_connect.keepalive_ms = 2000']))
+        'pg_connect.drain_timeout_ms = 3s', 'pg_connect.keepalive_ms = 2000', 'pg_connect.sandbox = off']))
     d.start()
     d.wait_ready()
     got = parse_facts(d.argv_out)[0]
     assert got['args'] == [str(d.helper)] + launch, got['args']
     assert got['settings'] == ['authority=gw.example:443', 'endpoint=edge.example:8443', 'server-name=edge.example', 'vpc=ns/vpc',
                                f"ca-file={ctx.dir_of('ca')}", f"grant-file={ctx.dir_of('grant')}", 'backend=127.0.0.9:6543',
-                               'listen-port=5433', 'http=h2', f'policy={d.control}', 'max-connections=7', 'max-pending=3',
+                               'listen-port=5433', 'http=h2', 'sandbox=off', f'policy={d.control}', 'max-connections=7', 'max-pending=3',
                                'max-connections-per-peer=2', 'setup-timeout-ms=2500', 'drain-timeout-ms=3000',
                                'keepalive-ms=2000'], got['settings']
     # Variant: OAuth settings; the socket defaults to $PGDATA.
@@ -593,6 +726,36 @@ def t_sighup(ctx):
     wait_until(lambda: c.updates() == 2, 5, 'reload via pg_reload_conf')
     assert len(c.events('reload_forwarded')) == 2
     assert c.helper_pids() == [pid] and alive(pid) and c.ready()
+
+
+def t_policy_dir_restart(ctx):
+    """Moving the policy file to another directory starts a new helper: Landlock keeps the old one out of it."""
+    c = ctx.cluster(script='S;R;loop').start()
+    c.wait_ready()
+    pid = c.helper_pids()[0]
+    other = c.dir / 'policies'
+    other.mkdir()
+    moved = other / 'policy'
+    moved.write_text(c.control.read_text())
+    for p in (other, moved):
+        shutil.chown(p, 'postgres', 'postgres')
+    c.sql(f"ALTER SYSTEM SET pg_connect.policy_file = '{moved}'")
+    c.sql('SELECT pg_reload_conf()')
+    wait_until(lambda: len(c.helper_pids()) == 2, 10, 'new helper')
+    c.wait_ready()
+    assert len(c.events('reload_restart')) == 1 and not alive(pid) and c.updates() == 0
+    assert f'policy={moved}' in parse_facts(wait_facts(c, 2))[-1]['settings']
+    # Without the sandbox, the running helper may read any directory, so the move is applied live.
+    c.sql("ALTER SYSTEM SET pg_connect.sandbox = off")
+    c.sql('SELECT pg_reload_conf()')
+    wait_until(lambda: len(c.helper_pids()) == 3, 10, 'helper without the sandbox')
+    c.wait_ready()
+    pid = c.helper_pids()[-1]
+    c.sql(f"ALTER SYSTEM SET pg_connect.policy_file = '{c.control}'")
+    c.sql('SELECT pg_reload_conf()')
+    wait_until(lambda: c.updates() == 1, 5, 'update')
+    assert c.helper_pids()[-1] == pid and len(c.events('reload_restart')) == 2
+    c.assert_no_zombies()
 
 
 def t_live_settings(ctx):
@@ -1031,6 +1194,23 @@ def manifests(text):
     return [json.loads(d) for d in docs]
 
 
+def t_sql_revoked_hint(ctx):
+    """Exit 3 with a new key waiting: pg_connect_status() says to apply it; without one it doesn't."""
+    c = ctx.cluster(sql_mode=True, script='S;exit:3').start()
+    c.sql('SELECT pg_connect_public_key()')
+    c.sql("SELECT pg_connect_configure('gw.example:443', 'ns/vpc')")
+    c.sql('SELECT pg_connect_start()')
+    wait_until(lambda: 'credential_revoked' in (status(c)['detail'] or ''), 10, 'exit 3 in the status')
+    assert 'rotate_key(true)' not in status(c)['detail'], status(c)
+    new = c.sql('SELECT pg_connect_rotate_key()')
+    wait_until(lambda: 'pg_connect_rotate_key(true)' in (status(c)['detail'] or ''), 20, 'the hint after the next exit')
+    assert status(c)['state'] == 'retrying', status(c)
+    c.set_script('S;R;loop')
+    assert c.sql('SELECT pg_connect_rotate_key(true)') == new
+    c.wait_ready(40)
+    assert status(c) == {'mode': 'sql', 'state': 'ready', 'detail': None}, status(c)
+
+
 def t_sql_delegate(ctx):
     """A role granted EXECUTE runs the tunnel; only a superuser picks a source or turns the TLS check off."""
     c = ctx.cluster(sql_mode=True, script='S;R;loop').start()
@@ -1442,6 +1622,7 @@ CONFIG_ERRORS = [
     ('pg_connect.listen_port = 0', 'Valid values are'), ('pg_connect.listen_port = 65536', 'Valid values are'),
     ("pg_connect.http = 'h4'", 'invalid value for parameter "pg_connect.http"'),
     ("pg_connect.enabled = maybe", 'invalid value for parameter "pg_connect.enabled"'),
+    ("pg_connect.sandbox = maybe", 'invalid value for parameter "pg_connect.sandbox"'),
     ("pg_connect.listen_port = abc", 'invalid value for parameter "pg_connect.listen_port"'),
     ("pg_connect.drain_timeout_ms = 5parsecs", 'invalid value for parameter "pg_connect.drain_timeout_ms"'),
     ("pg_connect.vpc = 'foo'", 'namespace/name'), ("pg_connect.vpc = 'a/b/c'", 'namespace/name'),
@@ -1499,8 +1680,11 @@ def t_guc_access(ctx):
     assert p.returncode != 0 and 'invalid configuration parameter name' in p.stderr, p.stderr
     p = c.sql('SELECT pg_connect_ready()', user='pgc_plain', check=False)
     assert p.returncode != 0 and 'permission denied' in p.stderr
-    p = c.sql('SELECT * FROM pg_connect_stats()', user='pgc_plain', check=False)
-    assert p.returncode != 0 and 'permission denied' in p.stderr
+    for f in ('pg_connect_stats()', 'pg_connect_resources()'):
+        p = c.sql(f'SELECT * FROM {f}', user='pgc_plain', check=False)
+        assert p.returncode != 0 and 'permission denied' in p.stderr, (f, p.stderr)
+    c.sql('GRANT EXECUTE ON FUNCTION pg_connect_resources() TO pgc_plain')
+    assert c.sql('SELECT count(*) FROM pg_connect_resources()', user='pgc_plain') == '1'
 
 
 def t_exec_checks(ctx):
@@ -1679,7 +1863,7 @@ def main():
     names = a.only or list(TESTS)
     unknown = [n for n in names if n not in TESTS]
     assert not unknown, unknown
-    golden = HERE / 'pgcs0001-vector.hex'
+    golden = HERE / 'pgcs0002-vector.hex'
     names.sort(key=lambda n: n not in LONG)         # long tests first
     results = []
     with cf.ThreadPoolExecutor(a.jobs) as ex:

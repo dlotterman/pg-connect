@@ -861,6 +861,7 @@ pgc_sql_read(PgcSqlConfig *config)
         config->started_boot = s.nulls[SET_STARTED_BOOT] ? 0 : (uint64) DatumGetInt64(s.values[SET_STARTED_BOOT]);
         config->timeline = GetWALInsertionTimeLine();
         config->require_tls = DatumGetBool(s.values[SET_REQUIRE_TLS]);
+        config->key_pending = !s.nulls[SET_NEXT_PUBLIC];
         MemoryContextSwitchTo(previous);
     }
     done = missing || missing_peers || (settings != NULL && peers != NULL);
@@ -944,6 +945,7 @@ pg_connect_reader_main(Datum arg)
         appendStringInfoChar(&message, config.installed ? 1 : 0);
         appendStringInfoChar(&message, config.started ? 1 : 0);
         appendStringInfoChar(&message, config.require_tls ? 1 : 0);
+        appendStringInfoChar(&message, config.key_pending ? 1 : 0);
         appendBinaryStringInfo(&message, config.authority, strlen(config.authority) + 1);
         appendBinaryStringInfo(&message, config.vpc, strlen(config.vpc) + 1);
         appendBinaryStringInfo(&message, config.private_key, strlen(config.private_key) + 1);
@@ -987,13 +989,14 @@ pgc_sql_parse(const char *data, Size length, PgcSqlConfig *config)
 
     if (length == 1 && data[0] == 'B')
         return 0;
-    if (length < 4 || data[0] != 'S')
+    if (length < 5 || data[0] != 'S')
         return -1;
     memset(config, 0, sizeof(*config));
     config->installed = data[1] != 0;
     config->started = data[2] != 0;
     config->require_tls = data[3] != 0;
-    data += 4;
+    config->key_pending = data[4] != 0;
+    data += 5;
     if ((config->authority = next_string(&data, end)) == NULL ||
         (config->vpc = next_string(&data, end)) == NULL ||
         (config->private_key = next_string(&data, end)) == NULL ||
