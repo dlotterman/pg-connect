@@ -27,7 +27,7 @@ project you own.
 - Never commit private keys, tokens, passwords, certificates, database volumes, or build output.
 - Keep claims about platforms and production use within what you actually tested.
 - Open a pull request to propose a change. An issue is optional.
-- Treat the launch word `pgc-supervised-v2` the configuration format `PGCC0001`, and the status format `PGCS0001` as contracts; see [the helper contract](docs/helper-contract.md).
+- Treat the launch word `pgc-supervised-v2` the configuration format `PGCC0001`, and the status format `PGCS0002` as contracts; see [the helper contract](docs/helper-contract.md).
 - Write up experiments briefly in [`docs/research/`](docs/research/README.md): what you did and what happened.
 
 ## Review a change

@@ -2,10 +2,13 @@ package main
 
 import (
 	"context"
+	"crypto/x509"
 	"fmt"
 	"log/slog"
+	"net"
 	"os"
 	"os/signal"
+	"strconv"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -19,6 +22,7 @@ import (
 	"pg-connect/helper/internal/dck1"
 	"pg-connect/helper/internal/netstack"
 	"pg-connect/helper/internal/policy"
+	"pg-connect/helper/internal/sandbox"
 	"pg-connect/helper/internal/splice"
 	"pg-connect/helper/internal/status"
 )
@@ -68,6 +72,11 @@ func serve(args []string, supervised bool) int {
 		log.Error("config: "+what, "err", err)
 		return exitConfig
 	}
+	// The ceilings come first: they hold even if the sandbox is off.
+	confined, err := sandbox.Limit(cfg.MaxConnections)
+	if err != nil {
+		log.Warn("resource limits: not all set", "err", err)
+	}
 
 	var ch *status.Channel
 	if supervised {
@@ -113,6 +122,21 @@ func serve(args []string, supervised bool) int {
 		}
 	}
 
+	// Everything read only at start has been read. Confine the rest.
+	if cfg.CAFile == "" || (cfg.OAuthIssuer != "" && cfg.OAuthCAFile == "") {
+		_, _ = x509.SystemCertPool() // load the system roots now; they are cached
+	}
+	confined, err = sandbox.Apply(sandboxPlan(cfg), confined)
+	if err != nil {
+		log.Error("sandbox", "err", err)
+		if stopOAuth != nil {
+			stopOAuth(0)
+		}
+		return exitSetup
+	}
+	log.Info("sandbox", "on", confined.String(), "landlock_abi", confined.LandlockABI,
+		"memory_limit_mb", sandbox.MemoryLimit(cfg.MaxConnections)>>20)
+
 	ch.Started() // Configuration is valid. The tunnel has not started yet.
 
 	rawDev, tnet, err := netstack.CreateNetTUN(nil, masque.InnerMTU)
@@ -142,7 +166,8 @@ func serve(args []string, supervised bool) int {
 	var setupMS atomic.Uint64 // last tunnel setup latency
 	stopPub := make(chan struct{})
 	pubDone := make(chan struct{})
-	pub := status.NewPublisher(ch, func() status.Snapshot { return sample(client, mgr, &setupMS) })
+	sandboxWord := confined.Word()
+	pub := status.NewPublisher(ch, func() status.Snapshot { return sample(client, mgr, &setupMS, sandboxWord) })
 	go func() { defer close(pubDone); pub.Run(time.Second, stopPub) }()
 
 	runCtx, cancelRun := context.WithCancel(context.Background())
@@ -188,6 +213,37 @@ func launchConfig(args []string) (*config.Config, *config.Channel, error) {
 	}
 	cfg, err := ch.Receive(configWait)
 	return cfg, ch, err
+}
+
+// sandboxPlan lists what the running helper still needs: the resolver's files,
+// the files of a setup in files that it reads again, and its TCP ports.
+func sandboxPlan(c *config.Config) sandbox.Plan {
+	p := sandbox.Plan{
+		Off:       !c.Sandbox,
+		ReadFiles: []string{"/etc/resolv.conf", "/etc/hosts", "/etc/nsswitch.conf"},
+		// The OAuth verifier fetches the issuer's keys, through a proxy if one is set.
+		AnyTCP:     c.OAuthIssuer != "",
+		TCPConnect: []uint16{c.Backend.Port(), 53, authorityPort(c.Authority)},
+	}
+	if c.Endpoint != "" {
+		p.TCPConnect = append(p.TCPConnect, authorityPort(c.Endpoint))
+	}
+	for _, f := range []string{c.Policy, c.GrantFile} {
+		if f != "" {
+			p.ReadDirs = append(p.ReadDirs, f)
+		}
+	}
+	return p
+}
+
+// authorityPort is the port of host[:port], 443 if none. config checked the form.
+func authorityPort(hostport string) uint16 {
+	if _, port, err := net.SplitHostPort(hostport); err == nil {
+		if n, err := strconv.Atoi(port); err == nil {
+			return uint16(n)
+		}
+	}
+	return 443
 }
 
 func limits(c *config.Config) admission.Limits {
@@ -241,10 +297,11 @@ func credentialSource(cfg *config.Config) (connect.CredentialSource, error) {
 }
 
 // sample builds one status snapshot (everything but sequence and clock).
-func sample(c *connect.Client, m *splice.Manager, setupMS *atomic.Uint64) status.Snapshot {
+func sample(c *connect.Client, m *splice.Manager, setupMS *atomic.Uint64, sandboxWord uint64) status.Snapshot {
 	state := c.State()
 	tunnel := c.Stats()
 	sessions := m.Stats()
+	use := sandbox.ReadUsage()
 	s := status.Snapshot{
 		Reconnects:        tunnel.Reconnects,
 		TunnelPktsIn:      tunnel.PacketsIn,
@@ -267,6 +324,14 @@ func sample(c *connect.Client, m *splice.Manager, setupMS *atomic.Uint64) status
 		PolicyGeneration:    sessions.PolicyGeneration,
 		PolicyRules:         sessions.PolicyRules,
 		SetupLatencyMS:      setupMS.Load(),
+
+		MemoryBytes:      use.MemoryBytes,
+		MemoryLimitBytes: use.MemoryLimitBytes,
+		OpenFiles:        use.OpenFiles,
+		OpenFilesLimit:   use.OpenFilesLimit,
+		Goroutines:       use.Goroutines,
+		Threads:          use.Threads,
+		Sandbox:          sandboxWord,
 	}
 	switch state {
 	case connect.StateConnecting:

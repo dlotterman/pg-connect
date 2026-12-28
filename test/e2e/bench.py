@@ -97,8 +97,8 @@ if __name__ == "__main__":
             copy_round_trip(port, path, Path(tmp))
         stalled_reader()
         # VmHWM covers the helper's whole lifetime, including fixture startup.
-        pid = subprocess.check_output(["pgrep", "-f", "^/usr/local/lib/pg-connect/pg-connect-helper "],
-                                      text=True).strip()
+        # The helper's command name, wherever it is installed.
+        pid = subprocess.check_output(["pgrep", "-x", "-o", "pg-connect-help"], text=True).strip()
         status = Path(f"/proc/{int(pid)}/status").read_text()
         peak = next(line for line in status.splitlines() if line.startswith("VmHWM:"))
         print("helper peak RSS", peak.split(":", 1)[1].strip())

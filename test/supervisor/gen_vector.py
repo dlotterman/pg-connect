@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate the fallback PGCS0001 golden vector from docs/helper-contract.md section 2.
+"""Generate the fallback PGCS0002 golden vector from docs/helper-contract.md section 2.
 
 Independent of the C code: the supervisor tests feed the hex through the fake
 helper (word 1 patched to "now") and compare SQL output to the expectations
@@ -25,16 +25,24 @@ WORDS = [
     0xffffffffffffffff,     # 20 bytes peer->backend (u64 max)
     121, 122, 123, 124, 125, 126,                # 21..26
     0,                      # 27 reserved
+    0x7fffffffffffffff,     # 28 memory bytes (the largest accepted)
+    268435456,              # 29 memory limit bytes
+    12, 2176,               # 30 open files, 31 open files limit
+    40, 7,                  # 32 goroutines, 33 threads
+    0x063d,                 # 34 sandbox: bits 0, 2-5 (not-dumpable off), Landlock ABI 6
+    0,                      # 35 reserved
 ]
-assert len(WORDS) == 28
-packet = b'PGCS0001' + b''.join(struct.pack('<Q', w) for w in WORDS)
-assert len(packet) == 232
+assert len(WORDS) == 36
+packet = b'PGCS0002' + b''.join(struct.pack('<Q', w) for w in WORDS)
+assert len(packet) == 296
 
 out = Path(sys.argv[1] if len(sys.argv) > 1 else Path(__file__).parent)
-(out / 'pgcs0001-vector.hex').write_text(packet.hex() + '\n')
-(out / 'pgcs0001-vector.json').write_text(json.dumps({
+(out / 'pgcs0002-vector.hex').write_text(packet.hex() + '\n')
+(out / 'pgcs0002-vector.json').write_text(json.dumps({
     'comment': 'fallback vector generated from the contract by test/supervisor/gen_vector.py; word 1 is patched to now by the test',
-    'header': 'PGCS0001', 'words': WORDS,
+    'header': 'PGCS0002', 'words': WORDS,
     'expect': {'state': 'fallback', 'transport': 'h2', 'address': 'fd00:1234:5678:abcd::42',
-               'bytes_peer_to_backend': str(WORDS[20])},
+               'bytes_peer_to_backend': str(WORDS[20]),
+               'sandbox': ['seccomp', 'landlock-fs', 'landlock-net', 'landlock-scope', 'no-new-privs'],
+               'landlock_abi': 6},
 }, indent=2) + '\n')

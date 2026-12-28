@@ -27,6 +27,7 @@ const usage = `usage:
   pg-connect-helper run --authority H[:P] --vpc NS/NAME --policy FILE
         (--key-file FILE | --grant-file FILE) [--endpoint H:P] [--server-name NAME] [--ca-file FILE]
         [--backend 127.0.0.1:5432] [--listen-port 5432] [--http auto|h3|h2] [--require-tls off|on]
+        [--sandbox on|off]
         [--max-connections 64] [--max-pending 16] [--max-connections-per-peer 8]
         [--setup-timeout-ms 10000] [--drain-timeout-ms 10000] [--keepalive-ms 5000]
         [--oauth-issuer URL --oauth-audience AUD --oauth-socket PATH

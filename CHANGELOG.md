@@ -9,7 +9,7 @@ pg-connect has one version number. The SQL package (`pg_connect.control`), the
 compiled module (`pg_connect_version()`) and the helper
 (`pg-connect-helper --version`) all report it, and
 `test/ci/check_versions.py` checks that they agree. The launch word
-(`pgc-supervised-v2`) and the message formats (`PGCC0001`, `PGCS0001`) between the
+(`pgc-supervised-v2`) and the message formats (`PGCC0001`, `PGCS0002`) between the
 extension and the helper are versioned separately.
 
 ## [Unreleased]
@@ -22,6 +22,38 @@ extension and the helper are versioned separately.
   `pg-connect-helper register`.
 - Guides for letting a role that isn't a superuser run the tunnel with
   `GRANT EXECUTE`.
+- `pg_connect_resources()` reports the helper's memory, open files, goroutines,
+  threads and confinement. They come in a new status packet, `PGCS0002`, so install
+  the extension and the helper of one version together.
+- The helper confines itself once it has read its files: no new privileges,
+  Landlock rules for files, TCP ports and abstract sockets, and a seccomp allowlist
+  of 67 system calls on x86_64 (arm64 too), with argument checks on `clone`,
+  `socket`, `mmap`, `mprotect`, `kill`, `tgkill` and `prlimit64`. Where the kernel
+  lacks a layer, the helper runs without it and `pg_connect_resources()` says so.
+  Moving `pg_connect.policy_file` to another directory starts a new helper, which
+  may read the new one.
+  [The helper's limits](docs/security.md) describes each layer for an operator's
+  review. Tested on Linux 6.12 x86_64 with the local test provider.
+- `pg_connect.sandbox` (default `on`) turns the helper's confinement off and on. A
+  change starts a new helper.
+- The helper sets fixed resource ceilings whatever the sandbox setting: a memory
+  limit of 64 MiB plus 2.5 MiB per allowed session, which follows
+  `pg_connect.max_connections` without a restart; at most 2176 descriptors and 512
+  threads; no core files; not dumpable; and an OOM score of 1000, so that the kernel
+  kills the helper before a PostgreSQL process under memory pressure.
+- A soak test (`test/soak/`): a day of light load that changes by phase, with the
+  helper sampled every 5 seconds, checks for growth, and an HTML report. A day on
+  the final code passed 9 of its 10 checks. 1 of 482 bulk copies stalled, in the
+  userspace TCP stack; [the helper's limits](docs/security.md#what-it-costs) has
+  the results. `TestBulkStress` (harness tag) reproduces the stall without a tunnel.
+- A design note on ending the tunnel in front of the servers instead of inside them
+  (`docs/research/edge-mode.md`).
+- A research note comparing Datum Connect with other overlay libraries for
+  applications (`docs/research/app-overlays.md`).
+- A lifecycle test (`test/lifecycle/`) runs a server through restarts, crashes, a
+  frozen host, a standby and its promotion, copies, a point-in-time restore,
+  `pg_upgrade`, and a helper from 0.2.0. Results are in
+  `docs/research/lifecycle.md`.
 - FreeBSD build instructions, and the loopback aliases FreeBSD needs for the
   helper's source addresses. When a source address isn't local, the helper's
   `backend dial failed` log line says how to add it.
@@ -45,6 +77,28 @@ extension and the helper are versioned separately.
 
 ### Fixed
 
+- A worker that couldn't run for more than 3 seconds, such as on a frozen or
+  overloaded host, lost the helper's status until the next new helper:
+  `pg_connect_ready()` stayed false while the tunnel worked. The worker now drops
+  status samples that went stale while it waited, and reads the next one.
+- `pg_upgrade` started the helper in both of its server runs, and each helper
+  joined the network with the device key. Run on a copy, it took the tunnel from the
+  server in service. The worker no longer starts in binary upgrade mode.
+- When the worker rejects the helper's status, such as from a helper of another
+  version, `pg_connect_status()` says why instead of showing `starting` with no
+  detail.
+- When the gateway refuses the device key while a key from `pg_connect_rotate_key()`
+  waits to be applied, `pg_connect_status()` says to run
+  `pg_connect_rotate_key(true)`.
+- The configuration guide says that changing `pg_connect.instance` or
+  `pg_connect.autostart` on a running server can hold its tunnel at once.
+- Each session's TCP buffers in the helper are fixed at 1 MiB each way. gVisor let a
+  send buffer grow to 4 MiB, so memory per session had no fixed bound.
+- `BENCHMARK=1 test/e2e/run.sh` found the helper only where the container image
+  installs it.
+- `test/e2e/addr-assign.sh` exited 0 when a check failed.
+- `test/e2e/oauth.sh` expected OAuth settings on the helper's command line, where
+  they haven't been since the settings moved to descriptor 4.
 - The extension and the helper build on FreeBSD.
 - On FreeBSD, settings messages that queued up before the helper read them
   arrived as one, and the helper refused that reload.

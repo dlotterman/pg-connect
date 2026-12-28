@@ -1,6 +1,6 @@
 // Package status publishes the helper's state to the supervisor on fd 3:
 // a 1-byte 'S' after validation, a 1-byte 'R' when the listener is first
-// bound, and a 232-byte PGCS0001 snapshot every second
+// bound, and a 296-byte PGCS0002 snapshot every second
 // (docs/helper-contract.md section 2). Sends are non-blocking datagrams.
 package status
 
@@ -16,9 +16,9 @@ import (
 )
 
 const (
-	Header    = "PGCS0001"
-	NumWords  = 28
-	PacketLen = 8 + NumWords*8 // 232
+	Header    = "PGCS0002"
+	NumWords  = 36
+	PacketLen = 8 + NumWords*8 // 296
 )
 
 // State is word 2, Transport word 3.
@@ -34,7 +34,7 @@ const (
 	TransportH2   = 2
 )
 
-// Snapshot holds the 28 words by name. Word 27 is reserved and always 0.
+// Snapshot holds the 36 words by name. Words 27 and 35 are reserved and always 0.
 type Snapshot struct {
 	Seq                 uint64 // 0
 	MonotonicMS         uint64 // 1
@@ -62,6 +62,14 @@ type Snapshot struct {
 	PolicyGeneration    uint64 // 24
 	PolicyRules         uint64 // 25
 	SetupLatencyMS      uint64 // 26
+	// The helper's own footprint and confinement (sandbox.Usage).
+	MemoryBytes      uint64 // 28: resident set size
+	MemoryLimitBytes uint64 // 29: the Go runtime's memory limit
+	OpenFiles        uint64 // 30
+	OpenFilesLimit   uint64 // 31: RLIMIT_NOFILE
+	Goroutines       uint64 // 32
+	Threads          uint64 // 33
+	Sandbox          uint64 // 34: sandbox.Report.Word
 }
 
 // Names lists the word names in wire order (word 27 is "reserved").
@@ -72,6 +80,8 @@ var Names = [NumWords]string{
 	"refused_no_policy", "refused_global", "refused_per_peer", "refused_pending", "backend_dial_failures",
 	"bytes_peer_to_backend", "bytes_backend_to_peer", "closed_by_reload", "closed_by_address_change",
 	"policy_generation", "policy_rules", "tunnel_setup_latency_ms", "reserved",
+	"memory_bytes", "memory_limit_bytes", "open_files", "open_files_limit", "goroutines", "threads",
+	"sandbox", "reserved2",
 }
 
 // Words returns the snapshot in wire order.
@@ -83,6 +93,8 @@ func (s Snapshot) Words() [NumWords]uint64 {
 		s.RefusedNoPolicy, s.RefusedGlobal, s.RefusedPerPeer, s.RefusedPending, s.BackendDialFailures,
 		s.BytesToBackend, s.BytesToPeer, s.ClosedByReload, s.ClosedByAddrChange,
 		s.PolicyGeneration, s.PolicyRules, s.SetupLatencyMS, 0,
+		s.MemoryBytes, s.MemoryLimitBytes, s.OpenFiles, s.OpenFilesLimit, s.Goroutines, s.Threads,
+		s.Sandbox, 0,
 	}
 }
 
@@ -109,7 +121,7 @@ func (s *Snapshot) Addr() netip.Addr {
 	return netip.AddrFrom16(b)
 }
 
-// Encode is the wire format: the header, then 28 little-endian u64 words.
+// Encode is the wire format: the header, then 36 little-endian u64 words.
 func Encode(s *Snapshot) [PacketLen]byte {
 	var p [PacketLen]byte
 	copy(p[:8], Header)
@@ -135,6 +147,8 @@ func Decode(p []byte) (Snapshot, error) {
 		RefusedNoPolicy: w[15], RefusedGlobal: w[16], RefusedPerPeer: w[17], RefusedPending: w[18], BackendDialFailures: w[19],
 		BytesToBackend: w[20], BytesToPeer: w[21], ClosedByReload: w[22], ClosedByAddrChange: w[23],
 		PolicyGeneration: w[24], PolicyRules: w[25], SetupLatencyMS: w[26],
+		MemoryBytes: w[28], MemoryLimitBytes: w[29], OpenFiles: w[30], OpenFilesLimit: w[31],
+		Goroutines: w[32], Threads: w[33], Sandbox: w[34],
 	}, nil
 }
 

@@ -54,7 +54,7 @@ and nothing runs as root.
   kernel kills the helper.
 - **The helper** takes its settings from fd 4, so they never appear on a command
   line. It reports on fd 3, a datagram socket. It sends `S` once its
-  settings and files are valid, `R` once it serves its address, and a `PGCS0001`
+  settings and files are valid, `R` once it serves its address, and a `PGCS0002`
   statistics packet every second. The worker sets `pg_connect_ready()` on
   receipt of `R`. It keeps the latest valid sample for `pg_connect_stats()`.
   A sample older than 3 seconds is `stale`.
@@ -158,8 +158,9 @@ and server restarts in the live tests.
 - **A restored copy** of the data holds the device key. `pg_connect.autostart`
   keeps it from starting the tunnel by itself and taking the session from
   production. See [restored copies and failover](configuration.md#restored-copies-and-failover).
-- **The helper runs as the PostgreSQL OS user.** The process boundary is not a
-  privilege sandbox.
+- **The helper runs as the PostgreSQL OS user**, and then confines itself: no new
+  privileges, not dumpable, and Landlock and seccomp where the kernel offers them.
+  See [the helper's limits](security.md).
 - **OAuth tokens** (optional, PostgreSQL 18+) go from the validator module to
   the helper over a Unix socket. Both ends check that the other runs as the same
   user. See [authentication](authentication.md).

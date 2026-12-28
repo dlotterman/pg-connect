@@ -1,6 +1,7 @@
 \echo Use "ALTER EXTENSION pg_connect UPDATE TO '0.3.0'" to load this file. \quit
 
--- 0.3.0 adds registration from SQL. The 0.2.0 functions keep their signatures.
+-- 0.3.0 adds registration from SQL and pg_connect_resources(). The 0.2.0 functions keep
+-- their signatures.
 
 -- Register without leaving SQL (docs/research/sql-admin.md). Neither function talks to
 -- Datum: apply the objects with datumctl or the portal, then pass back the binding.
@@ -136,3 +137,23 @@ COMMENT ON FUNCTION pg_connect_configure_from(jsonb) IS
   'Set the gateway and gVPC from a Ready ConnectNetworkBinding, as datumctl get -o json prints it; returns the device''s address';
 
 REVOKE ALL ON FUNCTION pg_connect_registration(text, text, text, text, text), pg_connect_configure_from(jsonb) FROM PUBLIC;
+
+-- The helper's own footprint and confinement, from the PGCS0002 packet.
+CREATE FUNCTION pg_connect_resources(
+    OUT generation bigint,
+    OUT observed_at timestamptz,
+    OUT stale boolean,
+    OUT memory_bytes bigint,
+    OUT memory_limit_bytes bigint,
+    OUT open_files bigint,
+    OUT open_files_limit bigint,
+    OUT goroutines bigint,
+    OUT threads bigint,
+    OUT sandbox text[],
+    OUT landlock_abi integer
+) RETURNS record
+AS 'MODULE_PATHNAME', 'pg_connect_resources'
+LANGUAGE C VOLATILE PARALLEL SAFE;
+REVOKE ALL ON FUNCTION pg_connect_resources() FROM PUBLIC;
+COMMENT ON FUNCTION pg_connect_resources() IS
+  'The helper''s memory, files, goroutines, threads and confinement from its latest validated sample, one row; NULLs and stale as in pg_connect_stats()';

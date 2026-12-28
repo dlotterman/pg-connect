@@ -34,7 +34,7 @@ container. Its PID 1 process, `reaper.py`, reaps orphans.
 - `fake_helper.c`: simulates the helper. The `--policy` file is its control file: `script=S;R;P:w2=1;loop`, `script.N=` per start, `argv_out`, `hup_out`.
 - `run_tests.py`: runs the tests in parallel, each in its own cluster.
 - `run_matrix.sh`, `run_installcheck.sh`, `Containerfile`, `reaper.py`: orchestration.
-- `gen_vector.py`, `pgcs0001-vector.{hex,json}`: fallback PGCS0001 vector, generated independently of the C code.
+- `gen_vector.py`, `pgcs0002-vector.{hex,json}`: fallback PGCS0002 vector, generated independently of the C code.
 - `wait_event_probe.c`: reads a worker's PGPROC wait event (from pg-iroh).
 
 ## Tests
@@ -42,13 +42,15 @@ container. Its PID 1 process, `reaper.py`, reaps orphans.
 | Test | What it proves |
 | --- | --- |
 | readiness | `S` alone is not ready; `R` is; one forked/entered/ready event; SQL generation equals the logged one |
-| stats_decode | every SQL column vs the words of a packet |
-| golden_vectors | the Go helper's `test/contract/pgcs0001-vector.hex` and the fallback vector decode to the exact words (also cross-checks the `.json` against the hex) |
+| stats_decode | every column of `pg_connect_stats()` and `pg_connect_resources()` vs the words of a packet |
+| golden_vectors | the Go helper's `test/contract/pgcs0002-vector.hex` and the fallback vector decode to the exact words (also cross-checks the `.json` against the hex) |
 | malformed | status validation rules plus length/header/R-without-S/duplicate S, R/packet-before-S: reason logged, readiness and stats cleared, helper keeps running |
 | malformed_sticky | after a rejection later valid packets do not resurrect state |
 | valid_edges | boundary values (64 sessions, every legal state/transport pair, max u64 sequence) are accepted |
 | dead_generations | queued R/stats from an already-dead child never publish (8 cycles) |
 | stale | stats flip to `stale` after 3 s and keep their values |
+| resources | `pg_connect_resources()`: NULL before a sample, words 28-33 up to 2^63 − 1, every sandbox flag in order, Landlock ABI, `stale` after 3 s, an empty list when nothing is on |
+| sandbox_setting | `pg_connect.sandbox = on` sends nothing; `off` reaches the helper as `sandbox=off`; each change starts a new helper |
 | launch_hygiene | exact argv in both GUC variants, empty GUCs omitted, fds are only 0-3, stdin `/dev/null`, fd 3 CLOEXEC, PDEATHSIG 9, only SIGHUP blocked, no ignored/caught signals |
 | sighup / sigint_restart | SIGHUP and `pg_reload_conf()` forwarded without restart; SIGINT: old helper reaped, readiness cleared first, new increasing generation |
 | exit_codes | codes 0-7, signal deaths; code 2 logged at WARNING; no `S` gives `helper_startup_unconfirmed` |

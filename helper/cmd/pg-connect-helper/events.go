@@ -13,6 +13,7 @@ import (
 	"pg-connect/helper/internal/admission"
 	"pg-connect/helper/internal/config"
 	"pg-connect/helper/internal/netstack"
+	"pg-connect/helper/internal/sandbox"
 	"pg-connect/helper/internal/splice"
 	"pg-connect/helper/internal/status"
 )
@@ -104,6 +105,7 @@ func (l *tunnelLoop) reconfigure(cfg *config.Config) {
 		return
 	}
 	l.limiter.SetLimits(limits(cfg))
+	sandbox.SetMemory(cfg.MaxConnections)
 	l.mgr.SetTimeouts(cfg.SetupTimeout, cfg.Keepalive)
 	l.cfg = cfg
 	st := l.mgr.Stats()

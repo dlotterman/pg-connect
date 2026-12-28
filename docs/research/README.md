@@ -25,6 +25,17 @@ These notes record findings from building pg-connect. The
   administrator role and registration from SQL.
 - [FreeBSD and Alpine Linux](platforms.md): a first check on another kernel, C
   library and compiler, with the local test provider, from December 18, 2026.
+- [Lifecycle events](lifecycle.md): restarts, crashes, a frozen host, standbys,
+  copies, a point-in-time restore, `pg_upgrade`, and an older helper, on a real
+  server with the local test provider, from December 19, 2026.
+
+- [Where the tunnel ends](edge-mode.md): why the tunnel ends inside the server,
+  which deployments that doesn't fit, and a sketch of a gateway in front of many
+  servers. A design note; nothing is built.
+- [Application overlays compared](app-overlays.md): how much work Datum Connect,
+  Tailscale, NetBird, Nebula, ZeroTier, iroh, OpenZiti and others put on an
+  application, and why the helper needs a userspace TCP/IP stack. A desk study
+  from December 21, 2026.
 
 The live test scripts that produced these results are in
 [`test/live/`](../../test/live/). They need a Datum project you own.

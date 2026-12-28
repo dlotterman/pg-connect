@@ -224,6 +224,7 @@ To let a monitoring role call the restricted functions, grant it access:
 ```sql
 GRANT EXECUTE ON FUNCTION pg_connect_ready() TO monitoring;
 GRANT EXECUTE ON FUNCTION pg_connect_stats() TO monitoring;
+GRANT EXECUTE ON FUNCTION pg_connect_resources() TO monitoring;
 GRANT EXECUTE ON FUNCTION pg_connect_status() TO monitoring;
 ```
 

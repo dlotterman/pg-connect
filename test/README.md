@@ -77,6 +77,7 @@ account is needed. Build first with `helper/fetch-deps.sh && helper/scripts/buil
 | `e2e/run.sh` | Startup and readiness, psql with `verify-full` and SCRAM through the tunnel, policy and setting changes without a restart, helper restarts, reconnects, shutdown |
 | `e2e/addr-assign.sh` | The provider changes the address mid-session |
 | `e2e/addr-replace.sh` | Two servers with the same key: the first is parked, not flapping |
+| `lifecycle/run.sh` | Lifecycle events: restarts, crashes, a frozen host, a standby and its promotion, copies, a point-in-time restore, `pg_upgrade`, live limits, and an older helper. See [lifecycle/README.md](lifecycle/README.md). |
 | `e2e/oauth.sh` | OAuth login through the tunnel against a fake issuer |
 | `oauth/run.sh` | The OAuth validator module on PostgreSQL 18 and 19 |
 | `helper/scripts/integration.sh` | The helper alone under a status-channel stand-in: launch rules, admission and limits, reload, drain, revocation, exit codes |
@@ -111,6 +112,22 @@ binding. Results appear in `test/e2e/work/e2e.out`.
 
 Timing varies with the host. Compare repeated runs under the same load.
 Only correctness checks and timeouts can fail the suite.
+
+## Soak: a day of scheduled load
+
+`soak/run.sh` runs light pgbench load through the tunnel against the local test
+provider for 24 hours. The load follows an hourly pattern: steady, churn, idle,
+bulk copy, pressure, live reconfiguration, and a provider disruption. It samples the
+helper's memory, descriptors, threads and sessions every 5 seconds and writes a
+report with charts. The report fails if memory grows at rest, a session outlives
+idle, or the helper restarts when no restart was planned.
+
+```sh
+test/soak/run.sh                                   # 24 hours
+SOAK_HOURS=0.5 SOAK_CYCLE_MINUTES=10 test/soak/run.sh   # a 30-minute rehearsal
+```
+
+See [soak/README.md](soak/README.md).
 
 ## Container image
 

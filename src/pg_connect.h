@@ -18,6 +18,7 @@ typedef struct PgcSqlConfig
     uint64 started_boot;        /* pgc_boot() where it ran; 0 if unknown */
     uint32 timeline;            /* this server's timeline */
     bool require_tls;           /* refuse a peer whose session doesn't start with TLS */
+    bool key_pending;           /* pg_connect_rotate_key() made a key that isn't applied yet */
 } PgcSqlConfig;
 
 /*

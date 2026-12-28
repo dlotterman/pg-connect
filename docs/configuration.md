@@ -82,7 +82,7 @@ GRANT EXECUTE ON FUNCTION
     pg_connect_configure(text, text, boolean), pg_connect_configure_from(jsonb),
     pg_connect_allow(cidr, inet), pg_connect_deny(cidr), pg_connect_peers(),
     pg_connect_start(), pg_connect_stop(), pg_connect_rotate_key(boolean),
-    pg_connect_status(), pg_connect_ready(), pg_connect_stats()
+    pg_connect_status(), pg_connect_ready(), pg_connect_stats(), pg_connect_resources()
   TO tunnel_admin;
 GRANT tunnel_admin TO alice;
 ```
@@ -114,8 +114,8 @@ tunnel running without choosing who reaches PostgreSQL, grant it
 `pg_connect_deny()`. A role with the gateway functions can make the server send
 traffic to any host.
 
-For monitoring, `pg_connect_status()`, `pg_connect_ready()` and `pg_connect_stats()`
-are enough.
+For monitoring, `pg_connect_status()`, `pg_connect_ready()`, `pg_connect_stats()`
+and `pg_connect_resources()` are enough.
 
 ### Require TLS
 
@@ -187,6 +187,11 @@ recovery stays on the same timeline, so only a different `instance` holds it. Se
 `instance` where the copy can't inherit it, such as on the server command line
 (`-c pg_connect.instance=...`), not in `postgresql.auto.conf` inside the data
 directory.
+
+The check also runs when you reload the configuration. If you change `instance` or
+`autostart` on a running server so that the server no longer matches what
+`pg_connect_start()` recorded, the tunnel stops at once and is held. To change
+`instance` without an outage, run `pg_connect_start()` right after the reload.
 
 A held tunnel has the state `held` in `pg_connect_status()`, and the server log says
 why. Run `pg_connect_start()` to move the tunnel to this server. Setups in
@@ -364,6 +369,7 @@ to both, and the [file checks](#checks-at-every-helper-start) run later.
 | `setup_timeout_ms` | `10000` | 1-120000 ms; bounds the backend dial and the peer's handshake | Live |
 | `drain_timeout_ms` | `10000` | 1-120000 ms | Live |
 | `keepalive_ms` | `5000` | 1000-120000 ms | Live |
+| `sandbox` | `on` | bool; see [Confine the helper](#confine-the-helper) | New helper |
 | `oauth_issuer` | `''` | `https://...`, no query/fragment/userinfo | New helper |
 | `oauth_audience` | `''` | no whitespace; **required with an issuer** | New helper |
 | `oauth_identity_claim` | `''` (= `email`) | `email` or `sub` | New helper |
@@ -375,6 +381,21 @@ A setup in `postgresql.conf` must set exactly one of `key_file` and `grant_file`
 Time settings accept PostgreSQL units (`3s`). On shutdown, the supervisor sends
 SIGTERM and waits `drain_timeout_ms` + 2 s before SIGKILL. If you lowered `drain_timeout_ms` while the
 helper was running, the supervisor still allows for the highest value it sent.
+
+### Confine the helper
+
+With `sandbox` on, the default, the helper confines itself once it has read its
+files: no new privileges, and Landlock and seccomp where the kernel offers them.
+Turn it off only to find out whether the confinement stops the helper:
+
+```sql
+ALTER SYSTEM SET pg_connect.sandbox = off;
+SELECT pg_reload_conf();
+```
+
+The change starts a new helper. With `sandbox` off, the helper keeps its limits on
+memory, open files and threads. To see what is on, run
+`SELECT sandbox, landlock_abi FROM pg_connect_resources();`.
 
 ### Apply a change
 
@@ -466,6 +487,9 @@ These functions report what the worker and the helper are doing:
   current generation sends a sample, every column except `stale` is NULL. `stale`
   is true when no packet has arrived for more than 3 seconds, and the last values
   stay visible.
+- `pg_connect_resources()` returns one row from the same sample, with the same
+  NULLs and `stale`: the helper's memory, its memory limit, open files and their
+  limit, goroutines, threads, and which [confinement](#confine-the-helper) is on.
 - `pg_connect_status()` returns the mode (`files` or `sql`), the state, and why.
   The states are `ready`, `starting`, `retrying`, `parked`, `refused`, `stopped`,
   `not_installed`, `not_configured`, `held`, `reading`, `no_database`, and
@@ -484,9 +508,12 @@ the settings.
 ```conf
 shared_preload_libraries = 'pg_connect'
 include '/etc/postgresql/pg-connect.conf'   # key_file, authority, vpc from register
-pg_connect.policy_file = '/etc/postgresql/pg-connect.policy'
+pg_connect.policy_file = '/etc/pg-connect/policy'   # a directory of its own: see below
 client_connection_check_interval = 1000
 ```
+
+Keep the policy file in a directory of its own. The sandboxed helper can read
+every file in that directory ([the helper's limits](security.md#what-it-may-do)).
 
 At server start, the library checks that `authority`, `vpc`, `policy_file`, and
 exactly one of `key_file` and `grant_file` are set. A missing or invalid setting stops
@@ -601,5 +628,5 @@ datum  alice@example.com  alice
   and `NO_PROXY` from its environment, which pg_connect doesn't set. `oauth_ca_file` replaces
   the system roots for that TLS (test or private issuers).
 - Only RS256 and ES256 JWTs are accepted. `email` identities with `email_verified: false` are refused.
-- Not available: OAuth counters in `pg_connect_stats()` (the `PGCS0001` packet is unchanged); the helper logs
+- Not available: OAuth counters in `pg_connect_stats()` (the status packet has none); the helper logs
   counters every 5 minutes. See the contract, section 7.

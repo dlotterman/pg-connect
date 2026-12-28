@@ -124,6 +124,8 @@ cliname() { echo "$PFX-cli-$1"; }
 psql_srv() { podman exec "$(pgname "$1")" psql -X -qAt -U postgres -c "$2"; }   # local socket, as superuser
 pstat() { psql_srv "$1" "select $2 from pg_connect_stats()"; }
 ready() { [ "$(psql_srv "$1" 'select pg_connect_ready()' 2>/dev/null)" = t ]; }
+wait_resources() { # name -> rc 0 once pg_connect_resources() has a sample (the helper reports every few seconds)
+  for i in $(seq 50); do [ "$(psql_srv "$1" 'select sandbox is not null from pg_connect_resources()' 2>/dev/null)" = t ] && return 0; sleep 0.2; done; return 1; }
 wait_pg() { for i in $(seq 120); do podman exec "$(pgname "$1")" pg_isready -q -U postgres 2>/dev/null && return 0; sleep 0.5; done; return 1; }
 wait_ready() { # name [timeout_s] -> seconds on stdout; rc 1 on timeout
   local t0; t0=$(now)

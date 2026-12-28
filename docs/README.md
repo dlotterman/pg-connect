@@ -13,6 +13,7 @@
 
 - [Configuration](configuration.md): the SQL functions, the `register` command, every `pg_connect.*` setting, the setup in `postgresql.conf`, and recovery when the helper or a peer goes away.
 - [Authentication](authentication.md): `pg_hba.conf` rules for each peer with SCRAM, and Datum identity login over OAuth (lab only).
+- [The helper's limits](security.md): what the helper may do, what it costs, and how it fails, for an operator's review.
 - [Operations](operations.md): readiness, statistics, logs, exit codes, peer changes, key rotation, revocation, and known Connect behavior.
 
 ## Understand and contribute

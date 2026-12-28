@@ -233,6 +233,11 @@ with the SQL functions. Under a new name, print the objects for the new key with
 and apply them. Once the new binding is ready, run `pg_connect_rotate_key(true)` and
 `pg_connect_configure_from()` with the new binding in one transaction.
 
+Between steps 2 and 4, the gateway refuses the current key, so a helper that
+reconnects exits with code 3 (`credential_revoked`) and the worker retries every 30
+seconds. While a new key waits, `pg_connect_status()` says to run
+`pg_connect_rotate_key(true)`.
+
 To roll back before step 4, keep the current key: remove the new device with
 `unregister`. If you already removed the old device in step 2, register the
 current key again with `register --public-key` and the key from

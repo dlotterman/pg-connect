@@ -16,7 +16,7 @@
  *
  * Actions (separated by ';'):
  *   S | R                    send the 1-byte datagram
- *   P[:k=v,...]              send a stats packet; keys: wN=VALUE (N 0..27),
+ *   P[:k=v,...]              send a stats packet; keys: wN=VALUE (N 0..35),
  *                            t=+-MS (time offset from now), len=N, hdr=8CHARS
  *   golden                   send the golden vector, time word patched to now
  *   empty                    send a 0-byte datagram
@@ -40,7 +40,8 @@
 #include <unistd.h>
 #include <dirent.h>
 
-#define NWORDS 28
+#define NWORDS 36
+#define PACKET_LEN (8 + NWORDS * 8)
 static volatile sig_atomic_t got_term;
 static int ignore_term, deaf;
 static char config[65536];      /* the last message from fd 4 */
@@ -78,6 +79,8 @@ static void default_words(uint64_t w[NWORDS])
     for (i = 5; i <= 9; i++) w[i] = 10 + i - 5;     /* 10..14 */
     w[10] = 1; w[11] = 0x20010db800000001ULL; w[12] = 2; w[13] = 3;
     for (i = 14; i <= 26; i++) w[i] = i;
+    for (i = 28; i <= 33; i++) w[i] = i;           /* memory, files, goroutines, threads */
+    w[34] = 0x053F;                                 /* every sandbox flag, Landlock ABI 5 */
 }
 
 static void encode(unsigned char *out, const char *hdr, const uint64_t w[NWORDS])
@@ -94,8 +97,8 @@ static void send_packet(const char *args)
 {
     uint64_t w[NWORDS];
     unsigned char buf[4096];
-    char hdr[9] = "PGCS0001";
-    size_t len = 232;
+    char hdr[9] = "PGCS0002";
+    size_t len = PACKET_LEN;
     long toff = 0;
     char copy[512], *tok, *save = NULL;
 
@@ -150,7 +153,7 @@ static void send_golden(const char *path)
     if (!fgets(line, sizeof(line), f)) _exit(2);
     fclose(f);
     n = unhex(line, buf, sizeof(buf));
-    if (n != 232) _exit(2);
+    if (n != PACKET_LEN) _exit(2);
     for (j = 0; j < 8; j++) buf[8 + 8 + j] = (unsigned char) (t >> (8 * j));  /* word 1 */
     sendb(buf, n);
 }
@@ -316,7 +319,7 @@ static int known_setting(const char *name)
 {
     static const char *names[] = { "authority", "endpoint", "server-name", "vpc", "ca-file", "key-file", "grant-file",
         "policy", "backend", "listen-port", "http", "max-connections", "max-pending",
-        "max-connections-per-peer", "setup-timeout-ms", "drain-timeout-ms", "keepalive-ms", "oauth-issuer", "oauth-audience", "oauth-identity-claim", "oauth-ca-file", "oauth-socket", "key", "policy-text", "require-tls", NULL };
+        "max-connections-per-peer", "setup-timeout-ms", "drain-timeout-ms", "keepalive-ms", "oauth-issuer", "oauth-audience", "oauth-identity-claim", "oauth-ca-file", "oauth-socket", "key", "policy-text", "require-tls", "sandbox", NULL };
     int i;
     for (i = 0; names[i]; i++) if (!strcmp(names[i], name)) return 1;
     return 0;

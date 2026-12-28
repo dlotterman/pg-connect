@@ -3,7 +3,7 @@
 The PostgreSQL [worker](../src/pg_connect.c) starts and supervises the
 [Go helper](../helper/cmd/pg-connect-helper/serve.go). Both sides must agree
 on the launch word `pgc-supervised-v2`, the configuration message `PGCC0001`, the
-exit codes, and the status packet `PGCS0001`. These identifiers are independent of the package version.
+exit codes, and the status packet `PGCS0002`. These identifiers are independent of the package version.
 
 For a startup failure, check [launch](#1-launch) and [exit codes](#4-exit-codes).
 For a running helper, distinguish the one-time readiness message from the
@@ -40,6 +40,12 @@ the `postgres` executable, where `make install` puts it.
 - Any other argument, or an unknown, missing, or invalid setting: exit 2.
 - fd 3 must be a `SOCK_DGRAM` socket and fd 4 a `SOCK_SEQPACKET` socket. The helper
   sets `FD_CLOEXEC` on both.
+- First the helper sets its resource ceilings: no core files, not dumpable, an OOM
+  score of 1000, at most 2176 descriptors and 512 threads, and a memory limit of
+  64 MiB plus 2.5 MiB per `max-connections`. Then it reads its files. With `sandbox`
+  on, it then confines itself (no new privileges, Landlock, seccomp) before it sends
+  `S`. If confinement fails, it exits with code 1. A kernel without Landlock or
+  seccomp isn't a failure: `pg_connect_resources()` shows what is on.
 
 ### Configuration channel (fd 4)
 
@@ -97,6 +103,7 @@ descriptor numbers is on the command line, where other users can read it.
 | `oauth-ca-file` | `pg_connect.oauth_ca_file` | `''` | | Optional; omitted if empty |
 | `oauth-socket` | `pg_connect.oauth_socket` | `$PGDATA/pg_connect_oauth.sock` | | Passed (resolved) whenever the issuer is set |
 | `keepalive-ms` | `pg_connect.keepalive_ms` | 5000 | Yes | TCP keepalive on tunnel and backend sockets; 1000..120000 (kernel resolution is 1 s) |
+| `sandbox` | `pg_connect.sandbox` | `on` | | `on` \| `off`. Confine the helper; see [the helper's limits](security.md). The worker sends it only when it is `off` |
 | `require-tls` | (SQL setup) | `off` | Yes | `on` \| `off`. With `on`, refuse a peer whose session doesn't start TLS; see [The TLS check](#the-tls-check). The worker sends it only for a SQL setup |
 
 Timers apply to sessions that start after the change. Lowering a limit ends no
@@ -124,7 +131,7 @@ first, within `setup-timeout-ms`, before it relays anything:
 
 Every byte the helper reads is passed on or answered, so the relay starts at the
 next byte. A refusal is logged as `refused: ...`, at most one line a second. It isn't
-counted in `PGCS0001`.
+counted in `PGCS0002`.
 
 What the check does and doesn't do:
 
@@ -172,10 +179,11 @@ datagram on `EAGAIN`).
 | --- | --- |
 | `S` (1 byte) | Once, after validating the configuration and before starting the tunnel |
 | `R` (1 byte) | Once, the first time the listener is bound on an assigned address, after a stats packet that shows it |
-| `PGCS0001` stats (232 bytes) | At publisher startup after `S`, once per second, when the tunnel state or address changes, and at shutdown |
+| `PGCS0002` stats (296 bytes) | At publisher startup after `S`, once per second, when the tunnel state or address changes, and at shutdown |
 
-**Stats packet:** the 8-byte ASCII header `PGCS0001`, then 28 little-endian
+**Stats packet:** the 8-byte ASCII header `PGCS0002`, then 36 little-endian
 `u64` words. The C side parses byte by byte; never cast the wire to a struct.
+Words 0 to 27 are those of `PGCS0001`, the 232-byte packet of earlier versions.
 
 | Word | Meaning |
 | --- | --- |
@@ -203,20 +211,37 @@ datagram on `EAGAIN`).
 | 25 | policy rule count |
 | 26 | last tunnel setup latency in ms (0 if never up) |
 | 27 | reserved, must be 0 |
+| 28 | helper resident memory in bytes |
+| 29 | the Go runtime's memory limit in bytes |
+| 30 | open file descriptors |
+| 31 | file descriptor limit (`RLIMIT_NOFILE`) |
+| 32 | goroutines |
+| 33 | OS threads |
+| 34 | sandbox: bit 0 no new privileges, bit 1 not dumpable, bit 2 Landlock files, bit 3 Landlock network, bit 4 Landlock scopes, bit 5 seccomp; bits 8 to 15 the Landlock ABI, 0 without Landlock; other bits 0 |
+| 35 | reserved, must be 0 |
 
 **Supervisor validation** (reject the packet, log `status_unavailable`, close
 the channel). The packet must satisfy all of:
 
-- length is 232 and the header matches;
+- length is 296 and the header matches;
 - the sequence is greater than the last one;
-- the monotonic time is not earlier than the last, not in the future, and not
-  older than 3 s;
+- the monotonic time is not earlier than the last and not in the future;
 - `state ≤ 4` and `transport ≤ 2`;
 - `transport = 0` iff `state ∈ {0, 3, 4}`;
 - `bound ≤ 1`, and `bound = 0` ⇒ the address words are 0;
 - `bound = 1` ⇒ the address words are not both 0;
 - `open ≤` the highest `max_connections` sent to this helper;
-- word 27 = 0.
+- words 28 to 33 are at most 2^63 − 1 (`resource_out_of_range`);
+- word 34 has no bit outside `0xFF3F` (`sandbox_out_of_range`);
+- words 27 and 35 are 0 (`reserved_word_nonzero`).
+
+A packet that passes these checks but is more than 3 s old was queued while the
+supervisor couldn't run, such as when it was stopped or the host was frozen. The
+supervisor drops it, keeps the channel open, and logs `status_dropped` once and
+then `status_resumed dropped=N` at the next fresh packet.
+
+After a rejection, `pg_connect_status()` says why in `detail`, and the state stays
+`starting` until a new helper starts: the helper may still be serving the tunnel.
 
 Only `S` and `R` from the current generation count. These are protocol errors
 that close the channel: a second `S`, a second `R`, `R` before `S`, or a
@@ -333,11 +358,15 @@ cluster starts the worker when the library is preloaded and
 - `pg_connect_stats()` returns one row. The
   [SQL install script](../sql/pg_connect--0.3.0.sql) defines the column order
   and types. Unsigned counters use `numeric` and `sessions_open` uses `bigint`.
+- `pg_connect_resources()` returns one row from the same sample: words 28 to 33 as
+  `bigint`, `sandbox` as a `text[]` of what is on, in the order `seccomp`,
+  `landlock-fs`, `landlock-net`, `landlock-scope`, `no-new-privs`, `not-dumpable`
+  (empty when nothing is), and `landlock_abi` as an `integer`.
 - `pg_connect_status()` returns the mode (`files` or `sql`), what the worker is
   doing, and why.
 
-Before the first valid sample of a generation, every field except
-`stale = true` is NULL. After three seconds without a fresh sample, `stale`
+Before the first valid sample of a generation, every field of `pg_connect_stats()`
+and `pg_connect_resources()` except `stale = true` is NULL. After three seconds without a fresh sample, `stale`
 becomes true and the last values remain visible. Counters reset with each
 generation. The install script revokes public access to every function but `pg_connect_version()`.
 
@@ -414,7 +443,8 @@ only want Datum login.
 
 ### 7.2 Socket
 
-- The helper binds the socket before it sends `S` and removes it on exit. A stale
+- The helper binds the socket before it sends `S` and removes it on exit, except
+  under the sandbox, where Landlock forbids removing files. A stale
   socket file (nobody listening, owned by us) is replaced; a live one, a
   non-socket file or a socket of another user makes the start fail (exit 1).
 - Created with mode `0600` (umask at bind, then `chmod`).
@@ -527,6 +557,6 @@ stops the server from starting (when `pg_connect.enabled`).
 
 ### 7.8 Counters
 
-OAuth counters stay out of `PGCS0001`. Word 27 remains reserved and zero.
+OAuth counters stay out of `PGCS0002`. Words 27 and 35 remain reserved and zero.
 The helper logs cumulative counts every five minutes if they changed and
 again on exit.

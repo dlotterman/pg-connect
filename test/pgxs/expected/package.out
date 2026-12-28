@@ -70,6 +70,33 @@ SELECT stale, generation IS NULL AS generation_null, observed_at IS NULL AS obse
  t     | t               | t             | t          | t              | t            | t         | t
 (1 row)
 
+-- Resources shape, and the same NULLs.
+SELECT n, a AS column_and_type
+  FROM unnest(string_to_array(pg_get_function_arguments('pg_connect_resources'::regproc), ', ')) WITH ORDINALITY t(a, n)
+  ORDER BY n;
+ n  |             column_and_type              
+----+------------------------------------------
+  1 | OUT generation bigint
+  2 | OUT observed_at timestamp with time zone
+  3 | OUT stale boolean
+  4 | OUT memory_bytes bigint
+  5 | OUT memory_limit_bytes bigint
+  6 | OUT open_files bigint
+  7 | OUT open_files_limit bigint
+  8 | OUT goroutines bigint
+  9 | OUT threads bigint
+ 10 | OUT sandbox text[]
+ 11 | OUT landlock_abi integer
+(11 rows)
+
+SELECT stale, generation IS NULL AS generation_null, memory_bytes IS NULL AS memory_null,
+       sandbox IS NULL AS sandbox_null, landlock_abi IS NULL AS abi_null
+  FROM pg_connect_resources();
+ stale | generation_null | memory_null | sandbox_null | abi_null 
+-------+-----------------+-------------+--------------+----------
+ t     | t               | t           | t            | t
+(1 row)
+
 -- Every function but pg_connect_version() is revoked from PUBLIC.
 SELECT proname, EXISTS (SELECT 1 FROM aclexplode(proacl) a WHERE a.grantee = 0) AS public_grant
   FROM pg_proc WHERE proname LIKE 'pg\_connect\_%' AND proname <> 'pg_connect_version' ORDER BY 1;
@@ -83,12 +110,13 @@ SELECT proname, EXISTS (SELECT 1 FROM aclexplode(proacl) a WHERE a.grantee = 0) 
  pg_connect_public_key     | f
  pg_connect_ready          | f
  pg_connect_registration   | f
+ pg_connect_resources      | f
  pg_connect_rotate_key     | f
  pg_connect_start          | f
  pg_connect_stats          | f
  pg_connect_status         | f
  pg_connect_stop           | f
-(13 rows)
+(14 rows)
 
 CREATE ROLE pgc_regress_nobody;
 SET ROLE pgc_regress_nobody;
@@ -128,12 +156,14 @@ DROP EXTENSION pg_connect;
 CREATE EXTENSION pg_connect VERSION '0.2.0';
 ALTER EXTENSION pg_connect UPDATE;
 SELECT p::regprocedure AS function, has_function_privilege('public', p, 'EXECUTE') AS public_grant
-  FROM unnest(ARRAY['pg_connect_registration(text, text, text, text, text)', 'pg_connect_configure_from(jsonb)']) AS p
+  FROM unnest(ARRAY['pg_connect_registration(text, text, text, text, text)', 'pg_connect_configure_from(jsonb)',
+                     'pg_connect_resources()']) AS p
   ORDER BY p;
                      function                      | public_grant 
 ---------------------------------------------------+--------------
  pg_connect_configure_from(jsonb)                  | f
  pg_connect_registration(text,text,text,text,text) | f
-(2 rows)
+ pg_connect_resources()                            | f
+(3 rows)
 
 DROP EXTENSION pg_connect;

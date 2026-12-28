@@ -13,6 +13,13 @@ SELECT stale, generation IS NULL AS generation_null, observed_at IS NULL AS obse
        transport IS NULL AS transport_null, address IS NULL AS address_null, sessions_open IS NULL AS open_null,
        setup_latency_ms IS NULL AS latency_null
   FROM pg_connect_stats();
+-- Resources shape, and the same NULLs.
+SELECT n, a AS column_and_type
+  FROM unnest(string_to_array(pg_get_function_arguments('pg_connect_resources'::regproc), ', ')) WITH ORDINALITY t(a, n)
+  ORDER BY n;
+SELECT stale, generation IS NULL AS generation_null, memory_bytes IS NULL AS memory_null,
+       sandbox IS NULL AS sandbox_null, landlock_abi IS NULL AS abi_null
+  FROM pg_connect_resources();
 -- Every function but pg_connect_version() is revoked from PUBLIC.
 SELECT proname, EXISTS (SELECT 1 FROM aclexplode(proacl) a WHERE a.grantee = 0) AS public_grant
   FROM pg_proc WHERE proname LIKE 'pg\_connect\_%' AND proname <> 'pg_connect_version' ORDER BY 1;
@@ -44,6 +51,7 @@ DROP EXTENSION pg_connect;
 CREATE EXTENSION pg_connect VERSION '0.2.0';
 ALTER EXTENSION pg_connect UPDATE;
 SELECT p::regprocedure AS function, has_function_privilege('public', p, 'EXECUTE') AS public_grant
-  FROM unnest(ARRAY['pg_connect_registration(text, text, text, text, text)', 'pg_connect_configure_from(jsonb)']) AS p
+  FROM unnest(ARRAY['pg_connect_registration(text, text, text, text, text)', 'pg_connect_configure_from(jsonb)',
+                     'pg_connect_resources()']) AS p
   ORDER BY p;
 DROP EXTENSION pg_connect;
