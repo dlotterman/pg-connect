@@ -16,9 +16,9 @@ go build -trimpath -o bin/pg-connect-helper ./cmd/pg-connect-helper
 go build -trimpath -tags testhooks -o bin/pg-connect-helper-testhooks ./cmd/pg-connect-helper
 go build -modfile=go.harness.mod -trimpath -tags harness -o bin/pgc-harness ./test/harness
 go build -trimpath -tags testhooks -o bin/oauthfake ./test/oauthfake
-if go tool nm bin/pg-connect-helper | grep -E "fakeissuer|oauthfake|masquetest|dck1\.Verify|DialContextTCPFrom|installTestHooks.func|TESTHOOK" ; then
+if go tool nm bin/pg-connect-helper | grep -E "fakeissuer|oauthfake|masquetest|helper/internal/dck1|DialContextTCPFrom|installTestHooks.func|TESTHOOK" ; then
   echo "test-only code linked into bin/pg-connect-helper" >&2; exit 1
 fi
-echo "production binary: no masquetest / dck1.Verify / harness dial / testhook symbols"
+echo "production binary: no masquetest / internal dck1 / harness dial / testhook symbols"
 '
 ls -l bin

@@ -1,6 +1,8 @@
 #!/bin/bash
 # Live evaluation against Datum Connect's self-serve MASQUE path (key-based; no grants, no overrides).
 #   A  control plane: Connector + ConnectGateway + ConnectNetworkBinding for a server and a client, status read
+#   T  tokens: does the gateway accept a Connector key token twice? (pgc-harness tokenreuse with db1's key,
+#      before db1's server starts; a session on that key would replace the server's)
 #   C  server: PostgreSQL + pg_connect supervising pg-connect-helper, configured from the binding status
 #      (pg_connect.key_file / authority / vpc; system CA roots, no SNI or CA override)
 #   D  client: `connectd tunnel` with its own key + psql verify-full + SCRAM through the tunnel
@@ -14,7 +16,7 @@
 #   S  no secrets (keys, tokens) in any log
 # Objects are named pgc-live-<name> with label app=pgc-live. KEEP=1 keeps the Connectors/bindings;
 # the gateway $GATEWAY (pgc-live) is created if missing and is never deleted by this script.
-# Env: STAGES (default ACDEFRGQS)  KEEP  PROJECT  GATEWAY  DATUMCTL  REGWRAP (a command that runs
+# Env: STAGES (default ATCDEFRGQS)  KEEP  PROJECT  GATEWAY  DATUMCTL  REGWRAP (a command that runs
 #   pg-connect-helper register with the network settings the Datum API needs; empty: none).
 #   HTTP_PROXY is NOT used in containers.
 # Prereqs: helper/scripts/build.sh; image localhost/pgc-sup-pg18:oauth; connectd built into
@@ -25,7 +27,7 @@
 set -euo pipefail
 . "$(dirname "$0")/lib.sh"
 exec > >(tee "$W/live.out") 2>&1
-STAGES=${STAGES:-ACDEFRGQS}
+STAGES=${STAGES:-ATCDEFRGQS}
 on() { [[ $STAGES == *$1* ]]; }
 trap 'down_all; [ "${KEEP:-0}" = 1 ] || cleanup_objs' EXIT
 cleanup_objs() { for n in db1 cli1 db2; do rm_binding $n >/dev/null 2>&1 || true; rm_connector $n >/dev/null 2>&1 || true; done; }
@@ -45,6 +47,18 @@ if on A; then
   done
 fi
 
+if on T; then
+  echo; echo "== T. tokens: a Connector key token sent twice (db1's key, before its server starts)"
+  load_binding db1
+  rc=0
+  out=$(podman run --rm --http-proxy=false --entrypoint /bin-h/pgc-harness -v "$SYSCA:/etc/ssl/certs/ca-certificates.crt:ro" \
+    -v "$ROOT/helper/bin:/bin-h:ro" -v "$SEC:/sec:ro" "$IMG" \
+    tokenreuse --authority "$B_AUTH" --vpc "$B_VPC" --key-file /sec/db1.key --http h2 2>&1) || rc=$?
+  echo "$out" | sed 's/^/  /'
+  check "a new token is admitted, before and after the repeat" '[ $rc = 0 ]'
+  check "the probe printed no token" '! grep -q "dck1\." <<<"$out"'
+  echo "  INFO $(grep '^verdict' <<<"$out" || echo 'verdict: none')"
+fi
 if on C; then
   echo; echo "== C. server: PostgreSQL + pg_connect + pg-connect-helper (own key; authority/vpc from the binding)"
   t0=$(now); pg_up db1 db1 $SIP; echo "  setup + first ready: $(since "$t0") s"
@@ -55,6 +69,15 @@ if on C; then
   check "server helper confined (seccomp, landlock-fs, no-new-privs)" \
     '[ "$(psql_srv db1 "select sandbox @> array['"'"'seccomp'"'"','"'"'landlock-fs'"'"','"'"'no-new-privs'"'"'] from pg_connect_resources()")" = t ]'
   echo "  resources: $(psql_srv db1 "select format('sandbox=%s landlock_abi=%s memory=%s/%s MiB files=%s/%s threads=%s', sandbox, landlock_abi, memory_bytes>>20, memory_limit_bytes>>20, open_files, open_files_limit, threads) from pg_connect_resources()")"
+  # Connect's own view of the device: the binding's Connected condition and session.
+  t0=$(now); st=
+  while [ "$(since "$t0" | cut -d. -f1)" -lt "${STATUS_WAIT:-60}" ]; do
+    st=$(reg status --name $PFX-db1 2>&1) && grep -q '^gateway: *connected over' <<<"$st" && break; sleep 5
+  done
+  sed 's/^/  status: /' <<<"$st"
+  # Informational: on 2026-12-24 the service said NoSession for 5 min with the tunnel up.
+  echo "  INFO the gateway counts the server as connected: $(grep -q '^gateway: *connected over h[23]' <<<"$st" && echo yes || echo no)"
+  check "pg-connect-helper status: the address the server uses" 'grep -q "^address: *$SADDR\$" <<<"$st"'
 fi
 
 if on D; then

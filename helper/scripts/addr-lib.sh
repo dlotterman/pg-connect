@@ -62,7 +62,7 @@ harness_start() { # extra harness args (e.g. --prefix)
     --bridge 6432=fd20:0:ff:a::1 "$@" >/dev/null
   for i in $(seq 100); do [ -s "$R/info" ] && break; sleep 0.1; done
   [ -s "$R/info" ] || { podman logs $HARNESS >&2; return 1; }
-  AUTH=$(sed -n 's/^authority=//p' "$R/info"); VPC=$(sed -n 's/^vpc=//p' "$R/info"); HADDR=$(sed -n 's/^helper_addr=//p' "$R/info")
+  AUTH=$(sed -n 's/^authority=//p' "$R/info"); ENDP=$(sed -n 's/^endpoint=//p' "$R/info"); VPC=$(sed -n 's/^vpc=//p' "$R/info"); HADDR=$(sed -n 's/^helper_addr=//p' "$R/info")
   chmod 600 "$R/grant.json"
 }
 ctl() { podman exec $HARNESS /bin-h/$HARNESS_BIN ctl "$@"; }
@@ -75,7 +75,7 @@ sup_start() {
   podman rm -f -v $name >/dev/null 2>&1 || true
   podman run -d --name $name --network container:$PG -v "$BIN:/bin-h:ro" -v "$R:/work" $GOIMG \
     /bin-h/pgc-harness sup -- /bin-h/$HBIN pgc-supervised-v2 \
-    --authority "$AUTH" --vpc "$VPC" --ca-file /work/provider-ca.pem --policy /work/policy.txt "${HF[@]}" "$@" >/dev/null
+    --authority "$AUTH" --endpoint "$ENDP" --vpc "$VPC" --ca-file /work/provider-ca.pem --policy /work/policy.txt "${HF[@]}" "$@" >/dev/null
 }
 suplog() { podman logs -t ${1:-$SUP} 2>&1; }        # every line prefixed with an RFC3339 timestamp
 wait_log() { local c=$1 pat=$2 n=$(( ${3:-20} * 5 )); for i in $(seq $n); do podman logs $c 2>&1 | grep -q -- "$pat" && return 0; sleep 0.2; done; return 1; }

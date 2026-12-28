@@ -1,6 +1,6 @@
 //go:build harness
 
-// pgc-harness: TEST-ONLY (build tag harness; never part of pg-connect-helper). Runs masquetest (patched with Inject/CheckToken),
+// pgc-harness: TEST-ONLY (build tag harness; never part of pg-connect-helper). Runs masquetest (patched with CheckToken and CAPEM),
 // puts a second gVisor netstack (the "remote clients") behind the provider's
 // Handler + Inject, and bridges local TCP ports into that stack:
 //
@@ -18,6 +18,7 @@ import (
 	"bufio"
 	"context"
 	"crypto/ed25519"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -26,6 +27,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"net/http"
 	"net/netip"
 	"os"
 	"os/signal"
@@ -87,6 +89,9 @@ func main() {
 	if len(os.Args) > 1 && os.Args[1] == "sup" {
 		os.Exit(supMain(os.Args[2:]))
 	}
+	if len(os.Args) > 1 && os.Args[1] == "tokenreuse" {
+		os.Exit(tokenReuse(os.Args[2:]))
+	}
 	if len(os.Args) > 1 && os.Args[1] == "ctl" {
 		os.Exit(ctl(os.Args[2:]))
 	}
@@ -112,6 +117,15 @@ type harness struct {
 	allowKey atomic.Pointer[ed25519.PublicKey]
 	authHost string
 	checks   atomic.Int64
+
+	// spend: when on, each dck1 token opens one session, as a gateway does
+	// since it records the key tokens it accepts; a repeat gets 503,
+	// token_in_use and Retry-After.
+	spendOn    atomic.Bool
+	spendAfter atomic.Int64 // Retry-After seconds
+	spentMu    sync.Mutex
+	spent      map[[sha256.Size]byte]time.Time // token digest -> forget after
+	reused     atomic.Int64                    // repeats refused
 }
 
 func (h *harness) helperAddr() netip.Addr { return h.prefix.Load().Addr().Next() }
@@ -131,6 +145,8 @@ func serve() int {
 		target    = flag.Int("target-port", 5432, "port on the helper address the bridges dial")
 		ctlAddr   = flag.String("ctl", "127.0.0.1:7000", "control listener")
 		routeDly  = flag.Duration("route-delay", 0, "delay route advertisement")
+		contracts = flag.String("contract-versions", "", "comma list of contract versions the provider accepts (default masquetest's)")
+		spendTok  = flag.Bool("spend-tokens", false, "accept each dck1 token once; refuse a repeat with 503 token_in_use, as a gateway does")
 	)
 	flag.Parse()
 	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
@@ -154,7 +170,16 @@ func serve() int {
 		pk := ed25519.PublicKey(b)
 		h.allowKey.Store(&pk)
 	}
+	if *contracts != "" {
+		opts.ContractVersions = strings.Split(*contracts, ",")
+	}
 	opts.CheckToken = h.checkToken
+	opts.Spend = h.spend
+	h.spendOn.Store(*spendTok)
+	h.spendAfter.Store(1)
+	// A gateway host, not an address, as a Connector key needs: the helper
+	// dials the endpoint below and verifies the certificate as localhost.
+	opts.Host = "localhost"
 	tb := &tbShim{}
 	defer tb.runCleanups()
 	h.prov = masquetest.New(tb, opts)
@@ -194,8 +219,8 @@ func serve() int {
 		h.writeGrant(h.prov.Token())
 	}
 	if *infoOut != "" {
-		must(os.WriteFile(*infoOut, []byte(fmt.Sprintf("authority=%s\nvpc=%s\nprefix=%s\nhelper_addr=%s\n",
-			h.prov.Authority(), h.vpc, prefix, h.helperAddr())), 0o644))
+		must(os.WriteFile(*infoOut, []byte(fmt.Sprintf("authority=%s\nendpoint=%s\nvpc=%s\nprefix=%s\nhelper_addr=%s\n",
+			h.prov.Authority(), h.prov.Config().Endpoint, h.vpc, prefix, h.helperAddr())), 0o644))
 	}
 
 	for p, a := range ports {
@@ -256,6 +281,39 @@ func (h *harness) checkToken(token, vpc, authority string) bool {
 	return token == h.prov.Token()
 }
 
+// spend records a dck1 token the provider is about to admit. With spending
+// on, a token seen before is refused as the gateway refuses it: 503 with
+// reason token_in_use and a Retry-After, before the live session is touched.
+// Bearer grants are not key tokens and are never spent.
+func (h *harness) spend(token string) (int, http.Header) {
+	if !h.spendOn.Load() || !strings.HasPrefix(token, "dck1.") {
+		return 0, nil
+	}
+	d := sha256.Sum256([]byte(token))
+	now := time.Now()
+	h.spentMu.Lock()
+	defer h.spentMu.Unlock()
+	for k, until := range h.spent {
+		if now.After(until) {
+			delete(h.spent, k)
+		}
+	}
+	if _, ok := h.spent[d]; ok {
+		h.reused.Add(1)
+		h.log.Warn("dck1 token already used: 503 token_in_use")
+		return http.StatusServiceUnavailable, http.Header{
+			"Retry-After":  {strconv.FormatInt(h.spendAfter.Load(), 10)},
+			"Proxy-Status": {`galactic-connectip; error=destination_unavailable; details="authority: token_in_use"`},
+		}
+	}
+	if h.spent == nil {
+		h.spent = map[[sha256.Size]byte]time.Time{}
+	}
+	// A token can't be valid past exp + 60 s, and exp - iat is at most 300 s.
+	h.spent[d] = now.Add(6 * time.Minute)
+	return 0, nil
+}
+
 // handler: a packet the helper client sent into the provider goes into the
 // peer netstack. Replies come back asynchronously via Inject.
 func (h *harness) handler(pkt []byte) [][]byte {
@@ -281,7 +339,7 @@ func (h *harness) peerToProvider(dev interface {
 			continue
 		}
 		pkt := append([]byte(nil), bufs[0][:sizes[0]]...)
-		if err := h.prov.Inject(pkt); err != nil {
+		if err := h.prov.SendPacket(pkt); err != nil {
 			dropped++ // no session: TCP retransmits later
 			if dropped == 1 || dropped%1000 == 0 {
 				h.log.Debug("inject dropped (no session)", "total", dropped)
@@ -349,7 +407,7 @@ func (h *harness) exec(f []string) string {
 		return "ERR empty"
 	}
 	switch f[0] {
-	case "allow-key", "refuse-h3", "assign":
+	case "allow-key", "refuse-h3", "assign", "end-session-reason", "refuse", "spend-tokens":
 		if len(f) < 2 {
 			return "ERR usage: " + f[0] + " <argument>"
 		}
@@ -358,6 +416,30 @@ func (h *harness) exec(f []string) string {
 	case "end-session":
 		h.prov.EndSession()
 		return "OK"
+	case "end-session-reason": // end-session-reason N: SESSION_END with reason N (1 replaced, 2 credential, 3 newer session)
+		n, err := strconv.ParseUint(f[1], 10, 64)
+		if err != nil {
+			return "ERR bad reason"
+		}
+		h.prov.EndSessionWithReason(n)
+		return "OK"
+	case "refuse": // refuse CODE [RETRY_AFTER_S]: answer every admitted request with CODE; 0 admits again
+		n, err := strconv.Atoi(f[1])
+		if err != nil {
+			return "ERR bad code"
+		}
+		var hdr http.Header
+		if len(f) > 2 {
+			hdr = http.Header{"Retry-After": {f[2]}}
+		}
+		h.prov.Refuse(n, hdr)
+		return "OK"
+	case "requests": // requests: one "transport status unix-ms" line per request, oldest first
+		var b strings.Builder
+		for _, r := range h.prov.Requests() {
+			fmt.Fprintf(&b, "%s %d %d;", r.HTTP, r.Status, r.Time.UnixMilli())
+		}
+		return b.String()
 	case "set-token": // set-token TOKEN [write-grant]
 		if len(f) < 2 {
 			return "ERR usage"
@@ -401,6 +483,18 @@ func (h *harness) exec(f []string) string {
 			return "ERR usage: dial <peerAddr> [port]"
 		}
 		return h.dial(f[1:])
+	case "spend-tokens": // spend-tokens on|off [RETRY_AFTER_S]: accept each dck1 token once
+		if len(f) > 2 {
+			n, err := strconv.ParseInt(f[2], 10, 64)
+			if err != nil || n < 1 {
+				return "ERR bad Retry-After"
+			}
+			h.spendAfter.Store(n)
+		}
+		h.spendOn.Store(f[1] == "on")
+		return "OK"
+	case "reused": // reused: how many repeated tokens were refused
+		return strconv.FormatInt(h.reused.Load(), 10)
 	case "admitted":
 		return strings.Join(h.prov.Admitted(), ",")
 	case "status":

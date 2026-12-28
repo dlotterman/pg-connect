@@ -14,7 +14,7 @@ On the build machine:
 - PostgreSQL 15 or later, with its server headers and PGXS (for example,
   Debian's `postgresql-server-dev-18`).
 - A C compiler and Make.
-- Go 1.27.4 or later, for the helper. The first build downloads its Go modules.
+- Go 1.27.5 or later, for the helper. The first build downloads its Go modules.
 - For PostgreSQL 18 or later, the Kerberos headers (`libkrb5-dev` or
   `krb5-devel`). The OAuth validator module needs them. `PG_OAUTH=no` skips
   that module.

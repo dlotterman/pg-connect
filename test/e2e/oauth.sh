@@ -29,7 +29,7 @@ podman run -d --name $HARNESS --network=none -v "$ROOT/helper/bin:/bin-h:ro" -v 
   /bin-h/pgc-harness --ca-out /work/provider-ca.pem --grant-out /work/grant.json --info-out /work/info \
   --bridge 6432=fd20:0:ff:a::1,6433=fd20:0:ff:b::1 >/dev/null
 for i in $(seq 100); do [ -s "$W/info" ] && break; sleep 0.1; done
-AUTH=$(sed -n 's/^authority=//p' "$W/info"); VPC=$(sed -n 's/^vpc=//p' "$W/info")
+AUTH=$(sed -n 's/^authority=//p' "$W/info"); VPC=$(sed -n 's/^vpc=//p' "$W/info"); ENDP=$(sed -n 's/^endpoint=//p' "$W/info")
 printf 'fd20:0:ff:a::/64 127.0.1.17\nfd20:0:ff:b::/64 127.0.1.18\n' > "$W/policy"
 
 echo "== PostgreSQL 18: build and install pg_connect + pg_connect_oauth, helper, test client, certs"
@@ -61,7 +61,7 @@ HBA
 printf "datum alice@example.test alice\ndatum bob@example.test bob\n" > $PGDATA/pg_ident.conf'
 sql "alter system set shared_preload_libraries = 'pg_connect'"
 sql "alter system set oauth_validator_libraries = 'pg_connect_oauth'"
-for kv in "enabled=on" "helper_path='/usr/local/lib/pg-connect/pg-connect-helper'" "authority='$AUTH'" "vpc='$VPC'" \
+for kv in "enabled=on" "helper_path='/usr/local/lib/pg-connect/pg-connect-helper'" "authority='$AUTH'" "endpoint='$ENDP'" "vpc='$VPC'" \
   "ca_file='$P/provider-ca.pem'" "grant_file='$P/grant.json'" "policy_file='$P/policy'" "drain_timeout_ms=3000" \
   "oauth_issuer='$ISS'" "oauth_audience='$AUD'" "oauth_ca_file='$P/issuer-ca.pem'"; do sql "alter system set pg_connect.$kv"; done
 sql "alter system set ssl=on"; sql "alter system set ssl_cert_file='/var/lib/postgresql/certs/server.crt'"

@@ -99,7 +99,7 @@ pg_conf() { # CONTAINER PORT: the settings every server here shares
   local c=$1 p=$2 kv
   for kv in "shared_preload_libraries = 'pg_connect'" "ssl = on" "ssl_cert_file = '/etc/pgc/server.crt'" \
     "ssl_key_file = '/etc/pgc/server.key'" "password_encryption = 'scram-sha-256'" "log_line_prefix = '%m [%p] '" \
-    "pg_connect.ca_file = '/etc/pgc/provider-ca.pem'" "pg_connect.drain_timeout_ms = 3000"; do
+    "pg_connect.ca_file = '/etc/pgc/provider-ca.pem'" "pg_connect.endpoint = '$ENDP'" "pg_connect.drain_timeout_ms = 3000"; do
     q "$c" "$p" "alter system set $kv" >/dev/null || return 1
   done
 }
@@ -176,10 +176,12 @@ if want 8; then
 fi
 
 echo "== the local test provider; every server joins its network namespace"
+# Contract 0.2 too, so that the 0.2.0 helper in case 11 gets as far as its status packet.
 podman run -d --name $H --network=none -v "$ROOT/helper/bin:/bin-h:ro" -v "$W:/work" $HIMG \
-  /bin-h/pgc-harness --ca-out /work/provider-ca.pem --info-out /work/info --bridge 6432=fd20:0:ff:a::1 >/dev/null
+  /bin-h/pgc-harness --ca-out /work/provider-ca.pem --info-out /work/info --bridge 6432=fd20:0:ff:a::1 \
+  --contract-versions 0.3,0.2 >/dev/null
 waitfor 10 "[ -s '$W/info' ]"
-AUTH=$(sed -n 's/^authority=//p' "$W/info"); VPC=$(sed -n 's/^vpc=//p' "$W/info")
+AUTH=$(sed -n 's/^authority=//p' "$W/info"); VPC=$(sed -n 's/^vpc=//p' "$W/info"); ENDP=$(sed -n 's/^endpoint=//p' "$W/info")
 pgc_vol pgc-life-etc "$W/provider-ca.pem"
 podman run -d --name $C --network container:$H -v pgc-life-etc:/etc/pgc:ro --entrypoint sleep $PGIMG infinity >/dev/null
 for v in pgc-life-archive pgc-life-bdata; do podman volume create $v >/dev/null; done
@@ -412,7 +414,7 @@ if want 8; then
   podman run -d --name $HU --network=none -v "$ROOT/helper/bin:/bin-h:ro" -v "$W/u:/work" $HIMG \
     /bin-h/pgc-harness --ca-out /work/provider-ca.pem --info-out /work/info --bridge 6432=fd20:0:ff:a::1 >/dev/null
   waitfor 10 "[ -s '$W/u/info' ]"
-  UAUTH=$(sed -n 's/^authority=//p' "$W/u/info"); UVPC=$(sed -n 's/^vpc=//p' "$W/u/info")
+  UAUTH=$(sed -n 's/^authority=//p' "$W/u/info"); UVPC=$(sed -n 's/^vpc=//p' "$W/u/info"); UENDP=$(sed -n 's/^endpoint=//p' "$W/u/info")
   pgc_vol pgc-life-etc-u "$W/u/provider-ca.pem"
   podman run -d --name $U --network container:$HU -v pgc-life-etc-u:/etc/pgc:ro "${EXTV[@]}" \
     -v "$W/b$OLD_MAJOR/lib:/usr/lib/postgresql/$OLD_MAJOR:ro" -v "$W/b$OLD_MAJOR/share:/usr/share/postgresql/$OLD_MAJOR:ro" \
@@ -427,6 +429,7 @@ if want 8; then
 log_line_prefix = '%m [%p] '
 unix_socket_directories = '/tmp'
 pg_connect.ca_file = '/etc/pgc/provider-ca.pem'
+pg_connect.endpoint = '$UENDP'
 pg_connect.drain_timeout_ms = 3000"
   ux "mkdir -p $UD && $OB/initdb -k -U postgres -A trust -D $UD/old >/dev/null && printf '%s\n' \"$conf\" >> $UD/old/postgresql.conf
       $OB/pg_ctl -D $UD/old -l $UD/old.log -w start >/dev/null"

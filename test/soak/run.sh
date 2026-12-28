@@ -36,7 +36,7 @@ podman run -d --name $HARNESS --network=none -v "$ROOT/helper/bin:/bin-h:ro" -v 
   /bin-h/pgc-harness --ca-out /work/provider-ca.pem --info-out /work/info \
   --bridge 6432=fd20:0:ff:a::1,6433=fd20:0:ff:b::1,6434=fd20:0:ff:c::1,6435=fd20:0:ff:d::1 >/dev/null
 for i in $(seq 100); do [ -s "$W/info" ] && break; sleep 0.1; done
-AUTH=$(sed -n 's/^authority=//p' "$W/info"); VPC=$(sed -n 's/^vpc=//p' "$W/info")
+AUTH=$(sed -n 's/^authority=//p' "$W/info"); VPC=$(sed -n 's/^vpc=//p' "$W/info"); ENDP=$(sed -n 's/^endpoint=//p' "$W/info")
 
 echo "== PostgreSQL $PG_MAJOR with pg_connect, set up from SQL"
 # SYS_PTRACE lets the soak read the helper's descriptors from outside, to check what it
@@ -63,7 +63,7 @@ hostssl all all 127.0.1.0/24   scram-sha-256
 host    all all 0.0.0.0/0      reject
 HBA'
 sql "alter system set shared_preload_libraries = 'pg_connect'"
-for kv in "ca_file='/var/lib/postgresql/pgc/provider-ca.pem'" "max_connections=48" "max_connections_per_peer=32" \
+for kv in "ca_file='/var/lib/postgresql/pgc/provider-ca.pem'" "endpoint='$ENDP'" "max_connections=48" "max_connections_per_peer=32" \
   "drain_timeout_ms=3000"; do sql "alter system set pg_connect.$kv"; done
 sql "alter system set max_connections = 150"
 sql "alter system set ssl=on"; sql "alter system set ssl_cert_file='/var/lib/postgresql/certs/server.crt'"

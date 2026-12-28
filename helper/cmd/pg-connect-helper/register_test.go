@@ -658,3 +658,48 @@ func TestKeygenToStdout(t *testing.T) {
 		t.Fatal("the public key belongs to another seed")
 	}
 }
+
+// status shows the binding, the address and the gateway's session.
+func TestStatus(t *testing.T) {
+	f := newFake()
+	f.put(enroll.GatewayRes, "gw", gw("gw", "default"))
+	r, _ := newReg(f)
+	if _, err := r.run(ctx(t), "db1", filepath.Join(t.TempDir(), "key"), nil, "", "default", false); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	if err := r.status(ctx(t), "db1", &out); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"binding:  Ready=True", "address:  ", "gateway:  not reported"} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("status lacks %q:\n%s", want, &out)
+		}
+	}
+	// A binding from Connect 0.3: its own address, and a session over h3.
+	b := f.objs[key(enroll.BindingRes, "db1")]
+	st := b["status"].(map[string]any)
+	pfx := st["networkPlan"].(map[string]any)["expectedPrefix"].(string)
+	p := netip.MustParsePrefix(pfx)
+	addr := p.Addr().Next().Next()
+	st["assignedAddress"] = addr.String()
+	st["session"] = map[string]any{"transport": "h3", "since": "2026-12-24T10:00:00Z"}
+	st["conditions"] = append(st["conditions"].([]any), map[string]any{"type": "Connected", "status": "True", "reason": "SessionOpen"})
+	out.Reset()
+	if err := r.status(ctx(t), "db1", &out); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"address:  " + addr.String() + "\n", "gateway:  connected over h3 since 2026-12-24T10:00:00Z"} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("status lacks %q:\n%s", want, &out)
+		}
+	}
+	st["conditions"].([]any)[len(st["conditions"].([]any))-1] = map[string]any{"type": "Connected", "status": "False", "reason": "NoSession"}
+	out.Reset()
+	if err := r.status(ctx(t), "db1", &out); err != nil || !strings.Contains(out.String(), "gateway:  not connected (NoSession)") {
+		t.Errorf("%v:\n%s", err, &out)
+	}
+	if err := r.status(ctx(t), "nope", &out); err == nil || !strings.Contains(err.Error(), "does not exist") {
+		t.Errorf("missing binding: %v", err)
+	}
+}

@@ -58,7 +58,10 @@ DECLARE
     authority text := st#>>'{transport,authority}';
     vpc text := st#>>'{transport,vpcSelector}';
     expected text := st#>>'{networkPlan,expectedPrefix}';
+    assigned text := nullif(st->>'assignedAddress', '');
+    host text;
     prefix cidr;
+    addr inet;
     field record;
     got text;
     cond jsonb;
@@ -74,7 +77,8 @@ BEGIN
             ('{status,observedGeneration}', 'number'), ('{status,conditions}', 'array'),
             ('{status,transport}', 'object'), ('{status,transport,type}', 'string'),
             ('{status,transport,authority}', 'string'), ('{status,transport,vpcSelector}', 'string'),
-            ('{status,networkPlan}', 'object'), ('{status,networkPlan,expectedPrefix}', 'string')) AS f(path, want) LOOP
+            ('{status,networkPlan}', 'object'), ('{status,networkPlan,expectedPrefix}', 'string'),
+            ('{status,assignedAddress}', 'string')) AS f(path, want) LOOP
         got := jsonb_typeof(binding #> field.path::text[]);
         IF got IS DISTINCT FROM 'null' AND got IS DISTINCT FROM field.want AND got IS NOT NULL THEN
             RAISE EXCEPTION 'binding field % has JSON type %, want %', array_to_string(field.path::text[], '.'), got, field.want
@@ -129,8 +133,44 @@ BEGIN
     IF prefix IS NULL OR family(prefix) <> 6 OR masklen(prefix) > 127 THEN
         RAISE EXCEPTION 'networkPlan.expectedPrefix "%" is not an IPv6 prefix', expected USING ERRCODE = 'invalid_parameter_value';
     END IF;
+    -- The helper signs its token for the gateway's host name, so connect-go refuses
+    -- an IP address there. Its host is what Go's net.SplitHostPort gives.
+    host := CASE WHEN authority LIKE '[%' THEN substring(authority FROM '^\[([^]]*)\]')
+                 WHEN length(authority) - length(replace(authority, ':', '')) = 1 THEN split_part(authority, ':', 1)
+                 ELSE authority END;
+    BEGIN
+        IF family(host::inet) IS NOT NULL THEN
+            RAISE EXCEPTION 'transport.authority "%" is an IP address', authority
+                USING ERRCODE = 'invalid_parameter_value',
+                      HINT = 'A Connector key needs the gateway''s host name.';
+        END IF;
+    EXCEPTION WHEN invalid_text_representation THEN
+        NULL;
+    END;
+    -- Connect writes the address alone (a demand gateway, from 0.3), with /128 (a
+    -- managed network), or, on the service on 2026-12-24, as the binding's /96 itself,
+    -- which means the first address in it. Without it, that is the address too.
+    IF assigned IS NOT NULL THEN
+        BEGIN
+            addr := assigned::inet;
+        EXCEPTION WHEN invalid_text_representation THEN
+            addr := NULL;
+        END;
+        IF addr IS NULL OR family(addr) <> 6 THEN
+            RAISE EXCEPTION 'status.assignedAddress "%" is not an IPv6 address', assigned USING ERRCODE = 'invalid_parameter_value';
+        END IF;
+        IF masklen(addr) = 128 AND NOT addr <<= prefix THEN
+            RAISE EXCEPTION 'status.assignedAddress % is not in networkPlan.expectedPrefix %', host(addr), prefix
+                USING ERRCODE = 'invalid_parameter_value';
+        ELSIF masklen(addr) < 128 AND network(addr) IS DISTINCT FROM prefix THEN
+            RAISE EXCEPTION 'status.assignedAddress "%" is neither an address nor networkPlan.expectedPrefix %', assigned, prefix
+                USING ERRCODE = 'invalid_parameter_value';
+        ELSIF masklen(addr) < 128 THEN
+            addr := NULL;
+        END IF;
+    END IF;
     PERFORM @extschema@.pg_connect_configure(authority => authority, vpc => vpc);
-    RETURN set_masklen(prefix::inet + 1, 128);
+    RETURN coalesce(addr, set_masklen(prefix::inet + 1, 128));
 END
 $$;
 COMMENT ON FUNCTION pg_connect_configure_from(jsonb) IS

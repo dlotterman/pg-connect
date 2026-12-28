@@ -2,7 +2,9 @@ package main
 
 import (
 	"context"
+	"crypto/ed25519"
 	"crypto/x509"
+	"encoding/hex"
 	"fmt"
 	"log/slog"
 	"net"
@@ -19,7 +21,6 @@ import (
 
 	"pg-connect/helper/internal/admission"
 	"pg-connect/helper/internal/config"
-	"pg-connect/helper/internal/dck1"
 	"pg-connect/helper/internal/netstack"
 	"pg-connect/helper/internal/policy"
 	"pg-connect/helper/internal/sandbox"
@@ -280,20 +281,16 @@ func credentialSource(cfg *config.Config) (connect.CredentialSource, error) {
 	if err != nil {
 		return nil, err
 	}
-	aud, err := dck1.AudFromAuthority(cfg.Authority)
-	if err != nil {
-		return nil, err
-	}
-	signer := &dck1.Signer{Key: key, VPC: cfg.VPC, Aud: aud}
-	// connect-go calls the source once per connection attempt (and once more
-	// after a refusal), so every attempt carries a fresh nonce and iat.
-	return credential.Func(func(context.Context) (connect.Credential, error) {
-		tok, err := signer.Token()
-		if err != nil {
-			return nil, err
-		}
-		return connect.BearerToken(tok), nil
-	}), nil
+	// connect-go's Connector key signs a dck1 token for the gateway host on
+	// every attempt. As a connect.KeySource it also follows the SDK
+	// contract's refusals: a 401 before the tunnel is up means the key isn't
+	// known yet and is retried for 30 s; a 403, or a 401 after that, ends
+	// the run with ErrRevoked (exit 3).
+	return credential.NewConnectorKey(credential.ConnectorKeyConfig{
+		Seed:  key.Seed(),
+		KeyID: hex.EncodeToString(key.Public().(ed25519.PublicKey)),
+		VPC:   cfg.VPC,
+	})
 }
 
 // sample builds one status snapshot (everything but sequence and clock).

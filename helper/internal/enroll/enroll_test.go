@@ -235,10 +235,13 @@ func TestBindingChangesContract(t *testing.T) {
 			Path      []any
 			Value     any
 			Authority string
+			Address   string
 		}
 	}
 	contractFile(t, "binding-ready.json", &ready)
 	contractFile(t, "binding-changes.json", &c)
+	var readySettings struct{ Settings struct{ Address string } }
+	contractFile(t, "binding-ready.json", &readySettings)
 	settings := func(path []any, value any) (Settings, error) {
 		var doc any
 		if err := json.Unmarshal(ready.Binding, &doc); err != nil {
@@ -262,8 +265,12 @@ func TestBindingChangesContract(t *testing.T) {
 	}
 	for _, x := range c.Valid {
 		s, err := settings(x.Path, x.Value)
-		if err != nil || s.Authority != x.Authority {
-			t.Errorf("%s: got %q, %v; want %q", x.Why, s.Authority, err, x.Authority)
+		want := x.Address
+		if want == "" {
+			want = readySettings.Settings.Address
+		}
+		if err != nil || s.Authority != x.Authority || s.Address.String() != want {
+			t.Errorf("%s: got %q %s, %v; want %q %s", x.Why, s.Authority, s.Address, err, x.Authority, want)
 		}
 	}
 }

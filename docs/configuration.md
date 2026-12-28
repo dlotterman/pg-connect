@@ -243,8 +243,12 @@ gateway on the network. List the gateways with `datumctl get connectgateways`.
        <<<"SELECT pg_connect_configure_from(:'binding')"
    ```
 
-   The function returns the device's address, which clients connect to. It refuses a
-   binding that isn't ready, or whose status is older than its spec.
+   The function returns the device's address, which clients connect to: the
+   address in the binding's `status.assignedAddress`, or the first address of its
+   plan's `/96` where Connect reports only the `/96` or nothing. It refuses a binding that isn't ready, whose
+   status is older than its spec, whose address lies outside its `/96`, or whose
+   gateway is named by an IP address instead of a host name. `register` refuses
+   the same bindings.
 
 The objects carry the label `app.kubernetes.io/managed-by: pg-connect`, so
 [`unregister`](#remove-a-device-pg-connect-helper-unregister) can remove them. With
@@ -320,6 +324,33 @@ Both credentials ran against the Datum API on 2026-12-17. An access token
 covered the full cycle: `register`, the tunnel, and `unregister`. The service
 account test covered login only, with an account that had no roles.
 
+### Check a device: `pg-connect-helper status`
+
+`status` shows what Connect reports for a device: whether its binding is Ready,
+its address, and whether the gateway holds a session for it, over which transport
+and since when. It takes the same credentials as `register`:
+
+```sh
+pg-connect-helper status --project my-project --name db1 \
+    --credentials-file /var/lib/postgresql/datum.json
+```
+
+```none
+binding:  Ready=True reason=Authorized
+address:  fd12:3456:789a::5:0:1
+location: us-central-1
+gateway:  not connected (NoSession)
+```
+
+The `gateway` line is the binding's `Connected` condition: `connected over h3
+since` a time when Connect reports the session, `not connected` and its reason
+when it doesn't, and `not reported` where the gateway reports nothing.
+
+Use `pg_connect_ready()` and `pg_connect_status()` to decide whether the server is
+reachable. They show the tunnel from the server's side. Connect doesn't always
+report the session: in testing, a binding said `NoSession` for 5 minutes while
+the server's tunnel was up over HTTP/3 and carried traffic.
+
 ### Remove a device: `pg-connect-helper unregister`
 
 `unregister` deletes the DNS record, the binding, and the Connector that
@@ -352,7 +383,7 @@ to both, and the [file checks](#checks-at-every-helper-start) run later.
 | `autostart` | `same_server` | `same_server`, `always`, `off`; SQL setups only | Live |
 | `instance` | `''` | up to 63 letters, digits, `.`, `_`, `:`, `-`; empty means the timeline decides | Live |
 | `helper_path` | `''` | absolute path; empty means `pg-connect-helper` next to `postgres` | Restart |
-| `authority` | `''` | non-empty, no whitespace; required in a setup in `postgresql.conf` | New helper |
+| `authority` | `''` | non-empty, no whitespace; required in a setup in `postgresql.conf`. With `key_file`, a host name, not an IP address; set `endpoint` to dial an address | New helper |
 | `endpoint` | `''` | no whitespace; empty means the authority | New helper |
 | `server_name` | `''` | TLS name verified on the provider's certificate; empty means the authority's host | New helper |
 | `vpc` | `''` | `namespace/name`; required in a setup in `postgresql.conf` | New helper |

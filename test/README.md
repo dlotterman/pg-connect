@@ -80,7 +80,7 @@ account is needed. Build first with `helper/fetch-deps.sh && helper/scripts/buil
 | `lifecycle/run.sh` | Lifecycle events: restarts, crashes, a frozen host, a standby and its promotion, copies, a point-in-time restore, `pg_upgrade`, live limits, and an older helper. See [lifecycle/README.md](lifecycle/README.md). |
 | `e2e/oauth.sh` | OAuth login through the tunnel against a fake issuer |
 | `oauth/run.sh` | The OAuth validator module on PostgreSQL 18 and 19 |
-| `helper/scripts/integration.sh` | The helper alone under a status-channel stand-in: launch rules, admission and limits, reload, drain, revocation, exit codes |
+| `helper/scripts/integration.sh` | The helper alone under a status-channel stand-in: launch rules, admission and limits, reload, drain, revocation, the reconnects a gateway asks for, single-use key tokens, exit codes |
 
 ## Measure local network performance
 
@@ -165,7 +165,7 @@ needs `datumctl` logged in, a project you own (`PROJECT=...`), and Datum's
 
 | Script | What it does |
 | --- | --- |
-| `live/run.sh` | A server and a client join, psql with `verify-full`, admission, h3 and h2, 8 MiB each way |
+| `live/run.sh` | A server and a client join, psql with `verify-full`, admission, h3 and h2, 8 MiB each way, and whether the gateway accepts a key token twice |
 | `live/torture.sh` | Restart, takeover, revocation, and transport cases (`CASES=abcdefghk`) |
 | `live/demo.sh` | A Datum Compute workload writes into the database over the gVPC |
 

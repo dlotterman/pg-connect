@@ -1,5 +1,5 @@
 {
-  "_comment": "Changes to the binding in binding-ready.json. register (helper/internal/enroll) and pg_connect_configure_from() (test/supervisor sql_registration) must both refuse each invalid one, and both accept each valid one with that authority. A null value removes the field; sql_error is part of the SQL error.",
+  "_comment": "Changes to the binding in binding-ready.json. register (helper/internal/enroll) and pg_connect_configure_from() (test/supervisor sql_registration) must both refuse each invalid one, and both accept each valid one with that authority and address (default: the address in binding-ready.json). A null value removes the field; sql_error is part of the SQL error.",
   "invalid": [
     {
       "why": "a path in the authority",
@@ -255,6 +255,90 @@
       ],
       "value": null,
       "sql_error": "lacks transport.authority"
+    },
+    {
+      "why": "an assigned address outside the plan's prefix",
+      "path": [
+        "status",
+        "assignedAddress"
+      ],
+      "value": "fd20:1:2:3:4:6:0:1",
+      "sql_error": "is not in networkPlan.expectedPrefix"
+    },
+    {
+      "why": "an IPv4 assigned address",
+      "path": [
+        "status",
+        "assignedAddress"
+      ],
+      "value": "10.0.0.1",
+      "sql_error": "is not an IPv6 address"
+    },
+    {
+      "why": "an assigned address of another JSON type",
+      "path": [
+        "status",
+        "assignedAddress"
+      ],
+      "value": 5,
+      "sql_error": "has JSON type"
+    },
+    {
+      "why": "an IPv6 literal with a port: a Connector key needs a host name",
+      "path": [
+        "status",
+        "transport",
+        "authority"
+      ],
+      "value": "[fd00::1]:443",
+      "sql_error": "is an IP address"
+    },
+    {
+      "why": "an IPv6 literal without brackets: a Connector key needs a host name",
+      "path": [
+        "status",
+        "transport",
+        "authority"
+      ],
+      "value": "fd00::1",
+      "sql_error": "is an IP address"
+    },
+    {
+      "why": "an IPv4 address as the authority",
+      "path": [
+        "status",
+        "transport",
+        "authority"
+      ],
+      "value": "192.0.2.1:443",
+      "sql_error": "is an IP address"
+    },
+    {
+      "why": "another /96 as the assigned address",
+      "path": [
+        "status",
+        "assignedAddress"
+      ],
+      "value": "fd20:1:2:3:4:6::/96",
+      "sql_error": "neither an address nor"
+    },
+    {
+      "why": "a /64 as the assigned address",
+      "path": [
+        "status",
+        "assignedAddress"
+      ],
+      "value": "fd20:1:2:3:4:5::/64",
+      "sql_error": "neither an address nor"
+    },
+    {
+      "why": "an assigned /128 outside the plan's prefix",
+      "path": [
+        "status",
+        "assignedAddress"
+      ],
+      "value": "fd20:1:2:3:4:6:0:1/128",
+      "sql_error": "is not in networkPlan.expectedPrefix"
     }
   ],
   "valid": [
@@ -269,24 +353,52 @@
       "authority": "gw1.connect.example"
     },
     {
-      "why": "an IPv6 literal with a port",
+      "why": "status.assignedAddress, as Connect 0.3 shows it",
       "path": [
         "status",
-        "transport",
-        "authority"
+        "assignedAddress"
       ],
-      "value": "[fd00::1]:443",
-      "authority": "[fd00::1]:443"
+      "value": "fd20:1:2:3:4:5:0:1",
+      "authority": "gw1.connect.example:443",
+      "address": "fd20:1:2:3:4:5:0:1"
     },
     {
-      "why": "an IPv6 literal without brackets",
+      "why": "an assigned address other than the prefix plus one",
       "path": [
         "status",
-        "transport",
-        "authority"
+        "assignedAddress"
       ],
-      "value": "fd00::1",
-      "authority": "fd00::1"
+      "value": "fd20:1:2:3:4:5:0:7",
+      "authority": "gw1.connect.example:443",
+      "address": "fd20:1:2:3:4:5:0:7"
+    },
+    {
+      "why": "an empty status.assignedAddress, read as absent",
+      "path": [
+        "status",
+        "assignedAddress"
+      ],
+      "value": "",
+      "authority": "gw1.connect.example:443"
+    },
+    {
+      "why": "the binding's /96 as the assigned address, as the service wrote it on 2026-12-24",
+      "path": [
+        "status",
+        "assignedAddress"
+      ],
+      "value": "fd20:1:2:3:4:5::/96",
+      "authority": "gw1.connect.example:443"
+    },
+    {
+      "why": "an assigned address with /128, as a managed network writes it",
+      "path": [
+        "status",
+        "assignedAddress"
+      ],
+      "value": "fd20:1:2:3:4:5:0:7/128",
+      "authority": "gw1.connect.example:443",
+      "address": "fd20:1:2:3:4:5:0:7"
     }
   ]
 }

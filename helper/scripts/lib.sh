@@ -87,7 +87,7 @@ harness_start() { # extra harness args...
     --info-out /work/info --bridge "$BRIDGES" "$@" >/dev/null
   for i in $(seq 100); do [ -s "$W/info" ] && break; sleep 0.1; done
   [ -s "$W/info" ] || { podman logs $HARNESS >&2; return 1; }
-  AUTH=$(sed -n 's/^authority=//p' "$W/info"); VPC=$(sed -n 's/^vpc=//p' "$W/info")
+  AUTH=$(sed -n 's/^authority=//p' "$W/info"); VPC=$(sed -n 's/^vpc=//p' "$W/info"); ENDP=$(sed -n 's/^endpoint=//p' "$W/info")
   chmod 600 "$W/grant.json"
 }
 
@@ -103,7 +103,7 @@ sup_start() {
   sup_stop
   podman run -d --name $SUP --network container:$PG -v "$ROOT/bin:/bin-h:ro" -v "$W:/work" \
     $GOIMG /bin-h/$HARNESS_BIN sup -- /bin-h/$HBIN pgc-supervised-v2 \
-    --authority "$AUTH" --vpc "$VPC" --ca-file /work/provider-ca.pem --policy /work/policy.txt \
+    --authority "$AUTH" --endpoint "$ENDP" --vpc "$VPC" --ca-file /work/provider-ca.pem --policy /work/policy.txt \
     "$@" >/dev/null
 }
 sup_wait() { # pattern [seconds]  wait for a line in the supervisor/helper log

@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/netip"
 	"os"
 	"strings"
@@ -184,7 +185,14 @@ type Binding struct {
 		ObservedGeneration int64       `json:"observedGeneration"`
 		Conditions         []Condition `json:"conditions"`
 		Location           string      `json:"location"`
-		NetworkPlan        struct {
+		// AssignedAddress is the device's address, from Connect 0.3. Older
+		// releases leave it out; the address is then the plan's prefix plus one.
+		AssignedAddress string `json:"assignedAddress"`
+		// Session is the gateway's session for the device, from Connect 0.2:
+		// its transport and when it opened. It is only shown, so it is decoded
+		// late and leniently.
+		Session     json.RawMessage `json:"session"`
+		NetworkPlan struct {
 			ExpectedPrefix      string   `json:"expectedPrefix"`
 			DestinationPrefixes []string `json:"destinationPrefixes"`
 			MTU                 int      `json:"mtu"`
@@ -245,9 +253,10 @@ func (b *Binding) Current() bool {
 }
 
 // Settings reads a Ready binding whose status covers its current spec, so a
-// Ready left over from before a change (a gateway move) is not taken. In
-// managed-network-v1 there is no assignedAddress: the address is the first
-// one in networkPlan.expectedPrefix.
+// Ready left over from before a change (a gateway move) is not taken. The
+// address is status.assignedAddress, which must lie in
+// networkPlan.expectedPrefix; without it, as before Connect 0.3, the address
+// is the first one in the prefix.
 func (b *Binding) Settings() (Settings, error) {
 	c := Cond(b.Status.Conditions, "Ready")
 	if c == nil || c.Status != "True" || !b.Current() {
@@ -265,6 +274,15 @@ func (b *Binding) Settings() (Settings, error) {
 	if err := config.CheckAuthority(t.Authority); err != nil || strings.ContainsAny(t.Authority, "'\"") {
 		return Settings{}, fmt.Errorf("unexpected authority %q", t.Authority)
 	}
+	// The helper signs its token for the gateway's host name, and connect-go
+	// refuses a Connector key with an IP address there.
+	host := t.Authority
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	if _, err := netip.ParseAddr(strings.Trim(host, "[]")); err == nil {
+		return Settings{}, fmt.Errorf("transport.authority %q is an IP address; a Connector key needs the gateway's host name", t.Authority)
+	}
 	if err := config.CheckVPC(t.VPCSelector); err != nil || strings.ContainsAny(t.VPCSelector, "'\"") {
 		return Settings{}, fmt.Errorf("unexpected vpcSelector %q", t.VPCSelector)
 	}
@@ -273,8 +291,43 @@ func (b *Binding) Settings() (Settings, error) {
 		return Settings{}, fmt.Errorf("networkPlan.expectedPrefix %q is not an IPv6 prefix", p.ExpectedPrefix)
 	}
 	pfx = pfx.Masked()
-	return Settings{Authority: t.Authority, VPC: t.VPCSelector, Prefix: pfx, Address: pfx.Addr().Next(),
+	addr := pfx.Addr().Next()
+	if a := b.Status.AssignedAddress; a != "" {
+		got, err := assignedAddress(a, pfx)
+		if err != nil {
+			return Settings{}, err
+		}
+		addr = got
+	}
+	return Settings{Authority: t.Authority, VPC: t.VPCSelector, Prefix: pfx, Address: addr,
 		Routes: p.DestinationPrefixes, Location: b.Status.Location, MTU: p.MTU}, nil
+}
+
+// Connection describes the binding's Connected condition, from Connect 0.2:
+// whether the gateway holds a session for the device, and over which
+// transport since when. It is empty when the binding has no such condition.
+func (b *Binding) Connection() string {
+	c := Cond(b.Status.Conditions, "Connected")
+	if c == nil {
+		return ""
+	}
+	if c.Status != "True" {
+		if c.Reason == "" {
+			return "not connected"
+		}
+		return "not connected (" + c.Reason + ")"
+	}
+	s := "connected"
+	var sess struct{ Transport, Since string }
+	if json.Unmarshal(b.Status.Session, &sess) == nil {
+		if sess.Transport != "" {
+			s += " over " + sess.Transport
+		}
+		if sess.Since != "" {
+			s += " since " + sess.Since
+		}
+	}
+	return s
 }
 
 // Conf renders the postgresql.conf lines for these settings. keyFile must be
@@ -395,4 +448,31 @@ func RecordSetManifest(ns, name, zone, owner string, addr netip.Addr) []byte {
 				"aaaa": map[string]any{"content": addr.String()}}},
 		}}
 	return mustJSON(o)
+}
+
+// assignedAddress reads status.assignedAddress. Connect writes it three ways:
+// the address alone (a demand gateway, from 0.3), the address with /128 (a
+// managed network), or, on the service on 2026-12-24, the binding's /96
+// itself. An address must lie in pfx; the /96 means the first address in it,
+// as the SDK contract has it.
+func assignedAddress(a string, pfx netip.Prefix) (netip.Addr, error) {
+	p, err := netip.ParsePrefix(a)
+	if err != nil {
+		var ip netip.Addr
+		if ip, err = netip.ParseAddr(a); err == nil {
+			p = netip.PrefixFrom(ip, ip.BitLen())
+		}
+	}
+	if err != nil || !p.Addr().Is6() || p.Addr().Is4In6() || p.Addr().Zone() != "" {
+		return netip.Addr{}, fmt.Errorf("status.assignedAddress %q is not an IPv6 address", a)
+	}
+	switch {
+	case p.Bits() == 128 && pfx.Contains(p.Addr()):
+		return p.Addr(), nil
+	case p.Bits() == 128:
+		return netip.Addr{}, fmt.Errorf("status.assignedAddress %s is not in networkPlan.expectedPrefix %s", p.Addr(), pfx)
+	case p.Masked() == pfx:
+		return pfx.Addr().Next(), nil
+	}
+	return netip.Addr{}, fmt.Errorf("status.assignedAddress %q is neither an address nor networkPlan.expectedPrefix %s", a, pfx)
 }
