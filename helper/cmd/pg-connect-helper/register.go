@@ -306,6 +306,16 @@ func (r *registrar) status(ctx context.Context, name string, w io.Writer) error 
 	if conn == "" {
 		conn = "not reported (Connect before 0.2, or gateways that don't report sessions)"
 	}
+	if gw := b.Spec.GatewayRef; gw != "" {
+		if raw, found, err := r.dc.Get(ctx, enroll.GatewayRes, gw); err == nil && found {
+			var g enroll.Gateway
+			if json.Unmarshal(raw, &g) == nil {
+				if _, ok := g.Retired(); ok {
+					conn = "gateway " + gw + " can never be ready: Connect retired its hostname; delete it and create it again"
+				}
+			}
+		}
+	}
 	fmt.Fprintf(w, "gateway:  %s\n", conn)
 	return nil
 }
@@ -564,6 +574,9 @@ func (r *registrar) gateway(ctx context.Context, name, network string, create bo
 			return "", fmt.Errorf("gateway %s serves network %q with contract %q, want %q and %q",
 				name, g.Spec.NetworkRef, g.Spec.ContractVersion, network, enroll.GatewayContract)
 		}
+		if msg, ok := g.Retired(); ok {
+			return "", retiredError(name, msg)
+		}
 		return name, nil
 	}
 	b, err := r.dc.List(ctx, enroll.GatewayRes)
@@ -574,20 +587,37 @@ func (r *registrar) gateway(ctx context.Context, name, network string, create bo
 	if err := json.Unmarshal(b, &l); err != nil {
 		return "", fmt.Errorf("list gateways: %w", err)
 	}
-	var match []string
+	var match, retired []string
 	for _, g := range l.Items {
-		if g.Spec.NetworkRef == network && g.Spec.ContractVersion == enroll.GatewayContract {
-			match = append(match, g.Metadata.Name)
+		if g.Spec.NetworkRef != network || g.Spec.ContractVersion != enroll.GatewayContract {
+			continue
 		}
+		if _, ok := g.Retired(); ok {
+			retired = append(retired, g.Metadata.Name)
+			continue
+		}
+		match = append(match, g.Metadata.Name)
 	}
 	switch len(match) {
 	case 1:
 		r.logf("using gateway %s", match[0])
 		return match[0], nil
 	case 0:
+		if len(retired) > 0 {
+			return "", fmt.Errorf("the only %s gateways for network %q have retired hostnames and can never be ready (%s); "+
+				"pass --gateway NEW --create-gateway, or delete one and create it again", enroll.GatewayContract, network, strings.Join(retired, ", "))
+		}
 		return "", fmt.Errorf("no %s gateway for network %q; pass --gateway NAME --create-gateway", enroll.GatewayContract, network)
 	}
 	return "", fmt.Errorf("several gateways serve network %q (%s); pass --gateway", network, strings.Join(match, ", "))
+}
+
+func retiredError(name, msg string) error {
+	if msg != "" {
+		msg = " (" + msg + ")"
+	}
+	return fmt.Errorf("gateway %s can never be ready: Connect retired its hostname%s. Delete the gateway and create it "+
+		"again, or pass --gateway NEW --create-gateway, then run register again", name, msg)
 }
 
 // ensureConnector waits for the device to become ready. Never replace a
@@ -635,7 +665,9 @@ func (r *registrar) ensureConnector(ctx context.Context, name string, pub ed2551
 // binding creates the binding if needed and waits until it is Ready. Two
 // Connect behaviours seen in production (2026-12-16) are handled:
 //   - a binding left at ConnectorNotFound after its Connector was deleted and
-//     recreated never recovers; it is deleted and created again;
+//     recreated never recovered; it is deleted and created again. On
+//     2026-12-28 such a binding recovered by itself within 20 s, and a new
+//     one was Ready in 9 s, so recreating it is still the quicker path;
 //   - a new binding sometimes gets no status at all for many minutes; that is
 //     reported, since nothing on our side fixes it.
 func (r *registrar) binding(ctx context.Context, name, gateway, network string) (enroll.Settings, error) {

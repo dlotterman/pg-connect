@@ -702,4 +702,47 @@ func TestStatus(t *testing.T) {
 	if err := r.status(ctx(t), "nope", &out); err == nil || !strings.Contains(err.Error(), "does not exist") {
 		t.Errorf("missing binding: %v", err)
 	}
+	// The gateway's hostname was retired: status says so.
+	retire(f.objs[key(enroll.GatewayRes, "gw")])
+	out.Reset()
+	if err := r.status(ctx(t), "db1", &out); err != nil || !strings.Contains(out.String(), "gateway:  gateway gw can never be ready") {
+		t.Errorf("%v:\n%s", err, &out)
+	}
+}
+
+// retire marks a gateway as Connect does when its hostname was retired.
+func retire(g map[string]any) {
+	g["status"] = map[string]any{"conditions": []any{
+		map[string]any{"type": "Ready", "status": "False", "reason": "HostnameRetired",
+			"message": "the hostname was retired; recreate the gateway"},
+		map[string]any{"type": "Progressing", "status": "False", "reason": "HostnameRetired"},
+	}}
+}
+
+// A gateway whose hostname was retired can never be ready: register refuses
+// it by name and passes over it when it picks a gateway.
+func TestRegisterRetiredGateway(t *testing.T) {
+	f := newFake()
+	r, log := newReg(f)
+	kf := filepath.Join(t.TempDir(), "key")
+	old := gw("old", "default")
+	retire(old)
+	f.put(enroll.GatewayRes, "old", old)
+	_, err := r.run(ctx(t), "db1", kf, nil, "old", "default", false)
+	if err == nil || !strings.Contains(err.Error(), "gateway old can never be ready") || !strings.Contains(err.Error(), "recreate the gateway") {
+		t.Fatalf("named retired gateway: %v", err)
+	}
+	if _, err := r.run(ctx(t), "db1", kf, nil, "", "default", false); err == nil || !strings.Contains(err.Error(), "retired hostnames") || !strings.Contains(err.Error(), "(old)") {
+		t.Fatalf("only a retired gateway: %v", err)
+	}
+	if _, ok := f.objs[key(enroll.BindingRes, "db1")]; ok {
+		t.Fatal("a binding was made to a retired gateway")
+	}
+	f.put(enroll.GatewayRes, "new", gw("new", "default"))
+	if _, err := r.run(ctx(t), "db1", kf, nil, "", "default", false); err != nil {
+		t.Fatalf("pick past the retired gateway: %v", err)
+	}
+	if !strings.Contains(log.String(), "using gateway new") {
+		t.Fatalf("log:\n%s", log)
+	}
 }

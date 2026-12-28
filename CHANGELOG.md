@@ -77,6 +77,8 @@ extension and the helper are versioned separately.
 - FreeBSD build instructions, and the loopback aliases FreeBSD needs for the
   helper's source addresses. When a source address isn't local, the helper's
   `backend dial failed` log line says how to add it.
+- A research note on what Datum's workload identity can and can't do for
+  pg-connect (`docs/research/workload-identity.md`).
 
 ### Changed
 
@@ -98,6 +100,10 @@ extension and the helper are versioned separately.
 - `register` and `pg_connect_configure_from()` refuse a binding whose gateway is
   an IP address, because a Connector key needs a host name. An empty
   `status.assignedAddress` counts as absent in both.
+- `register` refuses a gateway that Connect reports can never be ready because its
+  hostname was retired (Ready `False`, reason `HostnameRetired`), and says to
+  create the gateway again. When it picks the gateway itself, it passes over
+  retired ones. `status` reports a retired gateway.
 - Only a superuser can pass `source` to `pg_connect_allow()` or turn the TLS check
   off with `pg_connect_configure()`. Other roles with `EXECUTE` get a new address
   from the automatic range, and can turn the TLS check on.
