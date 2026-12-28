@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -32,10 +33,11 @@ func (s *SYN) Remote() netip.AddrPort { return s.remote }
 func (s *SYN) Reject() { s.r.Complete(true) }
 
 // Keepalive is the TCP keepalive applied to an accepted connection.
-// UserTimeout, when set, also ends a connection whose sent data stays
-// unacknowledged that long, which keepalive alone does not cover: probes
+// UserTimeout, when set, also ends a connection that retransmits while the
+// peer stays silent that long, which keepalive alone does not cover: probes
 // only run on an idle connection, so a backend streaming rows to a peer that
-// vanished would otherwise wait out the full retransmission backoff.
+// vanished would otherwise wait out the full retransmission backoff. See
+// watchPeer for why this isn't gVisor's TCP_USER_TIMEOUT.
 type Keepalive struct {
 	Idle, Interval time.Duration
 	Count          int
@@ -46,15 +48,69 @@ type Keepalive struct {
 // data; Abort ends it at once with an RST.
 type Conn struct {
 	*gonet.TCPConn
-	ep tcpip.Endpoint
+	ep       tcpip.Endpoint
+	done     chan struct{} // closed by Close and Abort; ends watchPeer
+	doneOnce sync.Once
 }
 
 // Abort resets the connection (SO_LINGER with a zero timeout, then close), so
 // the peer learns at once that the session was revoked instead of waiting for
 // a FIN that may sit behind queued data or a dead tunnel.
 func (c *Conn) Abort() {
+	c.stopWatch()
 	c.ep.SocketOptions().SetLinger(tcpip.LingerOption{Enabled: true, Timeout: 0})
 	_ = c.TCPConn.Close()
+}
+
+// Close ends the connection with a FIN, after queued data.
+func (c *Conn) Close() error {
+	c.stopWatch()
+	return c.TCPConn.Close()
+}
+
+func (c *Conn) stopWatch() { c.doneOnce.Do(func() { close(c.done) }) }
+
+// watchPeer resets the connection when ut has passed since its first
+// retransmission timeout after the peer was last heard, and the peer has sent
+// nothing since: the TCP user timeout, as Linux applies it, to within ut/8.
+// gVisor's own TCP_USER_TIMEOUT counts from the first retransmission since all
+// sent data was last acknowledged. A long transfer may never get there, so a
+// timeout minutes later ended a healthy session at once, with no RST
+// (TestUserTimeoutAfterRecovery).
+func (c *Conn) watchPeer(ut time.Duration) {
+	st, ok := c.ep.Stats().(*tcp.Stats)
+	if !ok {
+		o := tcpip.TCPUserTimeoutOption(ut)
+		_ = c.ep.SetSockOpt(&o)
+		return
+	}
+	tick := max(ut/8, 10*time.Millisecond)
+	go func() {
+		t := time.NewTicker(tick)
+		defer t.Stop()
+		heard, timeouts := st.SegmentsReceived.Value(), st.SendErrors.Timeouts.Value()
+		var since time.Time // the first timeout seen since the peer was last heard
+		for {
+			select {
+			case <-c.done:
+				return
+			case <-t.C:
+			}
+			if n := st.SegmentsReceived.Value(); n != heard {
+				heard, timeouts, since = n, st.SendErrors.Timeouts.Value(), time.Time{}
+				continue
+			}
+			if st.SendErrors.Timeouts.Value() == timeouts {
+				continue
+			}
+			if since.IsZero() {
+				since = time.Now()
+			} else if time.Since(since) >= ut {
+				c.Abort()
+				return
+			}
+		}
+	}()
 }
 
 // ErrNoBuffers is returned by Accept when the stack is out of buffer space,
@@ -136,11 +192,11 @@ func (s *SYN) Accept(ka Keepalive, handshake time.Duration) (net.Conn, error) {
 			_ = ep.SetSockOptInt(tcpip.KeepaliveCountOption, ka.Count)
 		}
 	}
+	c := &Conn{TCPConn: gonet.NewTCPConn(&wq, ep), ep: ep, done: make(chan struct{})}
 	if ka.UserTimeout > 0 {
-		ut := tcpip.TCPUserTimeoutOption(ka.UserTimeout)
-		_ = ep.SetSockOpt(&ut)
+		c.watchPeer(ka.UserTimeout)
 	}
-	return &Conn{TCPConn: gonet.NewTCPConn(&wq, ep), ep: ep}, nil
+	return c, nil
 }
 
 // SetSYNHandler makes h receive every TCP connection request that reaches

@@ -190,6 +190,12 @@ In order of value for the effort:
    helper's 1 MiB buffers, the pinned stack didn't stall in 1,325 rounds here; the
    soak saw 1 stall in 482. The cause is still inside gVisor's TCP; the upgrade
    is on the local branch `gvisor-upgrade` for a later look.
+
+   *Update, December 28, 2026:* the cause is RACK loss detection after a
+   retransmission timeout, and a user timeout measured from a stale
+   retransmission. Both are in the newer stack too. The helper now turns RACK off
+   and enforces the user timeout itself; see
+   [Why bulk transfers stalled](gvisor-stall.md).
 5. **Test three reconnects live.** That the helper treats each as routine and keeps
    its exit codes:
    - the session that ends when private DNS is added to a network;

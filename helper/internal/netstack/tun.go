@@ -66,10 +66,13 @@ type netTun struct {
 
 type Net netTun
 
+// tcpProtocol makes each stack's TCP. Tests replace it to install a probe.
+var tcpProtocol stack.TransportProtocolFactory = tcp.NewProtocol
+
 func CreateNetTUN(localAddresses []netip.Addr, mtu int) (tun.Device, *Net, error) {
 	opts := stack.Options{
 		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol, ipv6.NewProtocol},
-		TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol, icmp.NewProtocol6, icmp.NewProtocol4},
+		TransportProtocols: []stack.TransportProtocolFactory{tcpProtocol, icmp.NewProtocol6, icmp.NewProtocol4},
 		HandleLocal:        true,
 	}
 	dev := &netTun{
@@ -84,6 +87,16 @@ func CreateNetTUN(localAddresses []netip.Addr, mtu int) (tun.Device, *Net, error
 	tcpipErr := dev.stack.SetTransportProtocolOption(tcp.ProtocolNumber, &sackEnabledOpt)
 	if tcpipErr != nil {
 		return nil, nil, fmt.Errorf("could not enable TCP SACK: %v", tcpipErr)
+	}
+	// PGC: turn off RACK loss detection and its tail loss probes. After a
+	// retransmission timeout, gVisor's RACK finds loss in the same flight,
+	// enters SACK recovery and then resends about two segments per timeout,
+	// so a 300 ms outage in a bulk transfer outlasted the session's 20 s user
+	// timeout (TestOutageRecovery). Without RACK, the duplicate-ACK path waits
+	// for the timeout's recovery point and resends the window in slow start.
+	recovery := tcpip.TCPRecovery(0)
+	if err := dev.stack.SetTransportProtocolOption(tcp.ProtocolNumber, &recovery); err != nil {
+		return nil, nil, fmt.Errorf("TCP loss recovery: %v", err)
 	}
 	// PGC: fix each session's buffers at BufferSize each way, so that the
 	// helper's memory is bounded by its session limit (sandbox.MemoryLimit).

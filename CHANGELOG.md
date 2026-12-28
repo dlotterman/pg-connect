@@ -66,6 +66,12 @@ extension and the helper are versioned separately.
   connect-go to see it stay on HTTP/2. Tested with the local test provider.
 - Stage T of the live test asks the gateway whether it accepts a Connector key
   token twice (`pgc-harness tokenreuse`, test-only).
+- Two outage tests for the helper's TCP/IP stack (`TestOutageRecovery` and
+  `TestUserTimeoutAfterRecovery`, harness tag), and a stall probe for
+  `TestBulkStress` (`PGC_STRESS_PROBE=1`) that reports both ends' TCP state and
+  timers when a copy stops.
+- A research note on why bulk transfers stalled in the helper's TCP/IP stack
+  (`docs/research/gvisor-stall.md`).
 - A design note on ending the tunnel in front of the servers instead of inside them
   (`docs/research/edge-mode.md`).
 - A research note comparing Datum Connect with other overlay libraries for
@@ -115,6 +121,17 @@ extension and the helper are versioned separately.
 
 ### Fixed
 
+- A short outage, such as a tunnel reconnect, could end a busy session. After a
+  retransmission timeout, gVisor's RACK loss detection left the helper's TCP
+  resending about two segments per timeout, and a 300 ms outage outlasted the
+  session's 20 s user timeout. The helper now turns RACK off, and a busy session
+  recovers in about 0.3 s. Under random loss, bulk copies are about 12 to 17%
+  slower with the helper's buffers in the local stress test, and no longer stall.
+- The user timeout could end a busy session whose peer was still answering,
+  without an RST. gVisor measures it from the first retransmission since all sent
+  data was last acknowledged, which a long transfer may never reach. The helper
+  now applies it itself: a connection that has had to resend data, and hears
+  nothing from the peer for 4 × `keepalive_ms`, is reset.
 - A worker that couldn't run for more than 3 seconds, such as on a frozen or
   overloaded host, lost the helper's status until the next new helper:
   `pg_connect_ready()` stayed false while the tunnel worked. The worker now drops
