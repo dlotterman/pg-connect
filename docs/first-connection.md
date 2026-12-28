@@ -415,6 +415,7 @@ regularly.
 | `register` keeps logging `no status yet` | Connect has not processed the binding. The wait has lasted many minutes in production. `register` waits until `--timeout`; deleting and recreating the binding later may help. |
 | `register` says `no managed-network-v1 gateway` | Add `--gateway NAME --create-gateway`. |
 | `register` says `several gateways serve network` | Name one with `--gateway`. |
+| `register` or `status` says a gateway `can never be ready` | Connect retired the gateway's hostname, as it does when a project stops using Connect and comes back. Delete the gateway and create it again, or pass `--gateway NEW --create-gateway`, then run `register` again. |
 | `register` says the connector `exists with a different public key` | Another key made that device. Use the key file it was made from, or another `--name`. |
 | `pg_connect_status()` says `not_configured` | Run the `pg_connect_configure()` statement that `register` printed, in the database that `pg_connect.database` names. |
 | `pg_connect_status()` says `stopped` | Run `pg_connect_start()`. |

@@ -39,6 +39,10 @@ These notes record findings from building pg-connect. The
 - [Datum Connect at the end of December 2026](connect-0.3.md): what changed in
   Connect, its SDKs and its gateway after December 10, and what pg-connect should
   adopt. A desk study from December 24, 2026.
+- [Workload identity and pg-connect](workload-identity.md): why a workload's
+  token can admit a client but not identify a peer to the server, and a proposed
+  validator change that lets a client log in with a token from the same issuer.
+  From December 28, 2026.
 
 The live test scripts that produced these results are in
 [`test/live/`](../../test/live/). They need a Datum project you own.

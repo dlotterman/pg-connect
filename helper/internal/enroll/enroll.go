@@ -171,6 +171,19 @@ type Gateway struct {
 	} `json:"status"`
 }
 
+// Retired reports whether Connect says the gateway can never be ready
+// because its hostname was retired (Ready False, reason HostnameRetired), as
+// happens when a project stops using Connect and comes back. A retired
+// hostname is never reused, so only a new gateway helps. It returns the
+// condition's message.
+func (g *Gateway) Retired() (string, bool) {
+	c := Cond(g.Status.Conditions, "Ready")
+	if c == nil || c.Status != "False" || c.Reason != "HostnameRetired" {
+		return "", false
+	}
+	return c.Message, true
+}
+
 // Binding is the part of a ConnectNetworkBinding register reads.
 type Binding struct {
 	Metadata struct {

@@ -256,13 +256,18 @@ the change hadn't reached it yet. Run stage T again to see when it does.
 - **Workload identity for a server.** A new address for each session, and a session
   that ends when the token expires, would leave peers without a stable address to
   dial. *Inferred:* it could suit a client, or the gateway sketched in
-  [Where the tunnel ends](edge-mode.md), which dials out.
+  [Where the tunnel ends](edge-mode.md), which dials out. See
+  [Workload identity and pg-connect](workload-identity.md).
 
 ## Still open upstream
 
 - [connect#237](https://github.com/datum-cloud/connect/issues/237): a binding stays
   `ConnectorNotFound` after its `Connector` is recreated with the same key.
-  `pg-connect-helper register` works around it by recreating the binding.
+  `pg-connect-helper register` works around it by recreating the binding. On
+  December 28 it didn't happen: the binding went from `ConnectorNotFound` to
+  `AuthorizationPending` in 2.5 s and to `Ready` 20.5 s after the `Connector`
+  came back. A new binding was `Ready` in about 9 s, so the workaround stays;
+  it is still the quicker path.
 - [connect#233](https://github.com/datum-cloud/connect/issues/233): a controller
   restart drops live tunnels.
 - [connect#148](https://github.com/datum-cloud/connect/issues/148):
