@@ -6,7 +6,7 @@ state what you tested.
 ## Build
 
 You need PostgreSQL server headers (15 or later), a C compiler, Make, and Go
-1.27.4 or later. For details, see [Installation](docs/install.md#prerequisites). To
+1.27.5 or later. For details, see [Installation](docs/install.md#prerequisites). To
 build and stage an install in a temporary directory:
 
 ```sh

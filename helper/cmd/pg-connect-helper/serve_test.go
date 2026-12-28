@@ -2,12 +2,14 @@ package main
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"go.datum.net/connect-go"
+	"go.datum.net/connect-go/masque"
 
 	"pg-connect/helper/internal/config"
 )
@@ -74,19 +76,36 @@ func TestGrantFileStartupChecks(t *testing.T) {
 	}
 }
 
-// Key mode: every attempt signs a fresh token.
+// Key mode: connect-go's Connector key signs a fresh token for the gateway
+// host on every attempt. internal/dck1's harness test checks that the test
+// provider's verifier accepts it.
 func TestKeyFileFreshTokenPerAttempt(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "key")
 	put(t, p, strings.Repeat("ab", 32), 0o600)
-	src, err := credentialSource(&config.Config{KeyFile: p, VPC: "ns/vpc", Authority: "GW.example:443"})
+	cfg := &config.Config{KeyFile: p, VPC: "ns/vpc", Authority: "GW.example:443"}
+	src, err := credentialSource(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
-	a, b := tokenOf(t, src), tokenOf(t, src)
+	ks, ok := src.(connect.KeySource)
+	if !ok {
+		t.Fatalf("key mode source is %T, not a connect.KeySource", src)
+	}
+	token := func() string {
+		c, err := ks.CredentialFor(context.Background(), "gw.example")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(c.(connect.BearerToken))
+	}
+	a, b := token(), token()
 	if a == b || !strings.HasPrefix(a, "dck1.") || !strings.HasPrefix(b, "dck1.") {
 		t.Fatalf("tokens not fresh dck1 tokens:\n%s\n%s", a, b)
 	}
-	if _, err := credentialSource(&config.Config{KeyFile: p, VPC: "ns/vpc", Authority: "[::1]:443"}); err == nil {
-		t.Fatal("IPv6 literal authority accepted (aud cannot be one)")
+	// A token names a gateway host, so an address as the authority is a
+	// configuration error at start.
+	_, err = connect.New(connect.Config{MASQUE: masque.Config{Authority: "[::1]:443", VPC: "ns/vpc"}, Credential: src})
+	if !errors.Is(err, connect.ErrInvalidConfig) {
+		t.Fatalf("IPv6 literal authority: %v", err)
 	}
 }

@@ -34,7 +34,7 @@ podman run -d --name $HARNESS --network=none -v "$BIN:/bin-h:ro" -v "$W:/work" $
   /bin-h/pgc-addr-harness --ca-out /work/provider-ca.pem --grant-out /work/grant.json --info-out /work/info \
   --bridge 6432=fd20:0:ff:a::1 >/dev/null
 for i in $(seq 100); do [ -s "$W/info" ] && break; sleep 0.1; done
-AUTH=$(sed -n 's/^authority=//p' "$W/info"); VPC=$(sed -n 's/^vpc=//p' "$W/info")
+AUTH=$(sed -n 's/^authority=//p' "$W/info"); VPC=$(sed -n 's/^vpc=//p' "$W/info"); ENDP=$(sed -n 's/^endpoint=//p' "$W/info")
 printf 'fd20:0:ff:a::/64 127.0.1.17\n' > "$W/policy"
 ctl() { podman exec $HARNESS /bin-h/pgc-addr-harness ctl "$@"; }
 
@@ -60,7 +60,7 @@ hostssl all all 127.0.1.17/32  scram-sha-256
 host    all all 0.0.0.0/0      reject
 HBA'
 sql "alter system set shared_preload_libraries = 'pg_connect'" >/dev/null
-for kv in "enabled=on" "helper_path='/usr/local/lib/pg-connect/pg-connect-helper'" "authority='$AUTH'" "vpc='$VPC'" \
+for kv in "enabled=on" "helper_path='/usr/local/lib/pg-connect/pg-connect-helper'" "authority='$AUTH'" "endpoint='$ENDP'" "vpc='$VPC'" \
   "ca_file='/var/lib/postgresql/pgc/provider-ca.pem'" "grant_file='/var/lib/postgresql/pgc/grant.json'" \
   "policy_file='/var/lib/postgresql/pgc/policy'" "drain_timeout_ms=3000" "keepalive_ms=5000" "max_connections_per_peer=16"; do sql "alter system set pg_connect.$kv" >/dev/null; done
 sql "alter system set ssl=on" >/dev/null; sql "alter system set ssl_cert_file='/var/lib/postgresql/certs/server.crt'" >/dev/null

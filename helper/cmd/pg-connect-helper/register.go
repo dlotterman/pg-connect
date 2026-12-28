@@ -249,6 +249,67 @@ func unregister(args []string, stdin io.Reader, stderr io.Writer) int {
 	return exitOK
 }
 
+// bindingStatus prints what Connect reports for a device: whether its binding is
+// Ready, its address, and whether the gateway holds a session for it.
+func bindingStatus(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("status", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	project := fs.String("project", "", "Datum project (required)")
+	name := fs.String("name", "", "name of the Connector and its binding (required)")
+	namespace := fs.String("namespace", "default", "namespace of the Connect objects")
+	timeout := fs.Duration("timeout", 30*time.Second, "how long to wait for the Datum API")
+	cred := loginFlags(fs)
+	if err := fs.Parse(args); err != nil {
+		return exitConfig
+	}
+	if fs.NArg() != 0 || *project == "" || *name == "" {
+		fmt.Fprintln(stderr, "status: --project and --name are required, and nothing else")
+		return exitConfig
+	}
+	dc, err := cred.client(*project, *namespace, stdin)
+	if err != nil {
+		fmt.Fprintln(stderr, "status:", err)
+		return exitConfig
+	}
+	r := &registrar{dc: dc, namespace: *namespace, log: stderr, prefix: "status"}
+	ctx, cancel := context.WithTimeout(context.Background(), *timeout)
+	defer cancel()
+	if err := r.status(ctx, *name, stdout); err != nil {
+		fmt.Fprintln(stderr, "status:", err)
+		return exitSetup
+	}
+	return exitOK
+}
+
+func (r *registrar) status(ctx context.Context, name string, w io.Writer) error {
+	raw, found, err := r.dc.Get(ctx, enroll.BindingRes, name)
+	if err != nil {
+		return err
+	}
+	if !found {
+		return fmt.Errorf("binding %s does not exist", name)
+	}
+	var b enroll.Binding
+	if err := json.Unmarshal(raw, &b); err != nil {
+		return fmt.Errorf("binding %s: %w", name, err)
+	}
+	fmt.Fprintf(w, "binding:  %s\n", describeBinding(&b))
+	if s, err := b.Settings(); err == nil {
+		fmt.Fprintf(w, "address:  %s\n", s.Address)
+		if s.Location != "" {
+			fmt.Fprintf(w, "location: %s\n", s.Location)
+		}
+	} else if !errors.Is(err, enroll.ErrNotReady) {
+		fmt.Fprintf(w, "address:  unusable: %v\n", err)
+	}
+	conn := b.Connection()
+	if conn == "" {
+		conn = "not reported (Connect before 0.2, or gateways that don't report sessions)"
+	}
+	fmt.Fprintf(w, "gateway:  %s\n", conn)
+	return nil
+}
+
 // remove deletes the device's objects and waits until they are gone. It
 // checks all of them first, and deletes nothing if one was not made by
 // pg-connect. The gateway stays, because other devices can use it.

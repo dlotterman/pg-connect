@@ -49,6 +49,10 @@ const usage = `usage:
   pg-connect-helper unregister --project P --name NAME (--credentials-file FILE | --token-file FILE|-)
         [--api-url URL] [--namespace default] [--timeout 2m]
                                            (delete the Connector, binding and DNS name that register made)
+  pg-connect-helper status --project P --name NAME (--credentials-file FILE | --token-file FILE|-)
+        [--api-url URL] [--namespace default] [--timeout 30s]
+                                           (show the binding, the address, and whether the gateway
+                                            holds a session for the device)
 `
 
 func run(args []string) int {
@@ -74,6 +78,8 @@ func run(args []string) int {
 		return unregister(args[2:], os.Stdin, os.Stderr)
 	case "register":
 		return register(args[2:], os.Stdout, os.Stderr)
+	case "status":
+		return bindingStatus(args[2:], os.Stdin, os.Stdout, os.Stderr)
 	}
 	fmt.Fprintf(os.Stderr, "pg-connect-helper: first argument must be %s (got %q)\n", config.LaunchWord, args[1])
 	return exitConfig

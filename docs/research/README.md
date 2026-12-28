@@ -36,6 +36,9 @@ These notes record findings from building pg-connect. The
   Tailscale, NetBird, Nebula, ZeroTier, iroh, OpenZiti and others put on an
   application, and why the helper needs a userspace TCP/IP stack. A desk study
   from December 21, 2026.
+- [Datum Connect at the end of December 2026](connect-0.3.md): what changed in
+  Connect, its SDKs and its gateway after December 10, and what pg-connect should
+  adopt. A desk study from December 24, 2026.
 
 The live test scripts that produced these results are in
 [`test/live/`](../../test/live/). They need a Datum project you own.

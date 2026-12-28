@@ -16,6 +16,15 @@ extension and the helper are versioned separately.
 
 ### Added
 
+- `pg-connect-helper status` shows what Connect reports for a device: whether its
+  binding is Ready, its address, and whether the gateway holds a session for it,
+  over which transport and since when. Connect doesn't always report the session
+  yet, so `pg_connect_ready()` remains the test of readiness.
+- `register` and `pg_connect_configure_from()` take the device's address from the
+  binding's `status.assignedAddress`, with or without `/128`, and refuse one
+  outside the binding's `/96`. Where it holds the `/96` itself, as the service
+  wrote it on 2026-12-24, or is absent, they use the first address of the `/96`,
+  as before.
 - `pg_connect_registration()` returns the `Connector` and `ConnectNetworkBinding`
   for the device key, for `datumctl apply`. `pg_connect_configure_from()` sets up
   the gateway from a Ready binding. Together they register a database without
@@ -46,6 +55,17 @@ extension and the helper are versioned separately.
   the final code passed 9 of its 10 checks. 1 of 482 bulk copies stalled, in the
   userspace TCP stack; [the helper's limits](docs/security.md#what-it-costs) has
   the results. `TestBulkStress` (harness tag) reproduces the stall without a tunnel.
+- The helper integration test drives the reconnects a Connect gateway asks for:
+  a 401 while a new key spreads, a 503 with `Retry-After`, and a session ended
+  for a newer session (reason 3), a retired credential (reason 2) or another
+  client (reason 1, exit code 4). Tested with the local test provider.
+- The helper integration test can spend each key token, as a gateway may: a
+  repeat gets 503 `token_in_use`. The helper comes up on HTTP/2 when
+  HTTP/3 spent the first token, moves back to HTTP/3 with a new one, and
+  reconnects without a repeat. Set `OLD_HBIN` to a helper built on the older
+  connect-go to see it stay on HTTP/2. Tested with the local test provider.
+- Stage T of the live test asks the gateway whether it accepts a Connector key
+  token twice (`pgc-harness tokenreuse`, test-only).
 - A design note on ending the tunnel in front of the servers instead of inside them
   (`docs/research/edge-mode.md`).
 - A research note comparing Datum Connect with other overlay libraries for
@@ -60,6 +80,24 @@ extension and the helper are versioned separately.
 
 ### Changed
 
+- The helper uses connect-go from December 23, 2026, and needs Go 1.27.5 or later
+  to build. When the tunnel falls back to HTTP/2, each later try on HTTP/3 signs a
+  new token. Before, it reused the first token, which expires after 120 seconds,
+  so a move back after that could be refused. Gateways that accept each token
+  once refuse the reused token at once, and a helper on the older connect-go then
+  stays on HTTP/2. When a move back fails, HTTP/2 stays up, and the gateway's
+  reason for a refusal appears in the log.
+- With a key file, the helper signs its tokens with connect-go's Connector key
+  instead of its own signer. A key the gateway refuses with 403 ends the helper
+  at once with exit code 3 (`credential_revoked`); a 401 is retried for 30 seconds
+  first, which covers a new key that Datum hasn't yet spread to every gateway.
+  Tokens last 300 seconds. connect-go refuses an IP address as the authority with
+  a key, so name the gateway by host name, and use `pg_connect.endpoint` to reach
+  it at another address. The test providers now name `localhost` and set
+  `pg_connect.endpoint`.
+- `register` and `pg_connect_configure_from()` refuse a binding whose gateway is
+  an IP address, because a Connector key needs a host name. An empty
+  `status.assignedAddress` counts as absent in both.
 - Only a superuser can pass `source` to `pg_connect_allow()` or turn the TLS check
   off with `pg_connect_configure()`. Other roles with `EXECUTE` get a new address
   from the automatic range, and can turn the TLS check on.

@@ -1307,7 +1307,7 @@ def t_sql_registration(ctx):
     sql_error(c, configure_from(variant(lambda b: b['status'].update(conditions=[
         {'type': 'Ready', 'status': 'False', 'reason': 'Pending', 'message': 'waiting for the gateway'}]))), 'waiting for the gateway')
     for x in changes['valid']:
-        assert c.sql(configure_from(variant(lambda b: change(b, x['path'], x['value'])))) == ready['settings']['address'], x
+        assert c.sql(configure_from(variant(lambda b: change(b, x['path'], x['value'])))) == x.get('address', ready['settings']['address']), x
         assert c.sql("SELECT count(*) FROM pg_connect_status()") == '1'
     # pg_connect_configure() itself checks the gateway the way the helper does.
     for bad in ('gw.example/path', 'gw.example:65536', 'gw.example:0', 'user@gw', '[fd00::1', ':443'):

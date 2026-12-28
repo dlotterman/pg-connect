@@ -15,7 +15,8 @@ rm -f "$SUPLOG"
 section "setup: postgres 18 with TLS + SCRAM, harness (masquetest provider, peer netstack)"
 pg_up || { echo "FAIL  postgres did not start"; exit 1; }
 policy_default
-harness_start || { echo "FAIL  harness did not start"; exit 1; }
+# OLD_HBIN (section 9c) speaks contract 0.2; the provider accepts it too then.
+harness_start ${OLD_HBIN:+--contract-versions 0.3,0.2} || { echo "FAIL  harness did not start"; exit 1; }
 podman cp $PG:/var/lib/postgresql/certs/ca.crt "$W/pg-ca.crt"
 TOKEN=$(sed -n 's/.*"credential":"\([^"]*\)".*/\1/p' "$W/grant.json")
 echo "authority=$AUTH vpc=$VPC; helper=$HBIN"
@@ -217,7 +218,7 @@ check "the long session was closed (the peer got the RST before the helper exite
 NONE_LEFT() { test "$(n_sleepers)" = 0; }
 check "no backend left" eventually 8 NONE_LEFT
 
-section "9. Revoked: dck1 key refused twice -> exit 3 (key-file mode, fresh token per attempt)"
+section "9. Revoked: dck1 key refused with 403 -> exit 3 at once (key-file mode, fresh token per attempt)"
 PUB=$(podman run --rm -v "$ROOT/bin:/bin-h:ro" -v "$W:/work" $GOIMG /bin-h/$HARNESS_BIN pubkey /work/key.seed)
 echo "public key $PUB"
 echo "ctl allow-key -> $(ctl allow-key $PUB)"
@@ -232,7 +233,121 @@ check "helper exited" wait_exit 30
 echo "exit code $(exit_code); final packet: $(lastpkt | cut -c1-110)"
 check "exit code 3 (credential revoked)" test "$(exit_code)" = 3
 check "final packet carries state=revoked, transport=none" test "$(lastpkt | tr ' ' '\n' | grep -c '^state=revoked$\|^transport=none$')" = 2
-check "provider refused two different tokens" test "$(podman logs $HARNESS 2>&1 | grep -c 'dck1 refused')" -ge 2
+check "provider refused the key" test "$(podman logs $HARNESS 2>&1 | grep -c 'dck1 refused')" -ge 1
+
+section "9b. reconnects the gateway asks for keep the helper running (key-file mode)"
+alive() { ! suplog | grep -q '^SUP EXIT'; }
+reconnected() { test "$(field reconnects)" -gt "$1"; }
+nreq() { ctl requests | tr ';' '\n' | grep -c " $1 " || true; }   # requests the provider answered with status $1
+echo "ctl allow-key -> $(ctl allow-key $PUB)"
+sup_start --key-file /work/key.seed --max-connections 8 >/dev/null
+check "helper up with the key" sup_ready
+check "tunnel up" wait_field state up 15
+
+echo "-- 401 for 6 s, as for a key the gateways don't all know yet (retried for 30 s)"
+RC0=$(field reconnects); N0=$(nreq 401)
+echo "ctl refuse 401 -> $(ctl refuse 401); ctl end-session -> $(ctl end-session)"
+sleep 6
+N401=$(( $(nreq 401) - N0 )); echo "requests refused with 401: $N401"
+check "the helper tried again with new tokens (>= 2 requests refused)" test "$N401" -ge 2
+check "and is still running" alive
+echo "ctl refuse 0 -> $(ctl refuse 0)"
+check "up again once the key is accepted, without a restart" wait_field state up 15
+check "counted as one reconnect" reconnected "$RC0"
+suplog | grep 'Connector key refused' | tail -1 | cut -c1-170
+
+echo "-- 503 with Retry-After: 6, as while the gateway still holds the previous session"
+RC0=$(field reconnects); T0=$(date +%s%3N)
+echo "ctl refuse 503 6 -> $(ctl refuse 503 6); ctl end-session -> $(ctl end-session)"
+sleep 4; echo "ctl refuse 0 -> $(ctl refuse 0)"
+check "up again after the delay" wait_field state up 15
+check "still running" alive
+REQ=$(ctl requests | tr ';' '\n' | awk -v t0="$T0" 'NF==3 && $3>=t0')
+echo "$REQ" | awk -v t0="$T0" '{printf "    %s %s +%.1f s\n", $1, $2, ($3-t0)/1000}'
+FIRST=$(echo "$REQ" | awk '$2==503{print $3; exit}')
+NEXT=$(echo "$REQ" | awk '$2==200{print $3; exit}')
+echo "first 503 to the next admitted request: $(( (NEXT - FIRST) )) ms"
+check "the helper waited the 6 s it was asked to (>= 5.5 s to the next admission)" test -n "$FIRST" -a -n "$NEXT" -a "$(( NEXT - FIRST ))" -ge 5500
+check "no request in between but the HTTP/2 try right after the HTTP/3 one" test "$(echo "$REQ" | awk -v f="$FIRST" '$2==503 && $3>f+1000' | grep -c . || true)" = 0
+check "counted as one reconnect" reconnected "$RC0"
+
+echo "-- SESSION_END reason 3: a newer session of the same client took over"
+RC0=$(field reconnects)
+echo "ctl end-session-reason 3 -> $(ctl end-session-reason 3)"
+check "reconnected" eventually 15 reconnected "$RC0"
+check "up" wait_field state up 15
+check "still running" alive
+
+echo "-- SESSION_END reason 2: the gateway retired the credential"
+RC0=$(field reconnects)
+echo "ctl end-session-reason 2 -> $(ctl end-session-reason 2)"
+check "reconnected with a new token" eventually 15 reconnected "$RC0"
+check "up" wait_field state up 15
+check "still running" alive
+suplog | grep -E 'credential retired' | tail -1 | cut -c1-170
+
+echo "-- SESSION_END reason 1: another client took over the connector"
+echo "ctl end-session-reason 1 -> $(ctl end-session-reason 1)"
+check "helper exited" wait_exit 15
+check "exit code 4 (session replaced)" test "$(exit_code)" = 4
+
+section "9c. each key token opens one session, as on a gateway (key-file mode)"
+# The provider spends each dck1 token it admits and answers a repeat with 503,
+# token_in_use and Retry-After: 2. It spends the token before it refuses
+# HTTP/3, as a gateway does when HTTP/3 fails after the authority accepted the
+# token, so the HTTP/2 try of the same attempt is refused as a repeat.
+HBIN_KEY=$HBIN
+reused() { ctl reused; }
+fallback_up() { test "$(field state)" = fallback -a "$(field transport)" = h2; }
+spend_run() { # helper binary: start on HTTP/2, then let HTTP/3 back in
+  HBIN=$1
+  echo "ctl spend-tokens on 2 -> $(ctl spend-tokens on 2); ctl refuse-h3 503 -> $(ctl refuse-h3 503)"
+  R0=$(reused); T0=$(date +%s%3N)
+  sup_start --key-file /work/key.seed --max-connections 8 >/dev/null
+  check "up on HTTP/2 although HTTP/3 spent the first token" eventually 20 fallback_up
+  REQ=$(ctl requests | tr ';' '\n' | awk -v t0="$T0" 'NF==3 && $3>=t0')
+  echo "$REQ" | awk -v t0="$T0" '{printf "    %s %s +%.1f s\n", $1, $2, ($3-t0)/1000}'
+  echo "repeats refused: $(( $(reused) - R0 ))"
+  out=$(tpsql 6432 -Atc "select 'spent-token session ok'" 2>&1); echo "$out"
+  check "traffic works on HTTP/2" grep -q 'spent-token session ok' <<<"$out"
+  R1=$(reused); T1=$(date +%s)
+  echo "ctl refuse-h3 0 -> $(ctl refuse-h3 0)"
+}
+echo "ctl allow-key -> $(ctl allow-key $PUB)"
+spend_run "$HBIN_KEY"
+check "the HTTP/2 try of the first attempt was the only repeat" test "$(( R1 - R0 ))" = 1
+check "moved back to HTTP/3 with a new token (move back every 30 s at first)" wait_field transport h3 75
+echo "moved back after $(( $(date +%s) - T1 )) s; repeats refused since: $(( $(reused) - R1 ))"
+check "no repeat on the move back" test "$(reused)" = "$R1"
+RC0=$(field reconnects)
+echo "ctl end-session-reason 3 -> $(ctl end-session-reason 3)"
+check "a reconnect is admitted at once with a new token" eventually 10 reconnected "$RC0"
+check "up on HTTP/3" wait_field transport h3 10
+check "no repeat on the reconnect" test "$(reused)" = "$R1"
+check "still running" alive
+echo "-- the live probe (pgc-harness tokenreuse) against this provider"
+sup_stop   # a probe session would replace the helper's
+probe() { podman exec $HARNESS /bin-h/$HARNESS_BIN tokenreuse --authority "$AUTH" --endpoint "$ENDP" --vpc "$VPC" \
+  --key-file /work/key.seed --ca-file /work/provider-ca.pem --http h2 2>&1; }
+out=$(probe); echo "$out" | sed 's/^/    /'
+check "with spending on, the probe reports the repeat refused" grep -q 'verdict: the gateway refused the used token' <<<"$out"
+ctl spend-tokens off >/dev/null
+out=$(probe); echo "$out" | sed 's/^/    /'
+check "with spending off, it reports the repeat admitted" grep -q 'verdict: the gateway admitted a used token' <<<"$out"
+check "the probe printed no token" test "$(grep -c 'dck1\.' <<<"$out")" = 0
+if [ -n "${OLD_HBIN:-}" ]; then
+  # A helper on connect-go a1272fbd, given in bin/, for contrast: it sends the
+  # first token again on every move back to HTTP/3.
+  echo "-- the same with $OLD_HBIN"
+  spend_run "$OLD_HBIN"
+  sleep 75
+  echo "after 75 s: state=$(field state) transport=$(field transport) reconnects=$(field reconnects); repeats refused since HTTP/3 was let in: $(( $(reused) - R1 ))"
+  suplog | grep -E 'staying on HTTP/2|token_in_use' | tail -2 | cut -c1-200
+  check "the old helper is refused for sending its token again" test "$(reused)" -gt "$R1"
+  check "and is still on HTTP/2" test "$(field transport)" = h2
+fi
+HBIN=$HBIN_KEY
+ctl spend-tokens off >/dev/null; ctl refuse-h3 0 >/dev/null
 
 section "10. own netstack dies -> exit 5 (testhooks build, SIGUSR1)"
 HBIN_SAVE=$HBIN; HBIN=pg-connect-helper-testhooks

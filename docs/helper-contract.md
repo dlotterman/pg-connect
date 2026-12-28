@@ -279,7 +279,7 @@ attempts a final status update before exiting.
 | 0 | Clean stop after SIGTERM | None, if stopping; otherwise restart with backoff |
 | 1 | Setup failure (netstack, runtime) | Restart with backoff |
 | 2 | Bad configuration or launch contract | Restart with backoff, log at WARNING |
-| 3 | Credential revoked (refused twice) | Restart with backoff |
+| 3 | Credential revoked: with a key, a 403, or 401s for 30 s; with a grant, refused twice | Restart with backoff |
 | 4 | Session replaced by another client | **Park** and wait for operator action. Log `event=parked reason=session_replaced` at WARNING. Resume on `pg_reload_conf()` (`event=unparked`), `pg_connect_start()`, SIGINT to the worker, or a server restart |
 | 5 | Own netstack died | Restart with backoff |
 | 6 | SDK client ended unexpectedly | Restart with backoff |

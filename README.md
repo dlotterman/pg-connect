@@ -94,7 +94,7 @@ with SQL. To start from the official PostgreSQL container image instead, see
 You need the following:
 
 - PostgreSQL 15 or later with its server headers, and [TLS turned on](docs/first-connection.md#4-give-postgresql-a-tls-certificate).
-- A C compiler, Make, and Go 1.27.4 or later.
+- A C compiler, Make, and Go 1.27.5 or later.
 - A Datum project with Connect enabled, and a
   [Connect gateway](docs/first-connection.md#1-what-you-need-in-datum) for its network.
 - A [Datum credential](docs/configuration.md#datum-credentials) for the project: a

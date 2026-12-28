@@ -4,7 +4,7 @@
 // address-change / session-replacement tests: Assign on both connect-go builds (main via the patch in
 // ../addr-patches), `end-reason`, peer-side TCP keepalive / user timeout (`peer-opts`), and timestamped bridge-close logging.
 
-// pgc-harness: TEST-ONLY (build tag harness; never part of pg-connect-helper). Runs masquetest (patched with Inject/CheckToken),
+// pgc-harness: TEST-ONLY (build tag harness; never part of pg-connect-helper). Runs masquetest (patched with CheckToken and CAPEM),
 // puts a second gVisor netstack (the "remote clients") behind the provider's
 // Handler + Inject, and bridges local TCP ports into that stack:
 //
@@ -157,6 +157,9 @@ func serve() int {
 		h.allowKey.Store(&pk)
 	}
 	opts.CheckToken = h.checkToken
+	// A gateway host, not an address, as a Connector key needs: the helper
+	// dials the endpoint below and verifies the certificate as localhost.
+	opts.Host = "localhost"
 	tb := &tbShim{}
 	defer tb.runCleanups()
 	h.prov = masquetest.New(tb, opts)
@@ -196,8 +199,8 @@ func serve() int {
 		h.writeGrant(h.prov.Token())
 	}
 	if *infoOut != "" {
-		must(os.WriteFile(*infoOut, []byte(fmt.Sprintf("authority=%s\nvpc=%s\nprefix=%s\nhelper_addr=%s\n",
-			h.prov.Authority(), h.vpc, prefix, h.helperAddr())), 0o644))
+		must(os.WriteFile(*infoOut, []byte(fmt.Sprintf("authority=%s\nendpoint=%s\nvpc=%s\nprefix=%s\nhelper_addr=%s\n",
+			h.prov.Authority(), h.prov.Config().Endpoint, h.vpc, prefix, h.helperAddr())), 0o644))
 	}
 
 	for p, a := range ports {
@@ -283,7 +286,7 @@ func (h *harness) peerToProvider(dev interface {
 			continue
 		}
 		pkt := append([]byte(nil), bufs[0][:sizes[0]]...)
-		if err := h.prov.Inject(pkt); err != nil {
+		if err := h.prov.SendPacket(pkt); err != nil {
 			dropped++ // no session: TCP retransmits later
 			if dropped == 1 || dropped%1000 == 0 {
 				h.log.Debug("inject dropped (no session)", "total", dropped)
