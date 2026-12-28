@@ -475,10 +475,10 @@ timers on each tunnel connection:
 
 - **Idle sessions: TCP keepalive.** Probes start after `keepalive_ms` of inactivity
   and repeat every `keepalive_ms`. Three unanswered probes end the connection.
-- **Busy sessions: TCP user timeout.** If the peer stops acknowledging data for
-  4 × `keepalive_ms`, the connection ends.
+- **Busy sessions: TCP user timeout.** If the helper has to resend data and hears
+  nothing from the peer for 4 × `keepalive_ms`, it resets the connection.
 
-With the default of 5 seconds, the backend of a missing peer ends at most about 20
+With the default of 5 seconds, the backend of a missing peer ends about 20 to 25
 seconds after the peer's last packet. Connect took between 4 and 57 seconds to cut
 off a revoked client (measured 2026-12-16), so the total time usually depends on
 Connect.

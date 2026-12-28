@@ -100,11 +100,13 @@ idle, bulk-copy, connection-pressure, live-reconfiguration and disruption phases
 | Idle | All 24 idle phases drained to 0 sessions. |
 | Self-report | `pg_connect_resources()` matched the kernel's figures: median difference 0% for memory, 0 descriptors. |
 
-One problem remains. 1 of 482 bulk rounds stalled: an upload stopped 51 bytes short
+One problem remained. 1 of 482 bulk rounds stalled: an upload stopped 51 bytes short
 and the session hung until the client's timeout. A test that runs two copies of the
 helper's TCP/IP stack in one process, with no tunnel, reproduces it under packet
-loss, so it comes from the userspace TCP stack, not the tunnel or the sandbox. Other
-sessions were not affected. An upgrade of that stack is planned.
+loss, so it came from the userspace TCP stack, not the tunnel or the sandbox. Other
+sessions were not affected. The cause was two behaviours of gVisor's TCP, and the
+helper now avoids both; see
+[Why bulk transfers stalled](research/gvisor-stall.md).
 
 ## How it fails
 

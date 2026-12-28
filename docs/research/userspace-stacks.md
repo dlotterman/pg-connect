@@ -28,7 +28,9 @@ gVisor stacks. None ran against Datum Connect.
 
 **Status.** Lessons 1 and 2 are built, and lesson 6 is built in part: the stall
 probe from lesson 1 is now a test (`helper/internal/netstack/stall_test.go`).
-The slow-reader runs are not tests yet. The other lessons are proposals.
+The slow-reader runs are not tests yet. RACK is off since December 28, 2026, for
+the reasons in [Why bulk transfers stalled](gvisor-stall.md). The other lessons
+are proposals.
 
 ## Summary
 
@@ -44,7 +46,7 @@ seeing what the stack does, and testing the edges that matter for security.
 | 4 | Log TCP info for each session when it closes | LKL (`ss`), frebib | Adopt |
 | 5 | Scripted packet tests for admission and RST | gVisor packetdrill, LKL | Adopt |
 | 6 | Regression tests for slow readers and stalled tunnels | passt, Seastar | Adopt |
-| 7 | Loss recovery: RACK off, CUBIC | tailscale, gVisor issues | Try, measure first |
+| 7 | Loss recovery: RACK off, CUBIC | tailscale, gVisor issues | RACK off: adopted. CUBIC: not tried |
 | 8 | Cap per-connection buffers | Seastar, mTCP, tailscale | Try, measure first |
 | 9 | `PR_SET_NO_NEW_PRIVS`, then Landlock | passt | Adopt, then try |
 | 10 | Optional header-only packet capture | frebib | Adopt, off by default |
@@ -189,6 +191,10 @@ Our pinned gVisor defaults to Reno with SACK and RACK.
 
 Add a link endpoint that drops N packets in a row during a 2–4 MB transfer,
 compare the four combinations, then choose.
+
+*Update, December 28, 2026:* a 300 ms outage ended a busy session with RACK on,
+and cost 0.3 s with RACK off, so the helper turned RACK off.
+[Why bulk transfers stalled](gvisor-stall.md) has the cause and the numbers.
 
 ## 8. Bound per-connection memory
 

@@ -33,7 +33,10 @@ import (
 //	  go test -tags harness -modfile=go.harness.mod -run TestBulkStress ./internal/netstack
 //
 // PGC_STRESS_DEFAULT_BUFFERS=1 gives both stacks gVisor's default buffer range
-// instead of the fixed 1 MiB, to compare.
+// instead of the fixed 1 MiB, to compare. PGC_STRESS_PROBE=1 records each TCP
+// endpoint's state after every segment and, on a stall, writes what both ends
+// think (stall-NNN.txt). PGC_STRESS_CONTINUE=1 keeps going after a stall and
+// fails at the end.
 func TestBulkStress(t *testing.T) {
 	rounds, _ := strconv.Atoi(os.Getenv("PGC_STRESS_ROUNDS"))
 	if rounds == 0 {
@@ -44,8 +47,30 @@ func TestBulkStress(t *testing.T) {
 	if out == "" {
 		out = t.TempDir()
 	}
+	probe := os.Getenv("PGC_STRESS_PROBE") == "1"
+	keepGoing := os.Getenv("PGC_STRESS_CONTINUE") == "1"
+	if probe {
+		installStallProbe()
+		t.Cleanup(func() { tcpProtocol = tcp.NewProtocol })
+	}
 	sa, ca := netip.MustParseAddr("fd00:0:1::1"), netip.MustParseAddr("fd20:0:ff:c::1")
 	srv, cli := pairStacksLossy(t, sa, ca, loss)
+	stalls := 0
+	onStall := func(what string, c net.Conn) func() {
+		return func() {
+			stalls++
+			if probe {
+				reportStall(out, stalls, what, c, srv, cli)
+			}
+		}
+	}
+	fail := func(what string) {
+		if keepGoing {
+			t.Logf("STALL %d: %s", stalls, what)
+			return
+		}
+		stalled(t, out, what)
+	}
 	if os.Getenv("PGC_STRESS_DEFAULT_BUFFERS") == "1" {
 		for _, n := range []*Net{srv, cli} {
 			st := (*netTun)(n).stack
@@ -115,15 +140,15 @@ func TestBulkStress(t *testing.T) {
 		// Download: the server sends, then closes.
 		c := dial()
 		c.Write([]byte{'D'})
-		n, err := copyWatched(io.Discard, c, c)
+		n, err := copyWatched(io.Discard, c, c, onStall(fmt.Sprintf("round %d download", r), c))
 		c.Close()
 		if err != nil || n != int64(len(down)) {
-			stalled(t, out, fmt.Sprintf("round %d download: %d of %d bytes: %v", r, n, len(down), err))
+			fail(fmt.Sprintf("round %d download: %d of %d bytes: %v", r, n, len(down), err))
 		}
 		// Upload: the client sends and half-closes; the server answers with its count.
 		c = dial()
 		c.Write([]byte{'U'})
-		n, err = copyWatched(c, bytes.NewReader(up), c)
+		n, err = copyWatched(c, bytes.NewReader(up), c, onStall(fmt.Sprintf("round %d upload", r), c))
 		if err == nil {
 			err = c.(interface{ CloseWrite() error }).CloseWrite()
 		}
@@ -135,14 +160,17 @@ func TestBulkStress(t *testing.T) {
 		}
 		c.Close()
 		if err != nil || string(reply[:m]) != fmt.Sprintf("%016d", len(up)) {
-			stalled(t, out, fmt.Sprintf("round %d upload: sent %d, reply %q: %v", r, n, reply[:m], err))
+			fail(fmt.Sprintf("round %d upload: sent %d, reply %q: %v", r, n, reply[:m], err))
 		}
 		if r%25 == 0 {
 			t.Logf("%d rounds in %s", r, time.Since(start).Round(time.Second))
 		}
 	}
-	t.Logf("%d rounds in %s, loss %g, default buffers %q", rounds, time.Since(start).Round(time.Second), loss,
-		os.Getenv("PGC_STRESS_DEFAULT_BUFFERS"))
+	t.Logf("%d rounds in %s, loss %g, default buffers %q, stalls %d", rounds, time.Since(start).Round(time.Second), loss,
+		os.Getenv("PGC_STRESS_DEFAULT_BUFFERS"), stalls)
+	if stalls > 0 {
+		t.Errorf("%d stalls", stalls)
+	}
 }
 
 func serve(c net.Conn, down []byte) {
@@ -153,9 +181,9 @@ func serve(c net.Conn, down []byte) {
 	}
 	switch mode[0] {
 	case 'D':
-		copyWatched(c, bytes.NewReader(down), c)
+		copyWatched(c, bytes.NewReader(down), c, nil)
 	case 'U':
-		n, err := copyWatched(io.Discard, c, c)
+		n, err := copyWatched(io.Discard, c, c, nil)
 		if err == nil {
 			c.Write([]byte(fmt.Sprintf("%016d", n)))
 		}
@@ -164,8 +192,14 @@ func serve(c net.Conn, down []byte) {
 	}
 }
 
-// copyWatched copies like io.Copy, but gives up when 30 s pass without progress.
-func copyWatched(dst io.Writer, src io.Reader, c net.Conn) (int64, error) {
+// copyWatched copies like io.Copy, but gives up when 30 s pass without
+// progress, calling onStall, if set, before it closes c. Without onStall (the
+// server's side) it waits 75 s, so that the client's side reports first.
+func copyWatched(dst io.Writer, src io.Reader, c net.Conn, onStall func()) (int64, error) {
+	limit := 30 * time.Second
+	if onStall == nil {
+		limit = 75 * time.Second
+	}
 	var n atomic.Int64
 	done := make(chan error, 1)
 	go func() {
@@ -184,7 +218,10 @@ func copyWatched(dst io.Writer, src io.Reader, c net.Conn) (int64, error) {
 		case <-time.After(time.Second):
 			if v := n.Load(); v != last {
 				last, at = v, time.Now()
-			} else if time.Since(at) > 30*time.Second {
+			} else if time.Since(at) > limit {
+				if onStall != nil {
+					onStall()
+				}
 				c.Close()
 				<-done
 				return n.Load(), fmt.Errorf("no progress for 30 s")
@@ -221,20 +258,26 @@ func pairStacksLossy(t testing.TB, srvAddr, cliAddr netip.Addr, loss float64) (s
 	if err := srv.SetAddresses([]netip.Addr{srvAddr}); err != nil {
 		t.Fatal(err)
 	}
-	pump := func(from, to tun.Device) {
+	pump := func(dir int, from, to tun.Device) {
 		bufs, sizes := [][]byte{make([]byte, 65535)}, make([]int, 1)
 		for {
 			n, err := from.Read(bufs, sizes, 0)
 			if err != nil {
 				return
 			}
-			if n > 0 && (loss == 0 || rand.Float64() >= loss) {
+			if n == 0 {
+				continue
+			}
+			if !blackhole.Load() && (loss == 0 || rand.Float64() >= loss) {
+				pumpPassed[dir].Add(1)
 				to.Write([][]byte{append([]byte(nil), bufs[0][:sizes[0]]...)}, 0)
+			} else {
+				pumpDropped[dir].Add(1)
 			}
 		}
 	}
-	go pump(sd, cd)
-	go pump(cd, sd)
+	go pump(0, sd, cd)
+	go pump(1, cd, sd)
 	t.Cleanup(func() { sd.Close(); cd.Close() })
 	return srv, cli
 }
